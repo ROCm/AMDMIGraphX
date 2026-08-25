@@ -40,6 +40,10 @@ Full documentation for MIGraphX is available at
 * Fixed `simplify_reshapes` replacing a slice of a 1-D tensor broadcast to a higher rank with the bare slice, which failed compile with `Dimensions do not match` (#5558).
 * Fixed `eliminate_convert` removing nested converts that change the values, a round trip through bool or a truncation from a floating point to an integer type (for example `float -> bool -> float` returned the input instead of 0 or 1) (#5534).
 
+### Optimized
+
+* `rewrite_gelu` returns early when a module has neither a `tanh` nor an `erf` instruction, which every GELU pattern it matches needs. On models without GELU, such as Llama with SwiGLU, this removes a sweep that found nothing and took 4.4 s per compile on an 8B INT4 model.
+
 ## MIGraphX 2.19 for ROCm 10.2.0
 
 ### Added

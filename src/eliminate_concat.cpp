@@ -326,8 +326,7 @@ struct concat_optimizer
         auto it = std::search(inputs.begin(), inputs.end(), run.begin(), run.end());
         if(it == inputs.end())
             return std::nullopt;
-        std::size_t pos = std::distance(inputs.begin(), it);
-        return pos;
+        return std::distance(inputs.begin(), it);
     }
 
     // The other concats along the same axis that read the input

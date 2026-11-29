@@ -70,13 +70,27 @@ def parse_args():
     return p.parse_args()
 
 
+def graph_ops(graph):
+    """Operator types in graph, including the subgraphs of If, Loop and Scan."""
+    ops = set()
+    for node in graph.node:
+        ops.add(node.op_type)
+        for attr in node.attribute:
+            if attr.type == onnx.AttributeProto.GRAPH:
+                ops |= graph_ops(attr.g)
+            for subgraph in attr.graphs:
+                ops |= graph_ops(subgraph)
+
+    return ops
+
+
 def is_quantized(model_path):
     """True when the graph already computes in integers, so that quantizing
     it to fp16 is not a separate check."""
     model = onnx.load(model_path, load_external_data=False)
-    ops = {node.op_type for node in model.graph.node}
-    return any('Quantize' in op or op.startswith('QLinear')
-               or op.endswith('Integer') or op in QUANTIZED_OPS for op in ops)
+    return any('quantize' in op.lower() or op.startswith('QLinear')
+               or 'Integer' in op or op in QUANTIZED_OPS
+               for op in graph_ops(model.graph))
 
 
 def build(model_path, shapes, args, target=None):

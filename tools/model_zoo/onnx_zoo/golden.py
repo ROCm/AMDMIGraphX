@@ -98,8 +98,10 @@ def load_cases(folder, params=None, outs=None):
     input and output names; they are read from the model when omitted."""
     if params is None or outs is None:
         model_path = os.path.join(folder, tr.get_model_name(folder))
-        params = tr.model_parameter_names(model_path)
-        outs = tr.model_output_names(model_path)
+        if params is None:
+            params = tr.model_parameter_names(model_path)
+        if outs is None:
+            outs = tr.model_output_names(model_path)
 
     cases = [(name, ) + read_case(os.path.join(folder, name), params, outs)
              for name in sorted(os.listdir(folder))

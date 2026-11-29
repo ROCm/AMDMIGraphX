@@ -10,6 +10,7 @@ Full documentation for MIGraphX is available at
 * The binary cache is compressed with zstd, which makes a directory cache about half and a SQLite cache about 40% of the uncompressed size. MIGraphX now requires zstd to build.
 * Added MXR recompiling: `migraphx-driver compile --recompilable` stores each GPU kernel's compile recipe in the MXR, and `migraphx-driver recompile` (`program::recompile`) recompiles the kernels of a compiled MXR for another GPU, of a newer or an older generation, including cross-compiling with `--gpu-arch` and exhaustive tuning, without the original model. MXR files can be opened without loading their kernels (`file_options::finalize`). Setting `MIGRAPHX_GPU_DUMP_BENCHMARK_MXR` also dumps the unresolved benchmark candidates of a recompile as standalone MXRs for external tuning (#5466, #5581).
 * Added support for the `gfx1250-strict` offload target. It is a distinct target from `gfx1250`, so it gets its own code objects and kernel caches, and uses the same feature selection as `gfx1250`. Hyphenated processor names are now handled when parsing the GPU generation, when stripping arch flags in CMake, and when verifying offload archs, which previously could not tell `gfx1250` from `gfx1250-strict` (#5601).
+* Added the `mlir_float16_accumulation` GPU backend option, also settable through `MIGRAPHX_GPU_OPTIONS`, which sets the `rock.float16_accumulation` attribute on MLIR kernels so rocMLIR can use WMMA instructions with 16-bit accumulation for GEMMs and convolutions on gfx1250 (#5605).
 
 ### Resolved issues
 
@@ -21,7 +22,9 @@ Full documentation for MIGraphX is available at
 * Fixed GPU `broadcast_with_dims` (ONNX `Expand` to a run-time shape) reading its dims on the host from GPU memory without a copy or a stream sync, which could give the output a wrong shape when a kernel computes the dims (#5531).
 * Fixed `compute_broadcasted_lens` broadcasting a dimension of 1 to 1 instead of 0 when the other dimension is 0, which made `broadcast_with_dims` produce one element for an empty target dimension (#5529).
 * Fixed `eliminate_concat` returning a strided view of the concat buffer as a program output when a concat input is also returned (for example a time cache kept as the last frames of a `concat`), which made integrations that allocate packed outputs, such as the ONNX Runtime MIGraphX EP, write past the end of the output buffer (#5484).
-* Fixed `ScatterND` ignoring negative indices, which the ONNX specification allows: they now count back from the end of their dimension on the reference and GPU targets. Before, a negative index was used as a huge unsigned offset and wrote out of bounds, which crashed the process, gave silently wrong results, or faulted the GPU (ROCM-30410). An index that is still outside the dimension raises an error on the reference target; on the GPU target the indices are required to be in bounds, as ONNX specifies, and this is only asserted. The same holds for programs with symbolic (dynamic) dimensions on the GPU, where the pass that pads the data now normalizes negative indices against the unpadded sizes.
+* Fixed incorrect MaxPool results for negative inputs when `eliminate_pad` folds explicit zero padding (#5537).
+* Fixed `ScatterND` ignoring negative indices, which the ONNX specification allows: they now count back from the end of their dimension on the reference and GPU targets. Before, a negative index was used as a huge unsigned offset and wrote out of bounds, which crashed the process, gave silently wrong results, or faulted the GPU (ROCM-30410). An index that is still outside the dimension raises an error on the reference target; on the GPU target the indices are required to be in bounds, as ONNX specifies, and this is only asserted. The same holds for programs with symbolic (dynamic) dimensions on the GPU, where the pass that pads the data now normalizes negative indices against the unpadded sizes (#5527).
+
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 
@@ -50,6 +53,7 @@ Full documentation for MIGraphX is available at
 * Fixed `simplify_reshapes` generating invalid inverse shape transforms when moving an element-expanding shape-transform chain through a shared reduction (#5360).
 * Fixed non-standard GPU output layouts being exposed to integrations that require packed tensors (#5345).
 * Fixed mixed `uint8` and `int8` quantization (#5075).
+* Fixed out-of-process hiprtc compiles hanging on Windows: the `migraphx-hiprtc-driver` child could stay alive after writing its reply, because DLL detach deadlocked on compiler-library locks, so the parent never returned. The child now exits without running DLL detach.
 * Fixed flash-decoding rebuild for fused `@literal`/`@outline` and extra score-shaped `@param` inputs (#5114).
 
 ### Optimized

@@ -253,14 +253,14 @@ static void launch_kernel(hipFunction_t fun,
                            std::to_string(cluster_size));
         hipLaunchAttribute attr{};
         attr.id               = hipLaunchAttributeClusterDimension;
-        attr.val.clusterDim.x = static_cast<unsigned int>(cluster_size);
+        attr.val.clusterDim.x = cluster_size;
         attr.val.clusterDim.y = 1;
         attr.val.clusterDim.z = 1;
         HIP_LAUNCH_CONFIG cfg{};
-        cfg.gridDimX       = static_cast<unsigned int>(global / local);
+        cfg.gridDimX       = global / local;
         cfg.gridDimY       = 1;
         cfg.gridDimZ       = 1;
-        cfg.blockDimX      = static_cast<unsigned int>(local);
+        cfg.blockDimX      = local;
         cfg.blockDimY      = 1;
         cfg.blockDimZ      = 1;
         cfg.sharedMemBytes = 0;

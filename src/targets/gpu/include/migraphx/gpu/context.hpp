@@ -36,10 +36,10 @@
 #include <migraphx/gpu/hipblaslt.hpp>
 #include <migraphx/gpu/hip.hpp>
 #include <migraphx/env.hpp>
+#include <migraphx/enum.hpp>
 #include <migraphx/config.hpp>
 #include <migraphx/logger.hpp>
 #include <migraphx/gpu/device_name.hpp>
-#include <migraphx/gpu/mlir_perf_config.hpp>
 #include <migraphx/gpu/problem_cache.hpp>
 #include <migraphx/gpu/device_description.hpp>
 #include <migraphx/gpu/kernel.hpp>
@@ -292,6 +292,18 @@ struct hip_device
     std::unordered_map<std::string, argument> preallocations{};
 };
 
+// The warp-specialization request passed to rocMLIR, which builds the candidates. off: none.
+// tune: rocMLIR adds a warp-specialized copy of each eligible candidate, so the benchmark
+// decides. force: rocMLIR replaces each eligible candidate by its warp-specialized copy.
+//
+// A nested enum, as layout_convolution::layout_order is, so that the generated to_string is
+// found only through ADL and does not hide migraphx::to_string in this namespace.
+struct warp_specialize_mode_holder
+{
+    MIGRAPHX_NESTED_ENUM(warp_specialize_mode, off, tune, force)
+};
+using warp_specialize_mode = warp_specialize_mode_holder::warp_specialize_mode;
+
 struct context
 {
     struct auto_save_problem_cache : problem_cache
@@ -378,18 +390,16 @@ struct context
 
     void set_lds_carveout(int v) { lds_carveout = v; }
 
-    // The workgroup-cluster size requested for MLIR kernels: 0 leaves rocMLIR's own candidate
-    // list alone (clusters only ever appear in exhaustive tuning), 1 (the default) keeps only
-    // single-workgroup kernels, and 2, 4, 8 or 16 rewrites splittable gemm candidates to that
-    // cluster size. Resolved against device support by mlir_program::set_gpu_properties.
+    // The cluster size requested from rocMLIR for MLIR kernels. rocMLIR builds the candidates:
+    // 0 leaves the cluster sizes to its tuning space, 1 (the default) asks for unclustered
+    // candidates only, and 2, 4, 8 or 16 asks it to also offer candidates with up to that many
+    // workgroups per cluster, capped by what the device supports.
     // Set via compile_options::backend_options["mlir_num_ctas"].
     int get_mlir_num_ctas() const { return mlir_num_ctas; }
 
     void set_mlir_num_ctas(int v) { mlir_num_ctas = v; }
 
-    // Whether to request rocMLIR's auto warp-specialization pass for eligible FP16 gemm/
-    // convolution MLIR kernels: off (the default), tune (benchmark decides), or force (always
-    // requested, falling back to the unspecialized kernel if rocMLIR rejects it).
+    // The warp-specialization request for MLIR kernels, see warp_specialize_mode.
     // Set via compile_options::backend_options["mlir_warp_specialize"].
     warp_specialize_mode get_mlir_warp_specialize() const { return mlir_warp_specialize; }
 
@@ -451,6 +461,13 @@ struct context
         // written only when set, so other programs serialize as before.
         if(mlir_float16_accumulation)
             result["mlir_float16_accumulation"] = true;
+        // 0 is a real request, so only the unset value is left out
+        if(lds_carveout >= 0)
+            result["lds_carveout"] = lds_carveout;
+        if(mlir_num_ctas != 1)
+            result["mlir_num_ctas"] = mlir_num_ctas;
+        if(mlir_warp_specialize != warp_specialize_mode::off)
+            result["mlir_warp_specialize"] = to_string(mlir_warp_specialize);
 
         return result;
     }
@@ -466,6 +483,10 @@ struct context
 
         mlir_float16_accumulation = v.contains("mlir_float16_accumulation") and
                                     v.at("mlir_float16_accumulation").without_key().to<bool>();
+        lds_carveout  = v.get("lds_carveout", -1);
+        mlir_num_ctas = v.get("mlir_num_ctas", 1);
+        mlir_warp_specialize =
+            from_string<warp_specialize_mode>(v.get("mlir_warp_specialize", std::string{"off"}));
 
         auto device          = get_device_id();
         this->current_device = std::make_shared<hip_device>(device, n_streams);

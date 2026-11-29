@@ -79,7 +79,6 @@
 #include <migraphx/gpu/concat_gpu_opt.hpp>
 #include <migraphx/gpu/context.hpp>
 #include <migraphx/gpu/device_name.hpp>
-#include <migraphx/gpu/mlir_perf_config.hpp>
 #include <migraphx/gpu/eliminate_data_type_for_gpu.hpp>
 #include <migraphx/gpu/eliminate_device_copy.hpp>
 #include <migraphx/gpu/fuse_ck.hpp>
@@ -100,7 +99,7 @@
 #include <migraphx/gpu/target.hpp>
 #include <migraphx/gpu/write_literals.hpp>
 #include <migraphx/gpu/fuse_mlss.hpp>
-#include <algorithm>
+#include <migraphx/ranges.hpp>
 #include <array>
 #include <limits>
 
@@ -176,16 +175,14 @@ struct backend_options
     // and launched with the same value. Forwarded unconditionally; rocMLIR is responsible for
     // accepting, ignoring, or rejecting it based on actual device support.
     int lds_carveout = -1;
-    // Workgroup-cluster size requested for MLIR gemm/convolution kernels on devices with
-    // multi-CTA launch support: 0 lets rocMLIR's own tuner pick (clusters only ever appear in
-    // exhaustive tuning), 1 (the default) keeps single-workgroup kernels, 2/4/8/16 rewrites
-    // splittable candidates to that cluster size. Forwarded unconditionally; rocMLIR is
-    // responsible for accepting, ignoring, or rejecting it based on actual device support.
+    // Cluster size requested from rocMLIR for MLIR kernels: 0 leaves the cluster sizes to
+    // rocMLIR's tuning space, 1 (the default) asks for unclustered candidates only, and 2, 4, 8
+    // or 16 asks it to also offer candidates with up to that many workgroups per cluster.
+    // rocMLIR builds the candidates and caps the size by what the device supports.
     int mlir_num_ctas = 1;
-    // Request rocMLIR's auto warp-specialization pass for eligible FP16 gemm/convolution MLIR
-    // kernels: off (default), tune (benchmark decides), or force (always requested, falling
-    // back to the unspecialized kernel if rocMLIR rejects it). Forwarded unconditionally;
-    // rocMLIR is responsible for rejecting it on devices that cannot run the pass.
+    // Warp-specialization request for MLIR kernels: off (the default), tune (rocMLIR adds a
+    // warp-specialized copy of each eligible candidate, so the benchmark decides) or force
+    // (rocMLIR replaces each eligible candidate by its copy).
     gpu::warp_specialize_mode mlir_warp_specialize = gpu::warp_specialize_mode::off;
 
     template <class Self, class F>
@@ -528,12 +525,10 @@ setup_context(context& ctx, const compile_options& options, const backend_option
     ctx.set_lds_carveout(backend_opts.lds_carveout);
 
     static const std::array<int, 6> valid_num_ctas = {0, 1, 2, 4, 8, 16};
-    if(std::find(valid_num_ctas.begin(), valid_num_ctas.end(), backend_opts.mlir_num_ctas) ==
-       valid_num_ctas.end())
+    if(not contains(valid_num_ctas, backend_opts.mlir_num_ctas))
         MIGRAPHX_THROW("mlir_num_ctas must be 0, 1, 2, 4, 8, or 16, got " +
                        std::to_string(backend_opts.mlir_num_ctas));
     ctx.set_mlir_num_ctas(backend_opts.mlir_num_ctas);
-
     ctx.set_mlir_warp_specialize(backend_opts.mlir_warp_specialize);
 
     if(options.compile_mode == compile_modes::max)

@@ -326,7 +326,7 @@ compile_hip_code_object(context& ctx, const std::string& content, hip_compile_op
     options.additional_src_files.emplace_back("args.hpp", args_hpp);
 
     // Named-field construction, not positional aggregate-init: code_object_op has several fields
-    // after output_arg (lds_carveout, cluster_size, warp_specialize, ...) that this generic HIP
+    // after output_arg (lds_carveout, cluster_size, ...) that this generic HIP
     // compile path does not set, and positional init is fragile against field reordering (it
     // previously relied on options.annotations landing exactly in code_object_op's own
     // now-reordered annotations slot).

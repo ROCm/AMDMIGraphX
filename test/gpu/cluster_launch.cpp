@@ -21,8 +21,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  */
-// code_object_op's cluster_size/warp_specialize accessors, modeled on lds_carveout.cpp. These do
-// not need a GPU.
+// code_object_op's cluster_size accessors, modeled on lds_carveout.cpp. These do not need a GPU.
 #include <migraphx/gpu/code_object_op.hpp>
 #include <migraphx/ranges.hpp>
 #include <migraphx/serialize.hpp>
@@ -42,7 +41,7 @@ std::string print(const migraphx::gpu::code_object_op& op)
 TEST_CASE(cluster_size_default)
 {
     migraphx::gpu::code_object_op op;
-    EXPECT(op.get_cluster_size() == 1);
+    EXPECT(op.cluster_size == 1);
     EXPECT(not migraphx::contains(print(op), "cluster_size"));
 }
 
@@ -50,84 +49,43 @@ TEST_CASE(cluster_size_default)
 TEST_CASE(cluster_size_one_records_nothing)
 {
     migraphx::gpu::code_object_op op;
-    op.set_cluster_size(1);
-    EXPECT(op.get_cluster_size() == 1);
+    op.cluster_size = 1;
+    EXPECT(op.cluster_size == 1);
 }
 
 TEST_CASE(cluster_size_set)
 {
     migraphx::gpu::code_object_op op;
-    op.set_cluster_size(4);
-    EXPECT(op.get_cluster_size() == 4);
+    op.cluster_size = 4;
+    EXPECT(op.cluster_size == 4);
     EXPECT(migraphx::contains(print(op), "cluster_size"));
 }
 
 TEST_CASE(cluster_size_round_trip)
 {
     migraphx::gpu::code_object_op op;
-    op.symbol_name = "kernel";
-    op.set_cluster_size(8);
-    auto loaded = migraphx::from_value<migraphx::gpu::code_object_op>(migraphx::to_value(op));
-    EXPECT(loaded.get_cluster_size() == 8);
+    op.symbol_name  = "kernel";
+    op.cluster_size = 8;
+    auto loaded     = migraphx::from_value<migraphx::gpu::code_object_op>(migraphx::to_value(op));
+    EXPECT(loaded.cluster_size == 8);
     EXPECT(loaded.symbol_name == "kernel");
 
     migraphx::gpu::code_object_op unset;
     unset.symbol_name = "kernel";
     auto loaded_unset =
         migraphx::from_value<migraphx::gpu::code_object_op>(migraphx::to_value(unset));
-    EXPECT(loaded_unset.get_cluster_size() == 1);
+    EXPECT(loaded_unset.cluster_size == 1);
 }
 
-TEST_CASE(warp_specialize_default)
+// Both fields coexist and survive a round trip together, e.g. a clustered kernel with a carveout.
+TEST_CASE(cluster_size_and_lds_carveout_together)
 {
     migraphx::gpu::code_object_op op;
-    EXPECT(not op.get_warp_specialize());
-    EXPECT(not migraphx::contains(print(op), "warp_specialize"));
-}
-
-// false is the default and records nothing
-TEST_CASE(warp_specialize_false_records_nothing)
-{
-    migraphx::gpu::code_object_op op;
-    op.set_warp_specialize(false);
-    EXPECT(not op.get_warp_specialize());
-}
-
-TEST_CASE(warp_specialize_set)
-{
-    migraphx::gpu::code_object_op op;
-    op.set_warp_specialize(true);
-    EXPECT(op.get_warp_specialize());
-    EXPECT(migraphx::contains(print(op), "warp_specialize"));
-}
-
-TEST_CASE(warp_specialize_round_trip)
-{
-    migraphx::gpu::code_object_op op;
-    op.symbol_name = "kernel";
-    op.set_warp_specialize(true);
-    auto loaded = migraphx::from_value<migraphx::gpu::code_object_op>(migraphx::to_value(op));
-    EXPECT(loaded.get_warp_specialize());
-
-    migraphx::gpu::code_object_op unset;
-    unset.symbol_name = "kernel";
-    auto loaded_unset =
-        migraphx::from_value<migraphx::gpu::code_object_op>(migraphx::to_value(unset));
-    EXPECT(not loaded_unset.get_warp_specialize());
-}
-
-// Both annotations coexist and survive a round trip together, e.g. a clustered warp-specialized
-// kernel with a carveout too.
-TEST_CASE(cluster_size_and_warp_specialize_together)
-{
-    migraphx::gpu::code_object_op op;
-    op.set_cluster_size(2);
-    op.set_warp_specialize(true);
-    op.set_lds_carveout(100);
-    auto loaded = migraphx::from_value<migraphx::gpu::code_object_op>(migraphx::to_value(op));
-    EXPECT(loaded.get_cluster_size() == 2);
-    EXPECT(loaded.get_warp_specialize());
-    EXPECT(loaded.get_lds_carveout() == 100);
+    op.cluster_size = 2;
+    op.lds_carveout = 100;
+    auto loaded     = migraphx::from_value<migraphx::gpu::code_object_op>(migraphx::to_value(op));
+    EXPECT(loaded.cluster_size == 2);
+    EXPECT(loaded.lds_carveout == 100);
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

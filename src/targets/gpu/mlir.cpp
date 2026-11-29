@@ -35,7 +35,6 @@
 #include <migraphx/gpu/mlir.hpp>
 #include <migraphx/gpu/prepare_mlir.hpp>
 #include <numeric>
-#include <optional>
 #include <ostream>
 #include <tuple>
 
@@ -53,6 +52,10 @@
 #include <mutex>
 // Version 7 adds the rock.lds_carveout kernel attribute, which tells rocMLIR the L1/LDS split the
 // kernel is launched with. Version 6 has no such attribute and is still supported.
+//
+// Separately, version 4 of the Rock C API (MLIR_ROCK_C_API_VERSION) lets rocMLIR build the tuning
+// space for the numCTAs and warp-specialization requests and own the carveout. It is used when
+// available; older libraries ignore those two requests and keep the handling above.
 #if !defined(MLIR_MIGRAPHX_DIALECT_API_VERSION) || MLIR_MIGRAPHX_DIALECT_API_VERSION < 6 || \
     MLIR_MIGRAPHX_DIALECT_API_VERSION > 7
 #warning "Incompatible version of rocMLIR library used, disabling"
@@ -77,7 +80,6 @@
 #include <migraphx/gpu/context.hpp>
 #include <migraphx/gpu/compile_gen.hpp>
 #include <migraphx/gpu/device_name.hpp>
-#include <migraphx/gpu/mlir_perf_config.hpp>
 #include <migraphx/gpu/perfdb.hpp>
 #include <migraphx/gpu/tuning_config.hpp>
 #include <migraphx/iterator_for.hpp>
@@ -651,12 +653,15 @@ struct mlir_program
         {
             ops.add_attributes({{"rock.float16_accumulation", std::uint64_t{1}}});
         }
-#if MLIR_MIGRAPHX_DIALECT_API_VERSION >= 7
+#if MLIR_ROCK_C_API_VERSION < 4 && MLIR_MIGRAPHX_DIALECT_API_VERSION >= 7
         // The L1/LDS split the kernel is launched with, so that rocMLIR compiles against the LDS
-        // budget at that carveout. Absent means the driver's default split.
+        // budget at that carveout. Absent means the driver's default split. Newer libraries set it
+        // through mlirRockSetLDSCarveout instead, see parse().
         if(lds_carveout >= 0)
         {
-            ops.add_attributes({{"rock.lds_carveout", static_cast<std::uint64_t>(lds_carveout)}});
+            // The attribute type has no signed integer alternative
+            const std::uint64_t carveout = lds_carveout;
+            ops.add_attributes({{"rock.lds_carveout", carveout}});
         }
 #endif
         ops.add_region(std::move(region));
@@ -873,13 +878,6 @@ struct mlir_program
             {
                 pp =
                     problem_params{ins->get_operator(), to_shapes(ins->inputs()), ins->get_shape()};
-                // Warp specialization is only requested for an eligible FP16 gemm/convolution;
-                // this is a module-level check the (MLIR-unaware) perf-config helpers cannot do.
-                if(not has_half_gemm)
-                    has_half_gemm =
-                        std::any_of(ins->inputs().begin(), ins->inputs().end(), [](auto in) {
-                            return in->get_shape().type() == shape::half_type;
-                        });
             }
 
             std::vector<MlirValue> inputs;
@@ -910,6 +908,12 @@ struct mlir_program
                 ins_map[ins] = outputs.front();
             }
         }
+#if MLIR_ROCK_C_API_VERSION >= 4
+        // rocMLIR owns the carveout: it validates the request and compiles against the LDS budget
+        // at that split. Left alone when unset, so modules without a carveout are unchanged.
+        if(lds_carveout >= 0 and not mlirRockSetLDSCarveout(mmodule.get(), lds_carveout))
+            MIGRAPHX_THROW("rocMLIR rejected lds_carveout " + std::to_string(lds_carveout));
+#endif
     }
 
     void run_high_level_pipeline()
@@ -992,12 +996,18 @@ struct mlir_program
         op.local                           = local;
         // grid_global is local * (number of clusters); the real launch grid is that many
         // workgroups per cluster, so it scales by the cluster size (1 when not clustered).
-        op.global = grid_global * std::max<std::size_t>(cluster, 1);
-        op.set_cluster_size(cluster);
+        op.global       = grid_global * std::max<std::size_t>(cluster, 1);
+        op.cluster_size = cluster;
+#if MLIR_ROCK_C_API_VERSION >= 4
+        // Launch with the split rocMLIR compiled the kernel against
+        std::int32_t carveout = -1;
+        if(not mlirRockGetLDSCarveout(mmodule.get(), &carveout))
+            MIGRAPHX_THROW("Failed to read the lds_carveout of the MLIR kernel");
+        op.lds_carveout = carveout;
+#else
         // Launch with the same split the kernel was compiled against
-        op.set_lds_carveout(lds_carveout);
-        if(get_perf_config_field(solution.to<std::string>(), "useWarpSpecialize").value_or(-1) == 1)
-            op.set_warp_specialize(true);
+        op.lds_carveout = lds_carveout;
+#endif
         return op;
     }
 
@@ -1009,57 +1019,39 @@ struct mlir_program
         num_chiplets         = device.get_chiplet_count();
         float16_accumulation = migraphx_ctx.get_mlir_float16_accumulation();
         lds_carveout         = get_lds_carveout(migraphx_ctx);
-        // rocMLIR's own documented maximum cluster size; forwarded unconditionally regardless of
-        // device, since rocMLIR (not MIGraphX) owns the decision of whether the device can
-        // actually honor a cluster size above 1.
-        max_cluster_size    = 16;
-        num_ctas_opt        = resolve_num_ctas(migraphx_ctx);
-        warp_specialize_opt = resolve_warp_specialize(migraphx_ctx);
+        num_ctas_opt         = migraphx_ctx.get_mlir_num_ctas();
+        warp_specialize_opt  = migraphx_ctx.get_mlir_warp_specialize();
+#if MLIR_ROCK_C_API_VERSION < 4
+        if(num_ctas_opt != 1 or warp_specialize_opt != warp_specialize_mode::off)
+        {
+            static std::once_flag warned_old;
+            std::call_once(warned_old, [&] {
+                log::warn() << "mlir_num_ctas and mlir_warp_specialize are ignored: this rocMLIR "
+                               "library is too old to build the tuning space for them";
+            });
+        }
+#endif
     }
 
-    // mlir_num_ctas/mlir_warp_specialize are forwarded as requested, with no device check here:
-    // rocMLIR owns whether the device can honor the request and rejects or ignores it if not.
-    static int resolve_num_ctas(const context& migraphx_ctx)
+#if MLIR_ROCK_C_API_VERSION >= 4
+    // The numCTAs and warp-specialization requests, forwarded with no device check. rocMLIR
+    // decides which candidates can honor them, so the tuning space it returns is already what
+    // should be benchmarked, and it records the requests in the tuning key.
+    RocmlirTuningSpaceOptions get_tuning_space_options() const
     {
-        return migraphx_ctx.get_mlir_num_ctas();
+        RocmlirTuningSpaceOptions options = {};
+        options.numCTAsRequest            = num_ctas_opt;
+        switch(warp_specialize_opt)
+        {
+        case warp_specialize_mode::off: options.warpSpecialize = RocmlirWarpSpecializeOff; break;
+        case warp_specialize_mode::tune: options.warpSpecialize = RocmlirWarpSpecializeTune; break;
+        case warp_specialize_mode::force:
+            options.warpSpecialize = RocmlirWarpSpecializeForce;
+            break;
+        }
+        return options;
     }
-
-    static warp_specialize_mode resolve_warp_specialize(const context& migraphx_ctx)
-    {
-        return migraphx_ctx.get_mlir_warp_specialize();
-    }
-
-    // Rewrites the candidate list for the resolved mlir_num_ctas / mlir_warp_specialize options,
-    // and records them in the problem key so a winner tuned under one setting is not reused
-    // under another.
-    void apply_mlir_candidate_options(tuning_config& tc) const
-    {
-        if(num_ctas_opt == 1 and warp_specialize_opt == warp_specialize_mode::off)
-            return;
-
-        std::vector<std::string> solutions;
-        solutions.reserve(tc.solutions.size());
-        for(const auto& s : tc.solutions)
-            solutions.push_back(s.to<std::string>());
-
-        if(num_ctas_opt != 1)
-            solutions = apply_num_ctas(solutions, num_ctas_opt, max_cluster_size);
-
-        // With numCTAs rewritten above, only candidates still at numCTAs=1 are eligible here, so
-        // clustering and warp specialization do not compete for the same kernel.
-        if(warp_specialize_opt != warp_specialize_mode::off and has_half_gemm)
-            solutions = apply_warp_specialize(solutions, warp_specialize_opt);
-
-        tc.solutions.assign(solutions.begin(), solutions.end());
-
-        std::string suffix;
-        if(num_ctas_opt != 1)
-            suffix += " -mlir_num_ctas " + std::to_string(num_ctas_opt);
-        if(warp_specialize_opt != warp_specialize_mode::off)
-            suffix += " -mlir_warp_specialize " + to_string(warp_specialize_opt);
-        if(not suffix.empty())
-            tc.problem = tc.problem.to<std::string>() + suffix;
-    }
+#endif
 
     // The carveout to compile and launch with: the context's value, forwarded unconditionally
     // with no device check. Unset (-1, the driver's default split) on every device unless
@@ -1067,7 +1059,7 @@ struct mlir_program
     static int get_lds_carveout(const context& migraphx_ctx)
     {
         const int carveout = migraphx_ctx.get_lds_carveout();
-#if MLIR_MIGRAPHX_DIALECT_API_VERSION < 7
+#if MLIR_ROCK_C_API_VERSION < 4 && MLIR_MIGRAPHX_DIALECT_API_VERSION < 7
         if(carveout >= 0)
         {
             static std::once_flag warned_old;
@@ -1122,7 +1114,17 @@ struct mlir_program
             exhaustive ? RocmlirTuningParamSetKindFull : RocmlirTuningParamSetKindQuick;
         if(enabled(MIGRAPHX_MLIR_TUNE_EXHAUSTIVE{}))
             tuning_mode = RocmlirTuningParamSetKindExhaustive;
+#if MLIR_ROCK_C_API_VERSION >= 4
+        const auto space_options = get_tuning_space_options();
+        mlir_tuning_space params{
+            mlirRockTuningSpaceCreateWithOptions(mmodule.get(), tuning_mode, &space_options)};
+        if(params.get().ptr == nullptr)
+            MIGRAPHX_THROW("rocMLIR rejected the tuning space request: mlir_num_ctas=" +
+                           std::to_string(num_ctas_opt) +
+                           ", mlir_warp_specialize=" + to_string(warp_specialize_opt));
+#else
         mlir_tuning_space params{mlirRockTuningSpaceCreate(mmodule.get(), tuning_mode)};
+#endif
         const auto limit =
             value_of(MIGRAPHX_MLIR_TUNE_LIMIT{}, std::numeric_limits<std::size_t>::max());
         for(auto i : range(std::min<std::size_t>(limit, mlirRockTuningGetNumParams(params.get()))))
@@ -1140,8 +1142,15 @@ struct mlir_program
                 std::string(perf_key.begin(), perf_key.begin() + perf_key_bytes));
         }
         std::array<char, ROCMLIR_TUNING_KEY_BUFSZ> tuning_key;
+#if MLIR_ROCK_C_API_VERSION >= 4
+        // The key records the numCTAs and warp-specialization requests, so a config tuned under
+        // one request is not reused under another.
+        size_t tuning_key_bytes = mlirRockTuningGetKeyWithOptions(
+            mmodule.get(), &space_options, tuning_key.data(), tuning_key.size());
+#else
         size_t tuning_key_bytes =
             mlirRockTuningGetKey(mmodule.get(), tuning_key.data(), tuning_key.size());
+#endif
         if(tuning_key_bytes > tuning_key.size())
             MIGRAPHX_THROW("Tuning table key was " + std::to_string(tuning_key_bytes) +
                            " bytes and thus too long");
@@ -1150,8 +1159,11 @@ struct mlir_program
         // suffix is the matching rocmlir-gen flag, so the key still reproduces the kernel.
         if(float16_accumulation)
             problem += " -float16-accumulation";
+        // The fastest config depends on the split the kernel is launched with, so tuning results
+        // for different carveouts are kept apart. Keys without a carveout are unchanged.
+        if(lds_carveout >= 0)
+            problem += " -lds_carveout " + std::to_string(lds_carveout);
         tc.problem = std::move(problem);
-        apply_mlir_candidate_options(tc);
         return tc;
     }
 
@@ -1266,15 +1278,10 @@ struct mlir_program
     bool float16_accumulation = false;
     // Percentage of the L1/LDS storage given to LDS, or -1 for the driver's default split
     int lds_carveout = -1;
-    // Resolved mlir_num_ctas backend option (0, 1, 2, 4, 8 or 16; 1 means no clusters)
+    // The mlir_num_ctas backend option (0, 1, 2, 4, 8 or 16; 1 asks for no clusters)
     int num_ctas_opt = 1;
-    // Largest cluster size this device may be asked for (1 when it has no multi-CTA support)
-    int max_cluster_size = 1;
-    // Resolved mlir_warp_specialize backend option
+    // The mlir_warp_specialize backend option
     warp_specialize_mode warp_specialize_opt = warp_specialize_mode::off;
-    // Whether the parsed module has a dot/convolution with a half (fp16) operand; warp
-    // specialization is only ever requested for such a kernel.
-    bool has_half_gemm = false;
     std::string sym_name;
 };
 
@@ -1509,49 +1516,19 @@ mlir_code_object compile_mlir(const context& migraphx_ctx,
         std::cout << mlir_print(&mlirOperationPrint, mod_op) << std::endl;
     }
 
-    // In force mode, a solution rocMLIR rejects with warp specialization on is recompiled with it
-    // turned back off, using a fresh mlir_program (mp's MLIR module is left partway through a
-    // failed pipeline run). Without this, one ineligible kernel aborts the whole compile; see
-    // BUILD_DEBUG_HISTORY.md's "Warp specialization" section for the cases this covers. Built
-    // lazily: this is on the hot path of every candidate compile, and most never need a retry.
-    std::optional<mlir_program> retry_mp;
-    mlir_program* compiled_mp = &mp;
-    code_object_op co;
-    try
-    {
-        co = mp.compile(solution);
-    }
-    catch(const std::exception& e)
-    {
-        const auto* sol_str = solution.if_string();
-        const bool ws_requested =
-            sol_str != nullptr and
-            get_perf_config_field(*sol_str, "useWarpSpecialize").value_or(-1) == 1;
-        if(mp.warp_specialize_opt != warp_specialize_mode::force or not ws_requested)
-            throw;
-        log::info() << "MLIR rejected warp specialization for this kernel (" << e.what()
-                    << "); compiling without it";
-        value fallback = set_perf_config_field(*sol_str, "useWarpSpecialize", -1);
-        retry_mp.emplace();
-        retry_mp->set_gpu_properties(migraphx_ctx);
-        retry_mp->parse(m, shapes);
-        co          = retry_mp->compile(fallback);
-        compiled_mp = &*retry_mp;
-    }
+    auto co            = mp.compile(solution);
     co.expected_inputs = in_shapes;
     co.output          = in_shapes.back();
 
     mlir_code_object mco;
     mco.cop                 = co;
-    size_t num_prefill_args = mlirGetNumPrefillArgs(compiled_mp->mmodule.get());
+    size_t num_prefill_args = mlirGetNumPrefillArgs(mp.mmodule.get());
     if(num_prefill_args > 0)
     {
         std::vector<size_t> prefill_indices(num_prefill_args);
         std::vector<MlirAttribute> prefill_mlir_values(num_prefill_args);
-        mlirGetPrefillArgsInfo(compiled_mp->mmodule.get(),
-                               prefill_indices.data(),
-                               prefill_mlir_values.data(),
-                               num_prefill_args);
+        mlirGetPrefillArgsInfo(
+            mp.mmodule.get(), prefill_indices.data(), prefill_mlir_values.data(), num_prefill_args);
         std::vector<value> prefill_values(prefill_mlir_values.size());
         std::transform(prefill_mlir_values.begin(),
                        prefill_mlir_values.end(),

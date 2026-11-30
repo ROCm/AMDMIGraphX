@@ -130,9 +130,8 @@ struct parse_if : op_parser<parse_if>
 
                         // Add padded version; replace_return updates the
                         // module's return list without touching internal refs.
-                            auto padded = mod->add_instruction(
-                            make_op("pad", {{"pads", pads}, {"value", 0.0f}}),
-                            returns[i]);
+                        auto padded = mod->add_instruction(
+                            make_op("pad", {{"pads", pads}, {"value", 0.0f}}), returns[i]);
                         new_returns.push_back(padded);
                     }
                     mod->replace_return(new_returns);

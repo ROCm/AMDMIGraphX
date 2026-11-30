@@ -66,6 +66,15 @@ set_tests_properties(test_env PROPERTIES
     ENVIRONMENT "MIGRAPHX_TEST_ENV_SET_VALUE=16;MIGRAPHX_TEST_ENV_SET_STRING=x"
 )
 
+if(NOT WIN32)
+    # A shared library whose constructor does a failed dlsym lookup, used by test_dynamic_loader_test
+    add_library(migraphx_test_stale_dlerror SHARED dynamic_loader/stale_dlerror.cpp)
+    target_link_libraries(migraphx_test_stale_dlerror ${CMAKE_DL_LIBS})
+    add_dependencies(test_dynamic_loader_test migraphx_test_stale_dlerror)
+    target_compile_definitions(test_dynamic_loader_test PRIVATE
+        MIGRAPHX_TEST_STALE_DLERROR_LIB="$<TARGET_FILE:migraphx_test_stale_dlerror>")
+endif()
+
 if(MIGRAPHX_ENABLE_GPU)
     # gpu tests
     file(GLOB GPU_TESTS CONFIGURE_DEPENDS gpu/*.cpp)

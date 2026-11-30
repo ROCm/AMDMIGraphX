@@ -61,7 +61,16 @@ struct dynamic_loader_impl
                  manage_deleter<decltype(&dlclose), &dlclose>{}),
           temp(std::move(t))
     {
-        check_load_error();
+        // dlopen reports a failure by returning nullptr, and only then is dlerror meaningful.
+        // A successful load can leave a stale message pending, e.g. when a library constructor
+        // does a failed dlsym lookup for an optional symbol (rocprofiler-register looks up
+        // rocprofiler_configure when a HIP library is loaded and no profiler tool is present).
+        if(handle == nullptr)
+        {
+            check_load_error();
+            MIGRAPHX_THROW("Dynamic loading failed for " + p.string());
+        }
+        check_load_error(true);
     }
 
 #if defined(__GNUC__) && !defined(__clang__)

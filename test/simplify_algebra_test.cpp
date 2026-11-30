@@ -1927,16 +1927,62 @@ TEST_CASE(simplify_unit_mult_const)
 
 TEST_CASE(simplify_unit_add_scalar_keeps_rank)
 {
-    // The squeeze is a scalar while the add has rank 1, which the unsqueeze reads; replacing the
-    // add by the scalar would make the unsqueeze rank 1
+    // The add moves out of the squeeze, which makes a scalar, and adding 0 then goes away; the
+    // unsqueeze keeps the rank 2 of the output
+    migraphx::shape s{migraphx::shape::int32_type, {1}};
     migraphx::module m1;
     {
-        auto x    = m1.add_parameter("x", {migraphx::shape::int32_type, {1}});
+        auto x    = m1.add_parameter("x", s);
         auto sq   = m1.add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), x);
-        auto zero = m1.add_literal(migraphx::literal{{migraphx::shape::int32_type, {1}}, {0}});
+        auto zero = m1.add_literal(migraphx::literal{s, {0}});
         auto add  = m1.add_instruction(migraphx::make_op("add"), sq, zero);
         auto unsq = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), add);
         m1.add_return({unsq});
+    }
+    run_pass(m1);
+    migraphx::module m2;
+    {
+        auto x    = m2.add_parameter("x", s);
+        auto unsq = m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), x);
+        m2.add_return({unsq});
+    }
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_scalar_squeeze_add)
+{
+    migraphx::shape s{migraphx::shape::int32_type, {1}};
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto sq    = m1.add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), x);
+        auto three = m1.add_literal(migraphx::literal{s, {3}});
+        auto add   = m1.add_instruction(migraphx::make_op("add"), sq, three);
+        auto unsq  = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), add);
+        m1.add_return({unsq});
+    }
+    run_pass(m1);
+    migraphx::module m2;
+    {
+        auto x     = m2.add_parameter("x", s);
+        auto three = m2.add_literal(migraphx::literal{s, {3}});
+        auto add   = m2.add_instruction(migraphx::make_op("add"), x, three);
+        auto unsq  = m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), add);
+        m2.add_return({unsq});
+    }
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_scalar_squeeze_add_scalar)
+{
+    // Both inputs are scalars, so the add is a scalar too and does not give back the shape of x
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", {migraphx::shape::int32_type, {1}});
+        auto sq    = m1.add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), x);
+        auto three = m1.add_literal(int32_t{3});
+        auto add   = m1.add_instruction(migraphx::make_op("add"), sq, three);
+        m1.add_return({m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), add)});
     }
     migraphx::module m2 = m1;
     run_pass(m1);

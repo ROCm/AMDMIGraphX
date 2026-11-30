@@ -113,13 +113,8 @@ static void create_pointwise_modules(module_pass_manager& mpm)
             if(contains(param_map, input))
                 continue;
             auto scalar = get_scalar(input);
-            // A result of one element that is not a scalar may get its rank only from such an
-            // input, as when a scalar is added to a tensor of one element, so it stays an input
-            const auto& out = ins->get_shape();
-            bool keeps_rank = not out.dynamic() and out.elements() == 1 and not out.scalar() and
-                              not input->get_shape().scalar();
             // Have dynamic shapes always get put into a pointwise module even if scalar input
-            if(scalar.empty() or input->get_shape().dynamic() or keeps_rank)
+            if(scalar.empty() or input->get_shape().dynamic())
             {
                 pointwise_inputs.push_back(input);
                 param_map[input] =
@@ -144,7 +139,13 @@ static void create_pointwise_modules(module_pass_manager& mpm)
         auto r = pm->add_instruction(ins->get_operator(), inputs);
         pm->add_return({r});
 
-        mpm.get_module().replace_instruction(ins, make_op("pointwise"), pointwise_inputs, {pm});
+        auto& m         = mpm.get_module();
+        auto fused      = m.insert_instruction(ins, make_op("pointwise"), pointwise_inputs, {pm});
+        const auto& out = ins->get_shape();
+        // The literals are fused, so a scalar input can make the result a scalar
+        if(fused->get_shape().scalar() and not out.scalar())
+            fused = m.insert_instruction(ins, make_op("reshape", {{"dims", out.lens()}}), fused);
+        m.replace_instruction(ins, fused);
     }
 }
 

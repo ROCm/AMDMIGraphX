@@ -764,7 +764,7 @@ TEST_CASE(check_external_libraries_refuses_ck)
     auto out = m.add_parameter("output", s);
     auto ck  = m.add_instruction(
         migraphx::make_op("gpu::precompile_op",
-                           {{"op", migraphx::to_value(migraphx::make_op("gpu::ck_gemm"))}}),
+                          {{"op", migraphx::to_value(migraphx::make_op("gpu::ck_gemm"))}}),
         {a, b, out},
         {});
     m.add_return({ck});

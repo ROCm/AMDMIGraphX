@@ -149,12 +149,8 @@ struct parse_if : op_parser<parse_if>
                     max_shapes.push_back(then_out_shapes[i].with_lens(max_lens));
                 }
 
-                    pad_to_max(then_mdl, then_out_shapes, max_shapes);
-                    pad_to_max(else_mdl, else_out_shapes, max_shapes);
-
-                }
-                make_standard_return(then_mdl);
-                make_standard_return(else_mdl);
+                pad_to_max(then_mdl, then_out_shapes, max_shapes);
+                pad_to_max(else_mdl, else_out_shapes, max_shapes);
             }
 
         auto if_ret = info.add_instruction(make_op("if"), args, {then_mdl, else_mdl});

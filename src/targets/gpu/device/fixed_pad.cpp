@@ -53,9 +53,8 @@ fixed_pad_base_impl(hipStream_t stream, const argument& result, const argument& 
                 auto input_bounds = input.get_shape().lens;
                 auto idx          = output.get_shape().multi(i);
 
-                bool in_bounds = sequence(idx.size(), [&](auto... js) {
-                    return ((idx[js] < input_bounds[js]) and ...);
-                });
+                bool in_bounds = sequence(
+                    idx.size(), [&](auto... js) { return ((idx[js] < input_bounds[js]) and ...); });
 
                 output[idx] = in_bounds ? input[idx] : pad_value;
             });

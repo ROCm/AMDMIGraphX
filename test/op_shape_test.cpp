@@ -3835,7 +3835,8 @@ TEST_CASE(pad_sym_pads_static_input)
     auto n = var("n", {1, 8});
     migraphx::shape input{migraphx::shape::float_type, {3, 4}};
     migraphx::shape pads_input{migraphx::shape::int64_type, {4}};
-    auto op = migraphx::make_op("pad", {{"pads", migraphx::value::array{0, 0, migraphx::to_value(n), 0}}});
+    auto op = migraphx::make_op("pad",
+                                {{"pads", migraphx::value::array{0, 0, migraphx::to_value(n), 0}}});
     expect_shape(migraphx::shape{migraphx::shape::float_type, {dd{n + 3}, dd{lit(4)}}},
                  op,
                  input,
@@ -3860,9 +3861,9 @@ TEST_CASE(pad_sym_pads_without_pads_input)
 {
     auto n = var("n", {1, 8});
     migraphx::shape input{migraphx::shape::float_type, {3, 4}};
-    throws_shape(
-        migraphx::make_op("pad", {{"pads", migraphx::value::array{0, 0, migraphx::to_value(n), 0}}}),
-        input);
+    throws_shape(migraphx::make_op(
+                     "pad", {{"pads", migraphx::value::array{0, 0, migraphx::to_value(n), 0}}}),
+                 input);
 }
 
 TEST_CASE(pad_sym_pads_range_input)
@@ -3870,10 +3871,10 @@ TEST_CASE(pad_sym_pads_range_input)
     auto n = var("n", {1, 8});
     migraphx::shape input{migraphx::shape::float_type, {{1, 4}, {4, 4}}};
     migraphx::shape pads_input{migraphx::shape::int64_type, {4}};
-    throws_shape(
-        migraphx::make_op("pad", {{"pads", migraphx::value::array{0, 0, migraphx::to_value(n), 0}}}),
-        input,
-        pads_input);
+    throws_shape(migraphx::make_op(
+                     "pad", {{"pads", migraphx::value::array{0, 0, migraphx::to_value(n), 0}}}),
+                 input,
+                 pads_input);
 }
 
 TEST_CASE(pad_pads_count)

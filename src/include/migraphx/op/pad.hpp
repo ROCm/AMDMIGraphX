@@ -182,8 +182,7 @@ struct pad
             {
                 auto len = static_cast<int64_t>(input_lens[i]) + run_pads[i] + run_pads[i + ndim];
                 if(len < 0)
-                    MIGRAPHX_THROW("PAD: pads input makes axis " + std::to_string(i) +
-                                   " negative");
+                    MIGRAPHX_THROW("PAD: pads input makes axis " + std::to_string(i) + " negative");
                 lens[i] = len;
             }
             output_shape = shape{input_shape.type(), lens};

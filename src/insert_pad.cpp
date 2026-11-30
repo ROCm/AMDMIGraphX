@@ -97,7 +97,8 @@ static void update_pooling(const instruction_ref& input, const instruction_ref& 
         // maxpool uses lowest value for padding
         pad_val = std::numeric_limits<float>::lowest();
     }
-    auto pad_op   = m.insert_instruction(ins, op::pad{{padding.begin(), padding.end()}, pad_val}, input);
+    auto pad_op =
+        m.insert_instruction(ins, op::pad{{padding.begin(), padding.end()}, pad_val}, input);
 
     auto new_inputs    = ins->inputs();
     new_inputs.front() = pad_op;

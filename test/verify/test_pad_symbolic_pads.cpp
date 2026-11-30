@@ -41,8 +41,8 @@ struct test_pad_symbolic_pads : verify_program<test_pad_symbolic_pads>
         auto n = s.dyn_dims().front().sym_expr;
 
         auto int64 = [&](const std::vector<int64_t>& v) {
-            return mm->add_literal(migraphx::literal{
-                migraphx::shape{migraphx::shape::int64_type, {v.size()}}, v});
+            return mm->add_literal(
+                migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {v.size()}}, v});
         };
         auto dims = mm->add_instruction(migraphx::make_op("dimensions_of", {{"end", 2}}), x);
         auto rows = mm->add_instruction(

@@ -54,8 +54,8 @@ struct analyze_pad : analyzer<analyze_pad>
                 return padded_axis(fill_kind::zero, false);
             return axis_desc{};
         };
-        auto result =
-            analyze_axes(ins, std::vector<std::size_t>{1}, [](std::size_t) { return true; }, input_rule);
+        auto result = analyze_axes(
+            ins, std::vector<std::size_t>{1}, [](std::size_t) { return true; }, input_rule);
         result.freezer = freeze;
         return result;
     }

@@ -60,9 +60,9 @@ TEST_CASE(pad_sym_pads_test)
     auto pads = mm->add_parameter("pads", pads_shape);
     auto n    = migraphx::sym::var("n", {0, 4});
     mm->add_instruction(
-        migraphx::make_op("pad",
-                          {{"pads", migraphx::value::array{0, 0, migraphx::to_value(n), 0}},
-                           {"value", -1.0f}}),
+        migraphx::make_op(
+            "pad",
+            {{"pads", migraphx::value::array{0, 0, migraphx::to_value(n), 0}}, {"value", -1.0f}}),
         l0,
         pads);
     p.compile(migraphx::make_target("ref"));
@@ -77,8 +77,8 @@ TEST_CASE(pad_sym_pads_test)
     EXPECT(results_vector0 == std::vector<float>{1, 2, 3, 4, -1, -1});
 
     std::vector<int64_t> pads_data1 = {0, 0, 2, 0};
-    params["pads"] = migraphx::argument(pads_shape, pads_data1.data());
-    auto result1   = p.eval(params).back();
+    params["pads"]                  = migraphx::argument(pads_shape, pads_data1.data());
+    auto result1                    = p.eval(params).back();
     EXPECT(result1.get_shape() == migraphx::shape{migraphx::shape::float_type, {4, 2}});
     std::vector<float> results_vector1;
     result1.visit([&](auto output) { results_vector1.assign(output.begin(), output.end()); });

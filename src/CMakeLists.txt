@@ -95,6 +95,7 @@ add_library(migraphx
     insert_select_module.cpp
     instruction.cpp
     instruction_traversal.cpp
+    int_like.cpp
     json.cpp
     layout_convolution.cpp
     lexing.cpp

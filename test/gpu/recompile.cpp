@@ -148,14 +148,29 @@ static void expect_nms_result(const migraphx::program& p)
     EXPECT(indices == std::vector<std::int64_t>{0, 0, 3, 0, 0, 0, 0, 0, 5});
 }
 
-// An external library call or kernel, which recompile cannot regenerate for another device
+// Library calls, which recompile cannot regenerate for another device. Listed by hand on purpose,
+// so the tests check gpu::external_library instead of repeating it.
 static bool has_out_of_scope_kernel(const migraphx::program& p)
 {
+    static const std::vector<std::string> out_of_scope = {"gpu::gemm",
+                                                          "gpu::quant_gemm",
+                                                          "gpu::hip_gemm",
+                                                          "gpu::hip_quant_gemm",
+                                                          "gpu::hipblaslt_op",
+                                                          "gpu::convolution",
+                                                          "gpu::quant_convolution",
+                                                          "gpu::convolution_backwards",
+                                                          "gpu::miopen_op",
+                                                          "gpu::miopen_fusion",
+                                                          "gpu::conv_bias",
+                                                          "gpu::conv_bias_relu",
+                                                          "gpu::lrn",
+                                                          "gpu::pooling"};
+
     auto mods = p.get_modules();
-    return migraphx::any_of(mods, [](const auto* mod) {
-        return migraphx::any_of(migraphx::iterator_for(*mod), [](auto ins) {
-            return migraphx::gpu::external_library(ins).has_value();
-        });
+    return migraphx::any_of(mods, [&](const auto* mod) {
+        return migraphx::any_of(
+            *mod, [&](const auto& ins) { return migraphx::contains(out_of_scope, ins.name()); });
     });
 }
 
@@ -731,9 +746,22 @@ TEST_CASE(recompilable_refuses_external_dot)
     options.backend_options["mlir_use_specific_ops"] =
         migraphx::to_value(std::vector<std::string>{"!dot"});
 
-    bool refused = test::throws<migraphx::exception>(
-        [&] { p.compile(cross_target("gfx942"), options); }, "BLAS");
-    EXPECT(refused or not has_out_of_scope_kernel(p));
+    std::string error;
+    try
+    {
+        p.compile(cross_target("gfx942"), options);
+    }
+    catch(const migraphx::exception& e)
+    {
+        error = e.what();
+    }
+    if(error.empty())
+    {
+        EXPECT(not has_out_of_scope_kernel(p));
+        return;
+    }
+    EXPECT(migraphx::contains(error, "cannot use external libraries"));
+    EXPECT(migraphx::contains(error, "(rocBLAS)") or migraphx::contains(error, "(hipBLASLt)"));
 }
 
 // Same as the dot, for a MIOpen convolution
@@ -750,9 +778,22 @@ TEST_CASE(recompilable_refuses_external_convolution)
     options.backend_options["mlir_use_specific_ops"] =
         migraphx::to_value(std::vector<std::string>{"!convolution"});
 
-    bool refused = test::throws<migraphx::exception>(
-        [&] { p.compile(cross_target("gfx942"), options); }, "(MIOpen)");
-    EXPECT(refused or not has_out_of_scope_kernel(p));
+    std::string error;
+    try
+    {
+        p.compile(cross_target("gfx942"), options);
+    }
+    catch(const migraphx::exception& e)
+    {
+        error = e.what();
+    }
+    if(error.empty())
+    {
+        EXPECT(not has_out_of_scope_kernel(p));
+        return;
+    }
+    EXPECT(migraphx::contains(error, "cannot use external libraries"));
+    EXPECT(migraphx::contains(error, "(MIOpen)"));
 }
 
 TEST_CASE(check_external_libraries_refuses_ck)

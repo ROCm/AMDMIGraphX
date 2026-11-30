@@ -37,6 +37,7 @@
 #include <test.hpp>
 #include <pointwise.hpp>
 #include <reduce.hpp>
+#include <tuple>
 #include <utility>
 
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_ENABLE_MLIR_INPUT_FUSION);
@@ -173,7 +174,10 @@ TEST_CASE(dot_outer_strided_view_in_if_branches)
     migraphx::program p1;
     {
         auto* mm             = p1.get_main_module();
-        auto [cond, view, w] = add_inputs(*mm);
+        migraphx::instruction_ref cond;
+        migraphx::instruction_ref view;
+        migraphx::instruction_ref w;
+        std::tie(cond, view, w) = add_inputs(*mm);
         auto branch          = [&](const std::string& name) {
             auto* bm = p1.create_module(name);
             bm->add_return({bm->add_instruction(migraphx::make_op("dot"), view, w)});
@@ -186,7 +190,10 @@ TEST_CASE(dot_outer_strided_view_in_if_branches)
     migraphx::program p2;
     {
         auto* mm             = p2.get_main_module();
-        auto [cond, view, w] = add_inputs(*mm);
+        migraphx::instruction_ref cond;
+        migraphx::instruction_ref view;
+        migraphx::instruction_ref w;
+        std::tie(cond, view, w) = add_inputs(*mm);
         auto branch          = [&](const std::string& name) {
             auto* bm = p2.create_module(name);
             auto* pm = p2.create_module(name + ":mlir_dot0");

@@ -325,7 +325,7 @@ get_fusable_input_op_stream(instruction_ref lower_input)
 }
 
 // The module being fused and the modules that enclose it
-static std::vector<const_module_ref> modules_in_scope(module_pass_manager& mpm)
+std::vector<const_module_ref> modules_in_scope(module_pass_manager& mpm)
 {
     std::vector<const_module_ref> result{&mpm.get_module()};
     auto parents = mpm.get_parent_modules();

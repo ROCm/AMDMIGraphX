@@ -28,7 +28,7 @@ TEST_CASE(pad_symbolic_pads_test)
 {
     using migraphx::sym::lit;
     using migraphx::sym::var;
-    // N is at most 8, so the pad to 10 rows does not end at the bound of N: concat a fill
+    // N is at most 8, so the pad to 10 rows does not end at the bound of N: a pad by 10 - N
     const auto n = var("N", {1, 8});
     const migraphx::shape x_shape{migraphx::shape::float_type, sym_dims({n, lit(4)})};
 
@@ -51,25 +51,14 @@ TEST_CASE(pad_symbolic_pads_test)
     table = mm->add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), table);
     auto pads = mm->add_instruction(migraphx::make_op("reshape", {{"dims", {-1}}}), table);
 
-    // The fill value, added last so it lands at the front of the module, where the parser puts it
-    auto fill =
-        mm->add_literal(migraphx::literal{migraphx::shape{migraphx::shape::float_type}, {0}});
-    auto fill_x_dims = mm->add_instruction(migraphx::make_op("dimensions_of", {{"end", 2}}), x);
-    auto pad_rows    = mm->add_instruction(
-        migraphx::make_op("slice", {{"axes", {0}}, {"starts", {2}}, {"ends", {3}}}), pads);
-    auto cols = mm->add_instruction(
-        migraphx::make_op("slice", {{"axes", {0}}, {"starts", {1}}, {"ends", {2}}}), fill_x_dims);
-    auto fill_dims =
-        mm->add_instruction(migraphx::make_op("concat", {{"axis", 0}}), pad_rows, cols);
-    // The pads resolve to 10 - N rows, so the padded output has the static size 10
-    std::vector<migraphx::shape::dynamic_dimension> dims{
-        migraphx::shape::dynamic_dimension{lit(10) - n},
-        migraphx::shape::dynamic_dimension{lit(4)}};
-    auto filled = mm->add_instruction(
-        migraphx::make_op("broadcast_with_dims", {{"out_dyn_dims", migraphx::to_value(dims)}}),
-        fill,
-        fill_dims);
-    auto ret = mm->add_instruction(migraphx::make_op("concat", {{"axis", 0}}), x, filled);
+    // The pads attribute holds 10 - N, and the pads input gives its value at run time
+    auto ret = mm->add_instruction(
+        migraphx::make_op(
+            "pad",
+            {{"pads", migraphx::value::array{0, 0, migraphx::to_value(lit(10) - n), 0}},
+             {"value", 0.0f}}),
+        x,
+        pads);
     mm->add_return({ret});
 
     migraphx::onnx_options options;

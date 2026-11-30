@@ -26,7 +26,9 @@
 #include <migraphx/ranges.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/make_op.hpp>
+#include <migraphx/int_like.hpp>
 #include <migraphx/op/pad.hpp>
+#include <migraphx/serialize.hpp>
 #include <migraphx/sym.hpp>
 
 namespace migraphx {
@@ -151,8 +153,8 @@ struct parse_pad : op_parser<parse_pad>
         return new_pads;
     }
 
-    // `pads` that are not constant but known as expressions over the symbols of the program: pad
-    // by concatenating the fill value, broadcast to the run-time pad size, along each padded axis
+    // `pads` that are not constant but known as expressions over the symbols of the program: a pad
+    // whose pads attribute holds the expressions, with the pads input for their run-time value
     instruction_ref parse_symbolic_pads(const onnx_parser& parser,
                                         const onnx_parser::node_info& info,
                                         const std::vector<instruction_ref>& args,
@@ -172,11 +174,16 @@ struct parse_pad : op_parser<parse_pad>
                            "input rank");
         }
 
-        const auto zero  = sym::lit(int64_t{0});
+        const auto zero = sym::lit(int64_t{0});
+        // Cropping by a pad that could be negative at run time is not supported
+        if(std::any_of(pads.begin(), pads.end(), [&](const auto& pad) {
+               return sym::strict_less(pad, zero).value_or(true);
+           }))
+            MIGRAPHX_THROW("PARSE_PAD: non-constant `pads` must be nonnegative");
+
         const auto value = parse_constant_value(parser, info, args);
         // Padding only at the end of each axis up to its upper bound, as for a pad to the maximum
-        // count of a data-dependent length, is fixed_pad: one op with a static output, instead of
-        // a concat along a symbolic axis
+        // count of a data-dependent length, is fixed_pad, whose output is static
         if(x->get_shape().symbolic() and std::all_of(pads.begin(),
                                                      pads.begin() + input_rank,
                                                      [&](const auto& pad) { return pad == zero; }))
@@ -192,49 +199,19 @@ struct parse_pad : op_parser<parse_pad>
             if(std::all_of(axes.begin(), axes.end(), padded_to_max))
                 return info.add_instruction(make_op("fixed_pad", {{"value", value}}), x);
         }
-        auto fill =
-            info.add_literal(literal{shape{x->get_shape().type()}, std::vector<float>{value}});
-        auto slice_of = [&](instruction_ref ins, std::size_t start, std::size_t end) {
-            return info.add_instruction(
-                make_op("slice", {{"axes", {0}}, {"starts", {start}}, {"ends", {end}}}), ins);
-        };
-        for(std::size_t axis = 0; axis < input_rank; axis++)
-        {
-            for(auto at_end : {false, true})
-            {
-                auto index      = axis + (at_end ? input_rank : 0);
-                const auto& pad = pads[index];
-                if(pad == zero)
-                    continue;
-                // A pad that could be negative at run time would crop, which a concat cannot do
-                if(sym::strict_less(pad, zero).value_or(true))
-                    MIGRAPHX_THROW("PARSE_PAD: non-constant `pads` must be nonnegative");
-                // The run-time dims of the fill: those of x, with the pad size on this axis
-                auto x_dims =
-                    info.add_instruction(make_op("dimensions_of", {{"end", input_rank}}), x);
-                std::vector<instruction_ref> parts;
-                if(axis > 0)
-                    parts.push_back(slice_of(x_dims, 0, axis));
-                parts.push_back(slice_of(args.at(1), index, index + 1));
-                if(axis + 1 < input_rank)
-                    parts.push_back(slice_of(x_dims, axis + 1, input_rank));
-                auto fill_dims =
-                    parts.size() == 1
-                        ? parts.front()
-                        : info.add_instruction(make_op("concat", {{"axis", 0}}), parts);
-                auto dims     = x->get_shape().to_symbolic().dyn_dims();
-                dims.at(axis) = shape::dynamic_dimension{pad};
-                auto filled   = info.add_instruction(
-                    make_op("broadcast_with_dims", {{"out_dyn_dims", to_value(dims)}}),
-                    fill,
-                    fill_dims);
-                std::vector<instruction_ref> inputs{filled, x};
-                if(at_end)
-                    std::swap(inputs.front(), inputs.back());
-                x = info.add_instruction(make_op("concat", {{"axis", axis}}), inputs);
-            }
-        }
-        return x;
+
+        // A pad that is a constant stays an integer
+        std::vector<int_like> pads_attr(pads.size());
+        std::transform(pads.begin(), pads.end(), pads_attr.begin(), [](const auto& pad) {
+            auto fixed = sym::fixed_value(pad);
+            return fixed.has_value() ? int_like{sym::to<int64_t>(*fixed)} : int_like{pad};
+        });
+        auto pads_input = args.at(1);
+        if(pads_input->get_shape().type() != shape::int64_type)
+            pads_input = info.add_instruction(
+                make_op("convert", {{"target_type", shape::int64_type}}), pads_input);
+        return info.add_instruction(
+            make_op("pad", {{"pads", to_value(pads_attr)}, {"value", value}}), x, pads_input);
     }
 
     instruction_ref parse(const op_desc& /*opd*/,

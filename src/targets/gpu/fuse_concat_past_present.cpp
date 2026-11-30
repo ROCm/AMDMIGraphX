@@ -24,15 +24,18 @@
 #include <migraphx/gpu/fuse_concat_past_present.hpp>
 #include <migraphx/gpu/precompile_op.hpp>
 #include <migraphx/check_shapes.hpp>
+#include <migraphx/eliminate_concat.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/instruction_traversal.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/matcher.hpp>
 #include <migraphx/module.hpp>
+#include <migraphx/optional.hpp>
 #include <migraphx/register_op.hpp>
 #include <migraphx/serialize.hpp>
 #include <algorithm>
 #include <cassert>
+#include <numeric>
 #include <string>
 
 namespace migraphx {
@@ -102,21 +105,71 @@ struct find_concat_past_present
                                                       match::arg(0)(match::skip(view)(producer)));
     }
 
-    // The producer must write exactly the elements of the cache slot, in the
-    // same memory order
-    static bool fills_slot(instruction_ref producer, instruction_ref cur, instruction_ref cache)
+    // The cache slot the append writes, in the layout of cur
+    static shape slot_shape(instruction_ref cur, instruction_ref cache)
     {
-        const auto& ps = producer->get_shape();
+        const auto& ks = cache->get_shape();
+        auto lens      = ks.lens();
+        lens[seq_axis] = cur->get_shape().lens()[seq_axis];
+        return {ks.type(), lens, ks.strides()};
+    }
+
+    // The concat input must cover exactly one cache slot
+    static bool fills_slot(instruction_ref cur, instruction_ref cache)
+    {
         const auto& cs = cur->get_shape();
         const auto& ks = cache->get_shape();
-        if(ps != cs or not ps.standard() or not ks.standard())
+        if(not ks.standard() or cs.type() != ks.type())
             return false;
         if(cs.ndim() != 4 or ks.ndim() != 4)
             return false;
-        auto seq       = cs.lens()[seq_axis];
-        auto slot      = ks.lens();
-        slot[seq_axis] = seq;
-        return cs.lens() == slot and seq <= ks.lens()[seq_axis];
+        return cs.lens() == slot_shape(cur, cache).lens() and
+               cs.lens()[seq_axis] <= ks.lens()[seq_axis];
+    }
+
+    static bool is_pointwise(instruction_ref ins)
+    {
+        return ins->get_operator().to_value().at("op").at("name").to<std::string>() == "pointwise";
+    }
+
+    // The shape after the view chain, if it applies without copying
+    static optional<shape> view_shape(const shape& s, const std::vector<operation>& ops)
+    {
+        try
+        {
+            return std::accumulate(
+                ops.begin(), ops.end(), s, [](const shape& acc, const operation& op) {
+                    return op.compute_shape({acc});
+                });
+        }
+        catch(const migraphx::exception&)
+        {
+            return nullopt;
+        }
+    }
+
+    // A pointwise kernel indexes every input by the output dims, so when the
+    // slot cannot be viewed in the producer's dims the chain between them can
+    // move onto the inputs instead and the producer computes in the slot dims
+    static bool can_sink_views(instruction_ref producer, const std::vector<operation>& ops)
+    {
+        if(not is_pointwise(producer))
+            return false;
+        return std::all_of(
+            producer->inputs().begin(),
+            std::prev(producer->inputs().end()),
+            [&](instruction_ref x) { return view_shape(x->get_shape(), ops).has_value(); });
+    }
+
+    static instruction_ref apply_views(module& m,
+                                       instruction_ref at,
+                                       instruction_ref start,
+                                       const std::vector<operation>& ops)
+    {
+        return std::accumulate(
+            ops.begin(), ops.end(), start, [&](instruction_ref x, const operation& op) {
+                return m.insert_instruction(at, op, x);
+            });
     }
 
     // One host copy of the sequence length serves every concat that reads it
@@ -137,11 +190,28 @@ struct find_concat_past_present
         auto cur      = ins->inputs()[0];
         auto slk      = ins->inputs()[1];
         auto cache    = ins->inputs()[2];
-        if(not fills_slot(producer, cur, cache))
+        if(not fills_slot(cur, cache))
             return;
         assert(not producer->inputs().empty());
         auto alloc = producer->inputs().back();
         if(alloc->name() != "allocate" or alloc->outputs().size() != 1)
+            return;
+
+        // The producer writes in its own dims and layout, so the slot is
+        // re-indexed back through the views between it and the concat, or
+        // the views move onto the inputs when the slot cannot be re-indexed
+        auto path = get_input_path(cur);
+        std::vector<instruction_ref> chain(path.begin(),
+                                           std::find(path.begin(), path.end(), producer));
+        std::vector<operation> chain_ops;
+        std::transform(chain.rbegin(),
+                       chain.rend(),
+                       std::back_inserter(chain_ops),
+                       [](instruction_ref x) { return x->get_operator(); });
+        auto slot    = slot_shape(cur, cache);
+        auto inverse = invert_view_chain(chain_ops, producer->get_shape(), slot);
+        bool sink    = not inverse.has_value();
+        if(sink and not can_sink_views(producer, chain_ops))
             return;
 
         auto seq = cur->get_shape().lens()[seq_axis];
@@ -166,21 +236,29 @@ struct find_concat_past_present
                 cache);
         }
 
-        // The view is defined at the concat, so the producer and its view chain
-        // move down to it; both are single-use so nothing in between needs them
-        auto path = get_input_path(cur);
-        std::vector<instruction_ref> chain(path.begin(),
-                                           std::find(path.begin(), path.end(), producer));
-        m.move_instruction(producer, ins);
-        std::for_each(chain.rbegin(), chain.rend(), [&](auto x) { m.move_instruction(x, ins); });
-
+        // A retargeted copy of the producer is inserted at the concat rather
+        // than rewriting it in place: the new strides could make the original
+        // view chain fail shape recomputation before it becomes dead
+        assert(view->get_shape() == slot);
+        auto inputs = producer->inputs();
+        if(sink)
+        {
+            std::transform(inputs.begin(),
+                           std::prev(inputs.end()),
+                           inputs.begin(),
+                           [&](instruction_ref x) { return apply_views(m, ins, x, chain_ops); });
+        }
+        else
+        {
+            view = apply_views(m, ins, view, inverse->first);
+            assert(view->get_shape() == inverse->second);
+        }
         auto v            = producer->get_operator().to_value();
         v["output_shape"] = to_value(view->get_shape());
-        auto inputs       = producer->inputs();
         inputs.back()     = view;
-        m.replace_instruction(
-            producer, make_op("gpu::precompile_op", v), inputs, producer->module_inputs());
-        m.replace_instruction(ins, make_op("identity"), {cache, producer});
+        auto fused        = m.insert_instruction(
+            ins, make_op("gpu::precompile_op", v), inputs, producer->module_inputs());
+        m.replace_instruction(ins, make_op("identity"), {cache, fused});
     }
 };
 

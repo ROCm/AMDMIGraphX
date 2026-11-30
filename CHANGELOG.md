@@ -38,6 +38,7 @@ Full documentation for MIGraphX is available at
 * Optimized `dot` with repeated broadcasted input rows to evaluate one row and broadcast the result, avoiding large duplicate literals during constant propagation.
 * Added a `simplify_algebra` rewrite that folds `dot(a, b) + dot(a, c)` into `dot(a, b + c)` when `b` and `c` are constant, so one GEMM with half the weights replaces two GEMMs (or a double-width horizontally fused GEMM plus slices and an add) (#5415).
 * Reduced compile-time heap allocations in `simplify_algebra`, `simplify_reshapes`, and `fuse_pointwise`: `match::name` shares its name set across matcher copies, and read-only uses of an instruction's inputs bind a reference or move instead of copying the vector (#5362).
+* Optimized the GPU `topk` kernel by aligning its LDS buffer to 16 bytes, so a key/index pair moves with one LDS access instead of two; this recovers the ~20% FP32 slowdown introduced in #5324 (#5608).
 
 ### Removed
 

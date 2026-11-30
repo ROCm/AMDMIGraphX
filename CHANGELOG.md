@@ -12,7 +12,7 @@ Full documentation for MIGraphX is available at
 * Added support for the `gfx1250-strict` offload target. It is a distinct target from `gfx1250`, so it gets its own code objects and kernel caches, and uses the same feature selection as `gfx1250`. Hyphenated processor names are now handled when parsing the GPU generation, when stripping arch flags in CMake, and when verifying offload archs, which previously could not tell `gfx1250` from `gfx1250-strict` (#5601).
 * Added the `mlir_float16_accumulation` GPU backend option, also settable through `MIGRAPHX_GPU_OPTIONS`, which sets the `rock.float16_accumulation` attribute on MLIR kernels so rocMLIR can use WMMA instructions with 16-bit accumulation for GEMMs and convolutions on gfx1250 (#5605).
 * Added KV cache attention flash decoding, based on env var (#5439).
-* Added parsing of ONNX `Pad` with `pads` that are not constant but resolve to symbolic expressions, such as the pads tf2onnx computes from a tensor's shape, along with symbolic evaluation of `transpose` and of `concat` on inputs of any rank. A pad that fills each axis up to its upper bound becomes `fixed_pad` (#5514).
+* Added symbolic pads to the `pad` operator, with the run-time pads as an optional input, and parsing of ONNX `Pad` with `pads` that are not constant but resolve to symbolic expressions, such as the pads tf2onnx computes from a tensor's shape, along with symbolic evaluation of `transpose` and of `concat` on inputs of any rank. A pad that fills each axis up to its upper bound becomes `fixed_pad` (#5514).
 
 ### Resolved issues
 

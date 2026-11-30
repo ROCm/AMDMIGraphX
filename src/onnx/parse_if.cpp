@@ -108,12 +108,54 @@ struct parse_if : op_parser<parse_if>
                                   return then_s.as_standard() == else_s.as_standard();
                               }))
             {
-                MIGRAPHX_THROW("PARSE_IF: " + info.name +
-                               " then and else sub_graphs must have same output shapes!");
+                auto pad_to_max = [](module_ref mod,
+                                       const std::vector<shape>& my_shapes,
+                                       const std::vector<shape>& max_shapes)
+                {
+                    auto returns = mod->get_returns();
+                    std::vector<instruction_ref> new_returns;
+                    for(std::size_t i = 0; i < returns.size(); ++i)
+                    {
+                        if(my_shapes[i].lens() == max_shapes[i].lens()){
+                            new_returns.push_back(returns[i]);
+                            continue;
+                        }
+                        auto my_lens  = my_shapes[i].lens();
+                        auto max_lens = max_shapes[i].lens();
+                        std::size_t ndim = my_lens.size();
+
+                        std::vector<int64_t> pads(ndim * 2, 0);
+                        for(std::size_t d = 0; d < ndim; ++d)
+                            pads[d + ndim] = static_cast<int64_t>(max_lens[d] - my_lens[d]);
+
+                        // Add padded version; replace_return updates the
+                        // module's return list without touching internal refs.
+                            auto padded = mod->add_instruction(
+                            make_op("pad", {{"pads", pads}, {"value", 0.0f}}),
+                            returns[i]);
+                        new_returns.push_back(padded);
+                    }
+                    mod->replace_return(new_returns);
+                };
+
+                std::vector<shape> max_shapes;
+                for(std::size_t i = 0; i < then_out_shapes.size(); ++i)
+                {
+                    auto then_lens = then_out_shapes[i].lens();
+                    auto else_lens = else_out_shapes[i].lens();
+                    std::vector<std::size_t> max_lens(then_lens.size());
+                    for(std::size_t d = 0; d < then_lens.size(); ++d)
+                        max_lens[d] = std::max(then_lens[d], else_lens[d]);
+                    max_shapes.push_back(then_out_shapes[i].with_lens(max_lens));
+                }
+
+                    pad_to_max(then_mdl, then_out_shapes, max_shapes);
+                    pad_to_max(else_mdl, else_out_shapes, max_shapes);
+
+                }
+                make_standard_return(then_mdl);
+                make_standard_return(else_mdl);
             }
-            make_standard_return(then_mdl);
-            make_standard_return(else_mdl);
-        }
 
         auto if_ret = info.add_instruction(make_op("if"), args, {then_mdl, else_mdl});
         auto out_s  = if_ret->get_shape();

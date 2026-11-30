@@ -270,8 +270,8 @@ struct loader
            ap.nargs(2));
         ap(param_values,
            {"--input-value"},
-           ap.help("Use these values for an input instead of making it a parameter, so an If on it "
-                   "only parses the branch it takes (format: \"@name v1 v2 vn\")"),
+           ap.help(
+               "Use these values for an input instead of a parameter (format: \"@name v1 v2 vn\")"),
            ap.append(),
            ap.nargs(2));
         ap(dim_params,

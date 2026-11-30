@@ -53,7 +53,7 @@
 // Version 7 adds the rock.lds_carveout kernel attribute, which tells rocMLIR the L1/LDS split the
 // kernel is launched with. Version 6 has no such attribute and is still supported.
 //
-// Separately, version 4 of the Rock C API (MLIR_ROCK_C_API_VERSION) lets rocMLIR build the tuning
+// Separately, version 3 of the Rock C API (MLIR_ROCK_C_API_VERSION) lets rocMLIR build the tuning
 // space for the numCTAs and warp-specialization requests and own the carveout. It is used when
 // available; older libraries ignore those two requests and keep the handling above.
 #if !defined(MLIR_MIGRAPHX_DIALECT_API_VERSION) || MLIR_MIGRAPHX_DIALECT_API_VERSION < 6 || \
@@ -653,7 +653,7 @@ struct mlir_program
         {
             ops.add_attributes({{"rock.float16_accumulation", std::uint64_t{1}}});
         }
-#if MLIR_ROCK_C_API_VERSION < 4 && MLIR_MIGRAPHX_DIALECT_API_VERSION >= 7
+#if MLIR_ROCK_C_API_VERSION < 3 && MLIR_MIGRAPHX_DIALECT_API_VERSION >= 7
         // The L1/LDS split the kernel is launched with, so that rocMLIR compiles against the LDS
         // budget at that carveout. Absent means the driver's default split. Newer libraries set it
         // through mlirRockSetLDSCarveout instead, see parse().
@@ -908,7 +908,7 @@ struct mlir_program
                 ins_map[ins] = outputs.front();
             }
         }
-#if MLIR_ROCK_C_API_VERSION >= 4
+#if MLIR_ROCK_C_API_VERSION >= 3
         // rocMLIR owns the carveout: it validates the request and compiles against the LDS budget
         // at that split. Left alone when unset, so modules without a carveout are unchanged.
         if(lds_carveout >= 0 and not mlirRockSetLDSCarveout(mmodule.get(), lds_carveout))
@@ -998,7 +998,7 @@ struct mlir_program
         // workgroups per cluster, so it scales by the cluster size (1 when not clustered).
         op.global       = grid_global * std::max<std::size_t>(cluster, 1);
         op.cluster_size = cluster;
-#if MLIR_ROCK_C_API_VERSION >= 4
+#if MLIR_ROCK_C_API_VERSION >= 3
         // Launch with the split rocMLIR compiled the kernel against
         std::int32_t carveout = -1;
         if(not mlirRockGetLDSCarveout(mmodule.get(), &carveout))
@@ -1021,7 +1021,7 @@ struct mlir_program
         lds_carveout         = get_lds_carveout(migraphx_ctx);
         num_ctas_opt         = migraphx_ctx.get_mlir_num_ctas();
         warp_specialize_opt  = migraphx_ctx.get_mlir_warp_specialize();
-#if MLIR_ROCK_C_API_VERSION < 4
+#if MLIR_ROCK_C_API_VERSION < 3
         if(num_ctas_opt != 1 or warp_specialize_opt != warp_specialize_mode::off)
         {
             static std::once_flag warned_old;
@@ -1033,7 +1033,7 @@ struct mlir_program
 #endif
     }
 
-#if MLIR_ROCK_C_API_VERSION >= 4
+#if MLIR_ROCK_C_API_VERSION >= 3
     // The numCTAs and warp-specialization requests, forwarded with no device check. rocMLIR
     // decides which candidates can honor them, so the tuning space it returns is already what
     // should be benchmarked, and it records the requests in the tuning key.
@@ -1059,7 +1059,7 @@ struct mlir_program
     static int get_lds_carveout(const context& migraphx_ctx)
     {
         const int carveout = migraphx_ctx.get_lds_carveout();
-#if MLIR_ROCK_C_API_VERSION < 4 && MLIR_MIGRAPHX_DIALECT_API_VERSION < 7
+#if MLIR_ROCK_C_API_VERSION < 3 && MLIR_MIGRAPHX_DIALECT_API_VERSION < 7
         if(carveout >= 0)
         {
             static std::once_flag warned_old;
@@ -1114,7 +1114,7 @@ struct mlir_program
             exhaustive ? RocmlirTuningParamSetKindFull : RocmlirTuningParamSetKindQuick;
         if(enabled(MIGRAPHX_MLIR_TUNE_EXHAUSTIVE{}))
             tuning_mode = RocmlirTuningParamSetKindExhaustive;
-#if MLIR_ROCK_C_API_VERSION >= 4
+#if MLIR_ROCK_C_API_VERSION >= 3
         const auto space_options = get_tuning_space_options();
         mlir_tuning_space params{
             mlirRockTuningSpaceCreateWithOptions(mmodule.get(), tuning_mode, &space_options)};
@@ -1142,7 +1142,7 @@ struct mlir_program
                 std::string(perf_key.begin(), perf_key.begin() + perf_key_bytes));
         }
         std::array<char, ROCMLIR_TUNING_KEY_BUFSZ> tuning_key;
-#if MLIR_ROCK_C_API_VERSION >= 4
+#if MLIR_ROCK_C_API_VERSION >= 3
         // The key records the numCTAs and warp-specialization requests, so a config tuned under
         // one request is not reused under another.
         size_t tuning_key_bytes = mlirRockTuningGetKeyWithOptions(

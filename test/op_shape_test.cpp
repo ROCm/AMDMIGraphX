@@ -4278,7 +4278,6 @@ TEST_CASE(quant_convolution_shape)
     throws_shape(migraphx::make_op("quant_convolution"), input3, weight3);
 }
 
-// quant_dot
 TEST_CASE(quant_convolution_int16_shape)
 {
     migraphx::shape output{migraphx::shape::int32_type, {4, 4, 1, 1}};
@@ -4290,6 +4289,7 @@ TEST_CASE(quant_convolution_int16_shape)
     throws_shape(migraphx::make_op("quant_convolution"), input, weights_int8);
 }
 
+// quant_dot
 TEST_CASE(quant_dot_int16_shape)
 {
     migraphx::shape s_m1{migraphx::shape::int16_type, {2, 4}};

@@ -111,7 +111,7 @@ struct quant_convolution
         if(not contains(supported_types, t))
         {
             MIGRAPHX_THROW(
-                "QUANT_CONVOLUTION: only supports int8_t, int16_t, uint8_t, fp4x2, and fp8");
+                "QUANT_CONVOLUTION: only supports int8_t, int16_t, float, fp4x2, and fp8");
         }
 
         std::vector<size_t> output_lens{input.lens()[0], weights.lens()[0]};

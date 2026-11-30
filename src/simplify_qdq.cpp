@@ -110,18 +110,16 @@ rebias_uint8_to_int8(module& m, instruction_ref pos, instruction_ref qdata, inst
     return subtract_128(m, pos, qdata);
 }
 
-// Widen an int8 operand and its zero point to int16. quant_convolution/quant_dot need both operands
-// to share a type, and int8 -> int16 is exact, so int16 x int8 becomes int16 x int16.
-void widen_int8_to_int16(module& m,
-                         instruction_ref pos,
-                         instruction_ref& qdata,
-                         instruction_ref& zp)
+// Widen an int8 or uint8 operand and its zero point to int16, which holds both exactly, so it can
+// share a type with an int16 operand. Returns the new operand and zero point.
+std::pair<instruction_ref, instruction_ref>
+widen_to_int16(module& m, instruction_ref pos, instruction_ref qdata, instruction_ref zp)
 {
-    if(qdata->get_shape().type() != migraphx::shape::int8_type)
-        return;
+    if(not contains({migraphx::shape::int8_type, migraphx::shape::uint8_type},
+                    qdata->get_shape().type()))
+        return {qdata, zp};
     auto to_int16 = make_op("convert", {{"target_type", migraphx::shape::int16_type}});
-    qdata         = m.insert_instruction(pos, to_int16, qdata);
-    zp            = m.insert_instruction(pos, to_int16, zp);
+    return {m.insert_instruction(pos, to_int16, qdata), m.insert_instruction(pos, to_int16, zp)};
 }
 
 struct match_find_quantizable_ops
@@ -146,6 +144,26 @@ struct match_find_quantizable_ops
                 std::all_of(z.begin(), z.end(), [&](auto val) { return float_equal(val, 0); });
         });
         return all_zeros;
+    }
+
+    // Convolution input is [n, c, x1, ..., xn] with only scalar quantization, and the weight is
+    // [k, c, y1, ..., yn] quantized along k. For a (..., M, N) x (..., N, K) dot the valid
+    // quantization axes are M for input 1 and K for input 2.
+    static bool has_valid_qparams(instruction_ref qop,
+                                  const std::vector<std::size_t>& arg2_lens,
+                                  instruction_ref scale1,
+                                  instruction_ref zp1,
+                                  instruction_ref scale2,
+                                  instruction_ref zp2)
+    {
+        if(qop->name() == "convolution")
+            return scale1->get_shape().elements() == 1 and zp1->get_shape().elements() == 1 and
+                   is_valid_qparam(scale2, arg2_lens, 0) and is_valid_qparam(zp2, arg2_lens, 0);
+        auto out_lens = qop->get_shape().lens();
+        return is_valid_qparam(scale1, out_lens, out_lens.size() - 2) and
+               is_valid_qparam(zp1, out_lens, out_lens.size() - 2) and
+               is_valid_qparam(scale2, out_lens, out_lens.size() - 1) and
+               is_valid_qparam(zp2, out_lens, out_lens.size() - 1);
     }
 
     static auto
@@ -212,14 +230,22 @@ struct match_find_quantizable_ops
             return;
         }
 
-        // quant_convolution/quant_dot need both operands to share a type, so rebias uint8 to int8.
-        qop_args.at(0) = rebias_uint8_to_int8(m, qop, qop_args.at(0), zp1);
-        qop_args.at(1) = rebias_uint8_to_int8(m, qop, qop_args.at(1), zp2);
+        if(not has_valid_qparams(qop, arg2_lens, scale1, zp1, scale2, zp2))
+            return;
 
-        if(qop_args.at(0)->get_shape().type() == migraphx::shape::int16_type)
-            widen_int8_to_int16(m, qop, qop_args.at(1), zp2);
-        if(qop_args.at(1)->get_shape().type() == migraphx::shape::int16_type)
-            widen_int8_to_int16(m, qop, qop_args.at(0), zp1);
+        // quant_convolution/quant_dot need both operands to share a type: next to an int16 operand,
+        // widen 8-bit operands to int16; otherwise rebias uint8 to int8.
+        if(contains({qop_args.at(0)->get_shape().type(), qop_args.at(1)->get_shape().type()},
+                    migraphx::shape::int16_type))
+        {
+            std::tie(qop_args.at(0), zp1) = widen_to_int16(m, qop, qop_args.at(0), zp1);
+            std::tie(qop_args.at(1), zp2) = widen_to_int16(m, qop, qop_args.at(1), zp2);
+        }
+        else
+        {
+            qop_args.at(0) = rebias_uint8_to_int8(m, qop, qop_args.at(0), zp1);
+            qop_args.at(1) = rebias_uint8_to_int8(m, qop, qop_args.at(1), zp2);
+        }
 
         if(qop_args.at(0)->get_shape().type() != qop_args.at(1)->get_shape().type())
             return;
@@ -234,14 +260,6 @@ struct match_find_quantizable_ops
             dq            = m.insert_instruction(
                 qop, migraphx::make_op("quant_convolution", conv_val), qop_args);
             auto out_lens = dq->get_shape().lens();
-
-            // Ensure input and weight quantization parameters are of a proper form
-            // Input is of shape [n, c, x1, ..., xn]. Only scalar quantization allowed
-            // Weight is of shape [k, c, y1, ... , yn]. Valid quantization axis is k
-
-            if(not(scale1->get_shape().elements() == 1 and zp1->get_shape().elements() == 1 and
-                   is_valid_qparam(scale2, arg2_lens, 0) and is_valid_qparam(zp2, arg2_lens, 0)))
-                return;
 
             // This implementation supports affine quantization for both input and weight
             // In practice, weight is quantized symmetrically
@@ -286,16 +304,6 @@ struct match_find_quantizable_ops
         {
             dq            = m.insert_instruction(qop, migraphx::make_op("quant_dot"), qop_args);
             auto out_lens = dq->get_shape().lens();
-
-            // For (..., M, N) x (..., N, K) dot, valid quantization axes are M for input1 and K for
-            // input 2
-            if(not(is_valid_qparam(scale1, out_lens, out_lens.size() - 2) and
-                   is_valid_qparam(zp1, out_lens, out_lens.size() - 2) and
-                   is_valid_qparam(scale2, out_lens, out_lens.size() - 1) and
-                   is_valid_qparam(zp2, out_lens, out_lens.size() - 1)))
-            {
-                return;
-            }
 
             // This implementation supports both arguments being per-axis affine quantized
             // In practice, inputs are per-tensor affine and weights are per-axis symmetric

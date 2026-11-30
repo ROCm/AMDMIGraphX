@@ -115,7 +115,8 @@ struct parse_if : op_parser<parse_if>
                     std::vector<instruction_ref> new_returns;
                     for(std::size_t i = 0; i < returns.size(); ++i)
                     {
-                        if(my_shapes[i].lens() == max_shapes[i].lens()){
+                        if(my_shapes[i].lens() == max_shapes[i].lens())
+                        {
                             new_returns.push_back(returns[i]);
                             continue;
                         }

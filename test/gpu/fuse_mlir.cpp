@@ -173,12 +173,12 @@ TEST_CASE(dot_outer_strided_view_in_if_branches)
 
     migraphx::program p1;
     {
-        auto* mm             = p1.get_main_module();
+        auto* mm = p1.get_main_module();
         migraphx::instruction_ref cond;
         migraphx::instruction_ref view;
         migraphx::instruction_ref w;
         std::tie(cond, view, w) = add_inputs(*mm);
-        auto branch          = [&](const std::string& name) {
+        auto branch             = [&](const std::string& name) {
             auto* bm = p1.create_module(name);
             bm->add_return({bm->add_instruction(migraphx::make_op("dot"), view, w)});
             return bm;
@@ -189,12 +189,12 @@ TEST_CASE(dot_outer_strided_view_in_if_branches)
 
     migraphx::program p2;
     {
-        auto* mm             = p2.get_main_module();
+        auto* mm = p2.get_main_module();
         migraphx::instruction_ref cond;
         migraphx::instruction_ref view;
         migraphx::instruction_ref w;
         std::tie(cond, view, w) = add_inputs(*mm);
-        auto branch          = [&](const std::string& name) {
+        auto branch             = [&](const std::string& name) {
             auto* bm = p2.create_module(name);
             auto* pm = p2.create_module(name + ":mlir_dot0");
             pm->set_bypass();

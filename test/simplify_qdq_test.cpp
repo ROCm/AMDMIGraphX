@@ -1239,6 +1239,152 @@ TEST_CASE(conv_uint8_input)
     EXPECT(m1 == m2);
 }
 
+TEST_CASE(conv_int16_input_int8_weights)
+{
+    migraphx::shape s4{migraphx::shape::int8_type, {1280, 320, 1, 1}};
+    migraphx::shape s7{migraphx::shape::float_type, {1, 320, 7, 7}};
+
+    migraphx::module m1;
+    {
+        auto input   = m1.add_parameter("input", s7);
+        auto weights = m1.add_parameter("weights", s4);
+        auto scale   = m1.add_literal(0.5f);
+        auto zero    = m1.add_literal(std::int8_t{0});
+        auto zero16  = m1.add_literal(std::int16_t{0});
+
+        auto d1 = add_quantize_op(m1, "dequantizelinear", weights, scale, zero);
+        auto q1 = add_quantize_op(m1, "quantizelinear", input, scale, zero16);
+        auto d5 = add_quantize_op(m1, "dequantizelinear", q1, scale, zero16);
+        auto c1 = m1.add_instruction(migraphx::make_op("convolution",
+                                                       {{"padding", {0, 0, 0, 0}},
+                                                        {"stride", {1, 1}},
+                                                        {"dilation", {1, 1}},
+                                                        {"group", 1},
+                                                        {"padding_mode", 0}}),
+                                     d5,
+                                     d1);
+        m1.add_return({c1});
+    }
+
+    migraphx::module m2;
+    {
+        auto input   = m2.add_parameter("input", s7);
+        auto weights = m2.add_parameter("weights", s4);
+        auto scale   = m2.add_literal(0.5f);
+        auto zero16  = m2.add_literal(std::int16_t{0});
+
+        auto q1  = add_quantize_op(m2, "quantizelinear", input, scale, zero16);
+        auto w16 = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::int16_type}}), weights);
+        auto c1        = m2.add_instruction(migraphx::make_op("quant_convolution",
+                                                              {{"padding", {0, 0, 0, 0}},
+                                                               {"stride", {1, 1}},
+                                                               {"dilation", {1, 1}},
+                                                               {"group", 1},
+                                                               {"padding_mode", 0}}),
+                                     q1,
+                                     w16);
+        auto out_scale = add_scale_mul(m2, scale, scale, 1, 1, c1->get_shape().lens());
+        auto d6        = add_quantize_op(m2, "dequantizelinear", c1, out_scale);
+        m2.add_return({d6});
+    }
+
+    migraphx::run_passes(
+        m1, {migraphx::simplify_qdq{.use_int16_quant = true}, migraphx::dead_code_elimination{}});
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(conv_int16_input_int8_weights_disabled)
+{
+    // Without use_int16_quant the int16 pair is removed as before and the conv stays float.
+    migraphx::shape s4{migraphx::shape::int8_type, {1280, 320, 1, 1}};
+    migraphx::shape s7{migraphx::shape::float_type, {1, 320, 7, 7}};
+
+    migraphx::module m1;
+    {
+        auto input   = m1.add_parameter("input", s7);
+        auto weights = m1.add_parameter("weights", s4);
+        auto scale   = m1.add_literal(0.5f);
+        auto zero    = m1.add_literal(std::int8_t{0});
+        auto zero16  = m1.add_literal(std::int16_t{0});
+
+        auto d1 = add_quantize_op(m1, "dequantizelinear", weights, scale, zero);
+        auto q1 = add_quantize_op(m1, "quantizelinear", input, scale, zero16);
+        auto d5 = add_quantize_op(m1, "dequantizelinear", q1, scale, zero16);
+        auto c1 = m1.add_instruction(migraphx::make_op("convolution",
+                                                       {{"padding", {0, 0, 0, 0}},
+                                                        {"stride", {1, 1}},
+                                                        {"dilation", {1, 1}},
+                                                        {"group", 1},
+                                                        {"padding_mode", 0}}),
+                                     d5,
+                                     d1);
+        m1.add_return({c1});
+    }
+
+    migraphx::module m2;
+    {
+        auto input   = m2.add_parameter("input", s7);
+        auto weights = m2.add_parameter("weights", s4);
+        auto scale   = m2.add_literal(0.5f);
+
+        auto d1 = add_quantize_op(m2, "dequantizelinear", weights, scale);
+        auto c1 = m2.add_instruction(migraphx::make_op("convolution",
+                                                       {{"padding", {0, 0, 0, 0}},
+                                                        {"stride", {1, 1}},
+                                                        {"dilation", {1, 1}},
+                                                        {"group", 1},
+                                                        {"padding_mode", 0}}),
+                                     input,
+                                     d1);
+        m2.add_return({c1});
+    }
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(dot_int16_input_int8_weights)
+{
+    migraphx::shape sh1{migraphx::shape::float_type, {1280, 1000}};
+    migraphx::shape sh2{migraphx::shape::int8_type, {1000, 1024}};
+
+    migraphx::module m1;
+    {
+        auto t1     = m1.add_parameter("t1", sh1);
+        auto t2     = m1.add_parameter("t2", sh2);
+        auto scale  = m1.add_literal(0.5f);
+        auto zero   = m1.add_literal(std::int8_t{0});
+        auto zero16 = m1.add_literal(std::int16_t{0});
+
+        auto q1  = add_quantize_op(m1, "quantizelinear", t1, scale, zero16);
+        auto d1  = add_quantize_op(m1, "dequantizelinear", q1, scale, zero16);
+        auto d2  = add_quantize_op(m1, "dequantizelinear", t2, scale, zero);
+        auto dot = m1.add_instruction(migraphx::make_op("dot"), d1, d2);
+        m1.add_return({dot});
+    }
+
+    migraphx::module m2;
+    {
+        auto t1     = m2.add_parameter("t1", sh1);
+        auto t2     = m2.add_parameter("t2", sh2);
+        auto scale  = m2.add_literal(0.5f);
+        auto zero16 = m2.add_literal(std::int16_t{0});
+
+        auto q1  = add_quantize_op(m2, "quantizelinear", t1, scale, zero16);
+        auto t16 = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::int16_type}}), t2);
+        auto dot       = m2.add_instruction(migraphx::make_op("quant_dot"), q1, t16);
+        auto out_scale = add_scale_mul(m2, scale, scale, 1, 1, dot->get_shape().lens());
+        auto d3        = add_quantize_op(m2, "dequantizelinear", dot, out_scale);
+        m2.add_return({d3});
+    }
+
+    migraphx::run_passes(
+        m1, {migraphx::simplify_qdq{.use_int16_quant = true}, migraphx::dead_code_elimination{}});
+    EXPECT(m1 == m2);
+}
+
 TEST_CASE(conv_multi_scale)
 {
     migraphx::shape s4{migraphx::shape::int8_type, {1280, 320, 1, 1}};

@@ -40,6 +40,9 @@ struct MIGRAPHX_EXPORT simplify_qdq
 {
     bool remove_qdq_only = false;
     bool use_mx_quant    = false;
+    // Also quantize int16 operands (e.g. int16 activations with int8 weights). Off by default:
+    // a target enables it only when it can execute 16-bit quant_convolution/quant_dot.
+    bool use_int16_quant = false;
     std::string name() const { return "simplify_qdq"; }
     void apply(module& m) const;
 };

@@ -110,8 +110,24 @@ rebias_uint8_to_int8(module& m, instruction_ref pos, instruction_ref qdata, inst
     return subtract_128(m, pos, qdata);
 }
 
+// Widen an int8 operand and its zero point to int16. quant_convolution/quant_dot need both operands
+// to share a type, and int8 -> int16 is exact, so int16 x int8 becomes int16 x int16.
+void widen_int8_to_int16(module& m,
+                         instruction_ref pos,
+                         instruction_ref& qdata,
+                         instruction_ref& zp)
+{
+    if(qdata->get_shape().type() != migraphx::shape::int8_type)
+        return;
+    auto to_int16 = make_op("convert", {{"target_type", migraphx::shape::int16_type}});
+    qdata         = m.insert_instruction(pos, to_int16, qdata);
+    zp            = m.insert_instruction(pos, to_int16, zp);
+}
+
 struct match_find_quantizable_ops
 {
+    bool use_int16_quant = false;
+
     static bool
     is_valid_qparam(instruction_ref qparam, std::vector<std::size_t> lens, std::size_t axis)
     {
@@ -186,6 +202,8 @@ struct match_find_quantizable_ops
         std::set<migraphx::shape::type_t> supported_types = fp8_types{}.get();
         supported_types.insert(migraphx::shape::int8_type);
         supported_types.insert(migraphx::shape::uint8_type);
+        if(use_int16_quant)
+            supported_types.insert(migraphx::shape::int16_type);
         auto in1 = dq1->inputs().front();
         auto in2 = dq2->inputs().front();
         if(not contains(supported_types, in1->get_shape().type()) or
@@ -197,6 +215,11 @@ struct match_find_quantizable_ops
         // quant_convolution/quant_dot need both operands to share a type, so rebias uint8 to int8.
         qop_args.at(0) = rebias_uint8_to_int8(m, qop, qop_args.at(0), zp1);
         qop_args.at(1) = rebias_uint8_to_int8(m, qop, qop_args.at(1), zp2);
+
+        if(qop_args.at(0)->get_shape().type() == migraphx::shape::int16_type)
+            widen_int8_to_int16(m, qop, qop_args.at(1), zp2);
+        if(qop_args.at(1)->get_shape().type() == migraphx::shape::int16_type)
+            widen_int8_to_int16(m, qop, qop_args.at(0), zp1);
 
         if(qop_args.at(0)->get_shape().type() != qop_args.at(1)->get_shape().type())
             return;
@@ -874,7 +897,7 @@ void simplify_qdq::apply(module& m) const
     {
         // first step: add pack/unpack pair between qdq for int4 weights
         add_int4_pack_unpack_pair(m);
-        match::find_matches(m, match_find_quantizable_ops{});
+        match::find_matches(m, match_find_quantizable_ops{.use_int16_quant = use_int16_quant});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_find_quantizable_add{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});

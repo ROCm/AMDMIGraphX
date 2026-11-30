@@ -62,12 +62,14 @@ struct quant_dot
         std::set<migraphx::shape::type_t> supported_types = fp8_types{}.get();
         supported_types.insert(shape::int8_type);
         supported_types.insert(shape::uint8_type);
+        supported_types.insert(shape::int16_type);
         // for how mxfp4 is handled with pack/unpack
         supported_types.insert(shape::float_type);
         if(not contains(supported_types, t))
         {
-            MIGRAPHX_THROW("QUANT_DOT: only supports int8_t, uint8_t, float, and fp8, but given " +
-                           a.type_string());
+            MIGRAPHX_THROW(
+                "QUANT_DOT: only supports int8_t, uint8_t, int16_t, float, and fp8, but given " +
+                a.type_string());
         }
         if(not std::all_of(inputs.begin(), inputs.end(), [](auto s) { return s.ndim() >= 2; }))
         {

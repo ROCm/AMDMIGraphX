@@ -874,11 +874,10 @@ shape_transform_descriptor shape_transform_descriptor::rebase(const std::vector<
     if(broadcast)
         detach_unabsorbed_broadcasts(result.dimensions, dims);
     auto axes_map = rebase_ambiguity_resolver{result, dims}.resolve();
-    // A descriptor can refer to more axes than the new dims have, such as a 1-D value broadcast
-    // to a higher rank; it cannot be rebased onto them
     if(not std::all_of(axes_map.begin(), axes_map.end(), [&](const auto& p) {
            const auto& [axis, subs] = p;
-           return axis < dims.size() and rebase_axis(subs, dims[axis], broadcast);
+           assert(axis < dims.size());
+           return rebase_axis(subs, dims[axis], broadcast);
        }))
         return {};
     for(auto& dim : result.dimensions)
@@ -1498,10 +1497,13 @@ static void insert_empty_1s(std::vector<dimension>& dimensions, std::size_t rank
 {
     if(dimensions.empty())
         return;
+    // Only the first rank dimensions come from an axis; the others are broadcast
     transform(dimensions,
-              range(rank),
+              range(dimensions.size()),
               dimensions.begin(),
-              [](const dimension& d, std::size_t i) -> dimension {
+              [&](const dimension& d, std::size_t i) -> dimension {
+                  if(i >= rank)
+                      return {{dimension::sub{d.len(), {}}}};
                   auto result = dimension::sub{d.len(), {i}};
                   if(result.len > 1)
                       result.hide();

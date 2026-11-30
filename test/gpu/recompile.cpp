@@ -31,6 +31,7 @@
 #include <migraphx/make_op.hpp>
 #include <migraphx/register_target.hpp>
 #include <migraphx/serialize.hpp>
+#include <migraphx/stringutils.hpp>
 #include <migraphx/verify.hpp>
 #include <migraphx/gpu/code_object_op.hpp>
 #include <migraphx/gpu/compile_ops.hpp>

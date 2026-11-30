@@ -324,8 +324,7 @@ get_fusable_input_op_stream(instruction_ref lower_input)
     return {upper_input, op_stream};
 }
 
-// The modules whose instructions a fused module can take as inputs: the module being fused and the
-// modules that enclose it, as a branch of an `if` reads values of the main module
+// The module being fused and the modules that enclose it
 static std::vector<const_module_ref> modules_in_scope(module_pass_manager& mpm)
 {
     std::vector<const_module_ref> result{&mpm.get_module()};

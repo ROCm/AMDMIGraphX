@@ -152,6 +152,9 @@ struct parse_if : op_parser<parse_if>
                 pad_to_max(then_mdl, then_out_shapes, max_shapes);
                 pad_to_max(else_mdl, else_out_shapes, max_shapes);
             }
+            make_standard_return(then_mdl);
+            make_standard_return(else_mdl);
+        }
 
         auto if_ret = info.add_instruction(make_op("if"), args, {then_mdl, else_mdl});
         auto out_s  = if_ret->get_shape();

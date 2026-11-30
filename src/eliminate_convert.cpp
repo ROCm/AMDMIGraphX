@@ -24,15 +24,13 @@
 #include <migraphx/eliminate_convert.hpp>
 #include <migraphx/module.hpp>
 #include <migraphx/instruction.hpp>
+#include <migraphx/instruction_traversal.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/matcher.hpp>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
 
-// A convert to bool maps every nonzero value to 1 and a convert from a floating point type to an
-// integer type truncates, so a round trip through either one changes the values, not just their
-// precision
 static bool keeps_values(shape::type_t from, shape::type_t to)
 {
     if(to == shape::bool_type)
@@ -52,17 +50,13 @@ struct find_nested_convert : match::supports_dynamic_shapes
 
     void apply(module& m, const match::matcher_result& mr) const
     {
-        auto matched_ins                           = mr.result;
-        auto prev_convert                          = matched_ins->inputs().front();
-        auto input                                 = prev_convert->inputs().front();
-        std::vector<instruction_ref> intermediates = {prev_convert};
-        while(input->name() == "convert")
-        {
-            intermediates.push_back(input);
-            input = input->inputs().front();
-        }
+        auto matched_ins = mr.result;
+        auto path        = get_input_path(matched_ins->inputs().front());
+        auto it          = std::find_if(
+            path.begin(), path.end(), [](instruction_ref x) { return x->name() != "convert"; });
+        auto input      = *it;
         auto input_type = input->get_shape().type();
-        if(not std::all_of(intermediates.begin(), intermediates.end(), [&](instruction_ref c) {
+        if(not std::all_of(path.begin(), it, [&](instruction_ref c) {
                return keeps_values(input_type, c->get_shape().type());
            }))
             return;

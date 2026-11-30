@@ -329,7 +329,7 @@ set_external_initializer(onnx_options& options, const char* name, const void* da
 {
     if(name == nullptr)
         MIGRAPHX_THROW(migraphx_status_bad_param, "Bad parameter name: Null pointer");
-    options.external_initializers[name] = {data, size};
+    options.external_initializers[name] = {static_cast<const char*>(data), size};
 }
 
 static void set_limit_loop_iterations(onnx_options& options, int64_t value)

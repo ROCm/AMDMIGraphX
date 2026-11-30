@@ -45,11 +45,11 @@ TEST_CASE(external_initializer_test)
     mm->add_return({add});
 
     migraphx::onnx_options options;
-    options.external_initializers["conv.weight"] = {weight_data.data(),
-                                                    weight_data.size() * sizeof(float)};
-    options.external_initializers["conv.bias"]   = {bias_data.data(),
-                                                    bias_data.size() * sizeof(float)};
-    auto prog                                    = read_onnx("external_data_test.onnx", options);
+    options.external_initializers["conv.weight"] = {
+        reinterpret_cast<const char*>(weight_data.data()), weight_data.size() * sizeof(float)};
+    options.external_initializers["conv.bias"] = {reinterpret_cast<const char*>(bias_data.data()),
+                                                  bias_data.size() * sizeof(float)};
+    auto prog                                  = read_onnx("external_data_test.onnx", options);
     EXPECT(p == prog);
 }
 
@@ -72,9 +72,9 @@ TEST_CASE(external_initializer_partial_test)
     mm->add_return({add});
 
     migraphx::onnx_options options;
-    options.external_initializers["conv.weight"] = {weight_data.data(),
-                                                    weight_data.size() * sizeof(float)};
-    auto prog                                    = read_onnx("external_data_test.onnx", options);
+    options.external_initializers["conv.weight"] = {
+        reinterpret_cast<const char*>(weight_data.data()), weight_data.size() * sizeof(float)};
+    auto prog = read_onnx("external_data_test.onnx", options);
     EXPECT(p == prog);
 }
 
@@ -85,7 +85,8 @@ TEST_CASE(external_initializer_scalar_test)
     auto p                        = read_onnx("clip_dyn_min_only_test.onnx", options);
 
     float min_val                        = 0.0f;
-    options.external_initializers["min"] = {&min_val, sizeof(min_val)};
+    options.external_initializers["min"] = {reinterpret_cast<const char*>(&min_val),
+                                            sizeof(min_val)};
     auto prog                            = read_onnx("clip_dyn_min_only_test.onnx", options);
     EXPECT(p == prog);
 }
@@ -94,8 +95,8 @@ TEST_CASE(external_initializer_size_mismatch_test)
 {
     std::vector<float> weight_data(1209, 2);
     migraphx::onnx_options options;
-    options.external_initializers["conv.weight"] = {weight_data.data(),
-                                                    weight_data.size() * sizeof(float)};
+    options.external_initializers["conv.weight"] = {
+        reinterpret_cast<const char*>(weight_data.data()), weight_data.size() * sizeof(float)};
     EXPECT(test::throws([&] { read_onnx("external_data_test.onnx", options); }));
 }
 

@@ -68,7 +68,7 @@ struct onnx_options
     /// buffer, keyed by initializer name. This takes precedence over any data in the onnx
     /// tensor. The data is not owned: it must stay valid for every parse that uses these options,
     /// and can be freed once parsing is done because the parser copies it into the program.
-    std::unordered_map<std::string, std::pair<const void*, std::size_t>> external_initializers = {};
+    std::unordered_map<std::string, std::pair<const char*, std::size_t>> external_initializers = {};
 };
 
 /// Create a program from an onnx file

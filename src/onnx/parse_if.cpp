@@ -120,8 +120,8 @@ struct parse_if : op_parser<parse_if>
                             new_returns.push_back(returns[i]);
                             continue;
                         }
-                        auto my_lens  = my_shapes[i].lens();
-                        auto max_lens = max_shapes[i].lens();
+                        auto my_lens     = my_shapes[i].lens();
+                        auto max_lens    = max_shapes[i].lens();
                         std::size_t ndim = my_lens.size();
 
                         std::vector<int64_t> pads(ndim * 2, 0);

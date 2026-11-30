@@ -27,6 +27,8 @@
 #include <migraphx/op/pad.hpp>
 #include <migraphx/program.hpp>
 #include <migraphx/register_target.hpp>
+#include <migraphx/serialize.hpp>
+#include <migraphx/sym.hpp>
 #include <migraphx/verify.hpp>
 
 #include <test.hpp>
@@ -44,6 +46,43 @@ TEST_CASE(pad_test)
     result.visit([&](auto output) { results_vector.assign(output.begin(), output.end()); });
     std::vector<float> gold{0, 0, 0, 0, 0, 1, 2, 0, 0, 3, 4, 0, 0, 0, 0, 0};
     EXPECT(migraphx::verify::verify_rms_range(results_vector, gold));
+}
+
+TEST_CASE(pad_sym_pads_test)
+{
+    // The symbolic pad describes the pads input, which gives its value at run time. The same
+    // compiled program handles both values.
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2, 2}};
+    auto l0 = mm->add_literal(migraphx::literal{s, {1, 2, 3, 4}});
+    migraphx::shape pads_shape{migraphx::shape::int64_type, {4}};
+    auto pads = mm->add_parameter("pads", pads_shape);
+    auto n    = migraphx::sym::var("n", {0, 4});
+    mm->add_instruction(
+        migraphx::make_op("pad",
+                          {{"pads", migraphx::value::array{0, 0, migraphx::to_value(n), 0}},
+                           {"value", -1.0f}}),
+        l0,
+        pads);
+    p.compile(migraphx::make_target("ref"));
+
+    std::vector<int64_t> pads_data0 = {0, 0, 1, 0};
+    migraphx::parameter_map params;
+    params["pads"] = migraphx::argument(pads_shape, pads_data0.data());
+    auto result0   = p.eval(params).back();
+    EXPECT(result0.get_shape() == migraphx::shape{migraphx::shape::float_type, {3, 2}});
+    std::vector<float> results_vector0;
+    result0.visit([&](auto output) { results_vector0.assign(output.begin(), output.end()); });
+    EXPECT(results_vector0 == std::vector<float>{1, 2, 3, 4, -1, -1});
+
+    std::vector<int64_t> pads_data1 = {0, 0, 2, 0};
+    params["pads"] = migraphx::argument(pads_shape, pads_data1.data());
+    auto result1   = p.eval(params).back();
+    EXPECT(result1.get_shape() == migraphx::shape{migraphx::shape::float_type, {4, 2}});
+    std::vector<float> results_vector1;
+    result1.visit([&](auto output) { results_vector1.assign(output.begin(), output.end()); });
+    EXPECT(results_vector1 == std::vector<float>{1, 2, 3, 4, -1, -1, -1, -1});
 }
 
 TEST_CASE(pad_test_asym)

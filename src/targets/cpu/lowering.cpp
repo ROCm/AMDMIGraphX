@@ -215,6 +215,7 @@ struct cpu_pad
         auto input_shape = args[0].get_shape();
         auto input_lens  = input_shape.lens();
         auto ndim        = input_lens.size();
+        auto pads        = to_ints(op.pads);
 
         if(op.mode == op::pad::constant_pad)
         {
@@ -229,7 +230,7 @@ struct cpu_pad
                     std::vector<std::size_t> new_idx(idx.size());
                     std::transform(idx.begin(),
                                    idx.end(),
-                                   op.pads.begin(),
+                                   pads.begin(),
                                    new_idx.begin(),
                                    [](auto i, auto j) { return i + j; });
                     output(new_idx.begin(), new_idx.end()) = input(idx.begin(), idx.end());
@@ -244,7 +245,7 @@ struct cpu_pad
                     std::vector<std::size_t> in_idx(ndim);
                     for(std::size_t d = 0; d < ndim; ++d)
                     {
-                        auto idx  = static_cast<int64_t>(out_idx[d]) - op.pads[d];
+                        auto idx  = static_cast<int64_t>(out_idx[d]) - pads[d];
                         in_idx[d] = map_index(idx, input_lens[d]);
                     }
                     output(out_idx.begin(), out_idx.end()) = input(in_idx.begin(), in_idx.end());

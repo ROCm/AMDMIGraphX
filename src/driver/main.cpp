@@ -885,7 +885,8 @@ struct compiler
         ap(co.recompilable,
            {"--recompilable"},
            ap.help("Keep each kernel's compile recipe, so the recompile command can recompile "
-                   "the program for another GPU, of a newer or an older generation"),
+                   "the program for another GPU, of a newer or an older generation. Fails if "
+                   "an instruction uses an external library such as MIOpen or rocBLAS"),
            ap.set_value(true));
         ap(co.compile_mode,
            {"--compile-mode"},

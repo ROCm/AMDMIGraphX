@@ -271,6 +271,7 @@ add_library(migraphx_gpu
     analyze_streams.cpp
     allocation_model.cpp
     binary_cache.cpp
+    check_external_libraries.cpp
     check_recompiled_memory.cpp
     code_object_op.cpp
     compiled_code.cpp

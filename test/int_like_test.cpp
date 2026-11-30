@@ -62,13 +62,13 @@ TEST_CASE(construct_negative)
 {
     int_like i = -3;
     EXPECT(std::get<int64_t>(i) == -3);
-    EXPECT(not migraphx::is_symbolic(i));
+    EXPECT(not migraphx::is_expr(i));
 }
 
 TEST_CASE(construct_from_expr)
 {
     int_like i = 10 - n();
-    EXPECT(migraphx::is_symbolic(i));
+    EXPECT(migraphx::is_expr(i));
     EXPECT(std::get<expr>(i) == 10 - n());
 }
 
@@ -104,14 +104,14 @@ TEST_CASE(serialize_expr)
 {
     int_like i = 10 - n();
     auto rt    = round_trip(i);
-    EXPECT(migraphx::is_symbolic(rt));
+    EXPECT(migraphx::is_expr(rt));
     EXPECT(rt == i);
 }
 
 TEST_CASE(from_value_string)
 {
     auto i = migraphx::from_value<int_like>(migraphx::value(std::string{"n + 1"}));
-    EXPECT(migraphx::is_symbolic(i));
+    EXPECT(migraphx::is_expr(i));
     EXPECT(std::get<expr>(i) == migraphx::sym::parse("n + 1"));
 }
 

@@ -55,7 +55,8 @@ struct int_like_picker
 // An integer attribute entry that may be either a plain int64_t or a symbolic expression.
 using int_like = picked_variant<int_like_picker, int64_t, sym::expr>;
 
-inline bool is_symbolic(const int_like& i) { return std::holds_alternative<sym::expr>(i); }
+// Named apart from is_symbolic(const dim_like&) so either can still be passed as a function.
+inline bool is_expr(const int_like& i) { return std::holds_alternative<sym::expr>(i); }
 
 inline std::ostream& operator<<(std::ostream& os, const int_like& i)
 {
@@ -65,7 +66,7 @@ inline std::ostream& operator<<(std::ostream& os, const int_like& i)
 
 inline bool all_ints(const std::vector<int_like>& xs)
 {
-    return std::none_of(xs.begin(), xs.end(), [](const int_like& x) { return is_symbolic(x); });
+    return std::none_of(xs.begin(), xs.end(), [](const int_like& x) { return is_expr(x); });
 }
 
 /// Extracts the concrete int64_t from each entry; throws (via std::get) if any entry holds a

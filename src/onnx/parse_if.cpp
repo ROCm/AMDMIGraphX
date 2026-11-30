@@ -109,9 +109,8 @@ struct parse_if : op_parser<parse_if>
                               }))
             {
                 auto pad_to_max = [](module_ref mod,
-                                       const std::vector<shape>& my_shapes,
-                                       const std::vector<shape>& max_shapes)
-                {
+                                     const std::vector<shape>& my_shapes,
+                                     const std::vector<shape>& max_shapes) {
                     auto returns = mod->get_returns();
                     std::vector<instruction_ref> new_returns;
                     for(std::size_t i = 0; i < returns.size(); ++i)

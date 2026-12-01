@@ -903,11 +903,8 @@ struct find_mlir_fused_ops
 };
 
 /**
- * A reduce that first converts the fp16 result of a dot MLIR takes to float, as rewrite_reduce
- * does ahead of a softmax it promotes. The convert moves out of the reduce into a pointwise after
- * the dot, which find_mlir_fused_ops then fuses into the dot, so MLIR writes its float accumulator
- * instead of rounding it to fp16 first, where it can overflow (eg the unscaled q.k^T of an
- * attention block left unfused).
+ * Moves the float convert of a half dot out of the reduce that reads it, so find_mlir_fused_ops
+ * fuses it into the dot and MLIR writes float instead of rounding to half first.
  */
 struct find_mlir_dot_widening_reduce
 {

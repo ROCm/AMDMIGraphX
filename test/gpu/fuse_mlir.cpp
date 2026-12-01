@@ -1379,19 +1379,31 @@ TEST_CASE(standalone_attention)
     EXPECT(p1 == p2);
 }
 
-// dot -> reduce whose pointwise first converts the dot result to float, as rewrite_reduce leaves
-// a softmax it promotes. With add_direct, the pointwise also reads the dot result unconverted.
+// dot -> reduce whose pointwise first converts the dot result to float. With add_direct, the
+// pointwise also reads the dot result unconverted. With standalone, the dot is a standalone MLIR op.
 static migraphx::program make_dot_widening_reduce(migraphx::shape::type_t type,
-                                                  bool add_direct = false)
+                                                  bool add_direct = false,
+                                                  bool standalone = false)
 {
     migraphx::shape s1{type, {2, 32, 64}};
     migraphx::shape s2{type, {2, 64, 32}};
     auto to_float = migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}});
     migraphx::program p;
-    auto* mm  = p.get_main_module();
-    auto a    = mm->add_parameter("a", s1);
-    auto b    = mm->add_parameter("b", s2);
-    auto dot  = mm->add_instruction(migraphx::make_op("dot"), a, b);
+    auto* mm = p.get_main_module();
+    auto a   = mm->add_parameter("a", s1);
+    auto b   = mm->add_parameter("b", s2);
+    auto dot = standalone ? add_mlir(
+                                p,
+                                "mlir_dot0",
+                                {a, b},
+                                {"y0", "y1"},
+                                [](auto* pm, const auto& inputs) {
+                                    auto d = pm->add_instruction(
+                                        migraphx::make_op("dot"), inputs[0], inputs[1]);
+                                    return std::make_tuple(d->get_operator(), d);
+                                },
+                                "standalone_dot")
+                          : mm->add_instruction(migraphx::make_op("dot"), a, b);
     auto rmax = add_reduce(
         p,
         "main:pointwise0:main:reduce_max0",
@@ -1414,96 +1426,110 @@ static migraphx::program make_dot_widening_reduce(migraphx::shape::type_t type,
     return p;
 }
 
-static migraphx::instruction_ref find_reduce(const migraphx::program& p)
+// The MLIR op of a half dot that writes float
+static migraphx::instruction_ref
+add_dot_to_float(migraphx::program& p, migraphx::instruction_ref a, migraphx::instruction_ref b)
 {
-    const auto* mm = p.get_main_module();
-    return std::find_if(
-        mm->begin(), mm->end(), [](const auto& ins) { return ins.name() == "fused_reduce"; });
+    return add_mlir(
+        p,
+        "mlir_main:pointwise0:main:reduce_max0:convert",
+        {a, b},
+        [](auto* pm, const auto& inputs) {
+            auto dot = pm->add_instruction(migraphx::make_op("dot"), inputs[0], inputs[1]);
+            auto f   = pm->add_instruction(
+                migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), dot);
+            return std::make_tuple(dot->get_operator(), f);
+        },
+        "dot_pointwise");
 }
 
 TEST_CASE(dot_widening_reduce)
 {
-    // The convert moves from the reduce into the MLIR op of the dot, which then writes float,
-    // and the reduce no longer converts
     migraphx::program p1 = make_dot_widening_reduce(migraphx::shape::half_type);
     run_pass(p1);
-    auto reduce = find_reduce(p1);
-    EXPECT(reduce != p1.get_main_module()->end());
-    auto input = reduce->inputs().front();
-    EXPECT(input->name() == "gpu::mlir_op");
-    EXPECT(input->get_shape().type() == migraphx::shape::float_type);
-    const auto* rm = reduce->module_inputs().front();
-    for(const auto& ins : *rm)
+    migraphx::program p2;
     {
-        if(ins.name() != "pointwise")
-            continue;
-        const auto* pm = ins.module_inputs().front();
-        EXPECT(std::none_of(
-            pm->begin(), pm->end(), [](const auto& i) { return i.name() == "convert"; }));
+        auto* mm  = p2.get_main_module();
+        auto a    = mm->add_parameter("a", {migraphx::shape::half_type, {2, 32, 64}});
+        auto b    = mm->add_parameter("b", {migraphx::shape::half_type, {2, 64, 32}});
+        auto dot  = add_dot_to_float(p2, a, b);
+        auto rmax = add_reduce(
+            p2,
+            "main:pointwise0:main:reduce_max0:float",
+            {dot},
+            {2},
+            [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto pw = add_pointwise(
+                    p2, rm, "main:pointwise0:float", inputs, [](auto* pm, const auto& x) {
+                        return pm->add_instruction(migraphx::make_op("mul"), x[0], x[0]);
+                    });
+                return rm->add_instruction(migraphx::make_op("reduce_max", {{"axes", axes}}), pw);
+            });
+        mm->add_return({rmax});
     }
+    EXPECT(p1.sort() == p2.sort());
 }
 
 TEST_CASE(dot_widening_reduce_skips_bf16_and_unconverted)
 {
-    // bf16 does not overflow, and a dot result the reduce also reads unconverted stays fp16
+    // bf16 does not overflow, and a dot result the reduce also reads unconverted stays half
     for(auto [type, add_direct] : {std::make_pair(migraphx::shape::bf16_type, false),
                                    std::make_pair(migraphx::shape::half_type, true)})
     {
         migraphx::program p1 = make_dot_widening_reduce(type, add_direct);
         run_pass(p1);
-        auto reduce = find_reduce(p1);
-        EXPECT(reduce != p1.get_main_module()->end());
-        EXPECT(reduce->inputs().front()->get_shape().type() == type);
+        migraphx::program p2 = make_dot_widening_reduce(type, add_direct, true);
+        EXPECT(p1.sort() == p2.sort());
     }
 }
 
 TEST_CASE(dot_widening_reduce_keeps_other_converts)
 {
-    // The pointwise also converts another float input, to bool for a where: only the convert of
-    // the dot result is dropped
+    // Only the convert of the dot result goes; the convert of y to bool stays
     migraphx::shape s1{migraphx::shape::half_type, {2, 32, 64}};
     migraphx::shape s2{migraphx::shape::half_type, {2, 64, 32}};
     migraphx::shape sy{migraphx::shape::float_type, {2, 32, 32}};
     auto to_float = migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}});
     auto to_bool  = migraphx::make_op("convert", {{"target_type", migraphx::shape::bool_type}});
+    auto add_rmax = [&](migraphx::program& p,
+                        const std::string& name,
+                        const std::vector<migraphx::instruction_ref>& inputs,
+                        bool convert_x) {
+        return add_reduce(
+            p, name, inputs, {2}, [&](auto* rm, const auto& rinputs, const auto& axes) {
+                auto pw = add_pointwise(
+                    p,
+                    rm,
+                    convert_x ? "main:pointwise0" : "main:pointwise0:float",
+                    rinputs,
+                    [&](auto* pm, const auto& x) {
+                        auto f = convert_x ? pm->add_instruction(to_float, x[0]) : x[0];
+                        auto c = pm->add_instruction(to_bool, x[1]);
+                        return pm->add_instruction(migraphx::make_op("where"), c, f, x[1]);
+                    });
+                return rm->add_instruction(migraphx::make_op("reduce_max", {{"axes", axes}}), pw);
+            });
+    };
     migraphx::program p1;
-    auto* mm  = p1.get_main_module();
-    auto a    = mm->add_parameter("a", s1);
-    auto b    = mm->add_parameter("b", s2);
-    auto y    = mm->add_parameter("y", sy);
-    auto dot  = mm->add_instruction(migraphx::make_op("dot"), a, b);
-    auto rmax = add_reduce(
-        p1,
-        "main:pointwise0:main:reduce_max0",
-        {dot, y},
-        {2},
-        [&](auto* rm, const auto& inputs, const auto& axes) {
-            auto pw =
-                add_pointwise(p1, rm, "main:pointwise0", inputs, [&](auto* pm, const auto& x) {
-                    auto f = pm->add_instruction(to_float, x[0]);
-                    auto c = pm->add_instruction(to_bool, x[1]);
-                    return pm->add_instruction(migraphx::make_op("where"), c, f, x[1]);
-                });
-            return rm->add_instruction(migraphx::make_op("reduce_max", {{"axes", axes}}), pw);
-        });
-    mm->add_return({rmax});
-    run_pass(p1);
-    auto reduce = find_reduce(p1);
-    EXPECT(reduce != p1.get_main_module()->end());
-    EXPECT(reduce->inputs().front()->name() == "gpu::mlir_op");
-    EXPECT(reduce->inputs().front()->get_shape().type() == migraphx::shape::float_type);
-    const auto* rm            = reduce->module_inputs().front();
-    std::size_t bool_converts = 0;
-    for(const auto& ins : *rm)
     {
-        if(ins.name() != "pointwise")
-            continue;
-        const auto* pm = ins.module_inputs().front();
-        bool_converts += std::count_if(pm->begin(), pm->end(), [](const auto& i) {
-            return i.name() == "convert" and i.get_shape().type() == migraphx::shape::bool_type;
-        });
+        auto* mm = p1.get_main_module();
+        auto a   = mm->add_parameter("a", s1);
+        auto b   = mm->add_parameter("b", s2);
+        auto y   = mm->add_parameter("y", sy);
+        auto dot = mm->add_instruction(migraphx::make_op("dot"), a, b);
+        mm->add_return({add_rmax(p1, "main:pointwise0:main:reduce_max0", {dot, y}, true)});
     }
-    EXPECT(bool_converts == 1);
+    run_pass(p1);
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto a   = mm->add_parameter("a", s1);
+        auto b   = mm->add_parameter("b", s2);
+        auto y   = mm->add_parameter("y", sy);
+        auto dot = add_dot_to_float(p2, a, b);
+        mm->add_return({add_rmax(p2, "main:pointwise0:main:reduce_max0:float", {dot, y}, false)});
+    }
+    EXPECT(p1.sort() == p2.sort());
 }
 
 TEST_CASE(fused_attention)

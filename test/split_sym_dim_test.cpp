@@ -3582,6 +3582,128 @@ TEST_CASE(split_sym_dim_keeps_maybe_negative_scatter_at_boundary)
     EXPECT(scattered->get_shape().any_of_dynamic());
 }
 
+TEST_CASE(split_sym_dim_materializes_scatter_elements)
+{
+    auto n = var("scatter_count", {1, 4});
+    migraphx::program p;
+    auto& m           = *p.get_main_module();
+    auto data         = m.add_parameter("data", {migraphx::shape::float_type, {4, 2}});
+    auto index_buffer = m.add_parameter(
+        "index_buffer", migraphx::shape{migraphx::shape::int32_type, {dd{n}, dd{lit(2)}}});
+    auto zero =
+        m.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int32_type, {1}}, {0}});
+    auto indices = m.add_instruction(migraphx::make_op("fill"), zero, index_buffer);
+    auto updates = m.add_parameter(
+        "updates", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(2)}}});
+    auto output =
+        m.add_instruction(migraphx::make_op("scatter_none", {{"axis", 0}}), data, indices, updates);
+    m.add_return({output});
+
+    run_pass(p);
+
+    migraphx::program expected;
+    std::vector<clone_spec> clones = {{1, 1}, {2, 4}};
+    auto fill_modules    = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+        auto clone_n = var("scatter_count", {clone.min, clone.max});
+        auto zero    = sm.add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::int32_type, {1}}, {0}});
+        auto clone_index_buffer = sm.add_parameter(
+            "index_buffer",
+            migraphx::shape{migraphx::shape::int32_type, {dd{clone_n}, dd{lit(2)}}});
+        auto padded_indices = sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}),
+                                                 clone_index_buffer);
+        auto clone_indices  = sm.add_instruction(migraphx::make_op("fill"), zero, padded_indices);
+        sm.add_return({clone_indices});
+    });
+    auto scatter_modules = add_clones(expected, 1, clones, [&](auto& sm, const auto& clone) {
+        auto clone_n       = var("scatter_count", {clone.min, clone.max});
+        auto clone_indices = sm.add_parameter(
+            "#split_sym_dim_input_1_0",
+            migraphx::shape{migraphx::shape::int32_type, {dd{clone_n}, dd{lit(2)}}});
+        auto clone_data = sm.add_parameter("data", {migraphx::shape::float_type, {4, 2}});
+        sm.add_parameter("index_buffer",
+                         migraphx::shape{migraphx::shape::int32_type, {dd{clone_n}, dd{lit(2)}}});
+        auto clone_updates = sm.add_parameter(
+            "updates", migraphx::shape{migraphx::shape::float_type, {dd{clone_n}, dd{lit(2)}}});
+        auto padded_indices =
+            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_indices);
+        auto padded_updates =
+            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_updates);
+        auto padded_data =
+            sm.add_instruction(migraphx::make_op("pad", {{"pads", {0, 0, 1, 0}}}), clone_data);
+
+        std::vector<int64_t> position_values(clone.max);
+        std::iota(position_values.begin(), position_values.end(), int64_t{0});
+        auto positions = sm.add_literal(migraphx::literal{
+            migraphx::shape{migraphx::shape::int64_type, {clone.max}}, position_values});
+        positions      = sm.add_instruction(
+            migraphx::make_op("broadcast", {{"axis", 0}, {"out_lens", {clone.max, 2}}}), positions);
+        migraphx::instruction_ref extent;
+        if(clone.min == clone.max)
+        {
+            extent = sm.add_literal(migraphx::literal{
+                migraphx::shape{migraphx::shape::int64_type, {1}}, {int64_t(clone.min)}});
+        }
+        else
+        {
+            extent = sm.add_instruction(
+                migraphx::make_op("eval_expr_from_shape",
+                                  {{"expressions", migraphx::to_value(std::vector<se>{n})}}),
+                sm.get_parameters());
+        }
+        extent = sm.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {clone.max, 2}}}), extent);
+        auto valid = sm.add_instruction(migraphx::make_op("less"), positions, extent);
+        auto sink  = sm.add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}}, {4}});
+        sink = sm.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::int32_type}}), sink);
+        sink = sm.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {clone.max, 2}}}), sink);
+        padded_indices =
+            sm.add_instruction(migraphx::make_op("where"), valid, padded_indices, sink);
+
+        auto scattered = sm.add_instruction(migraphx::make_op("scatter_none", {{"axis", 0}}),
+                                            padded_data,
+                                            padded_indices,
+                                            padded_updates);
+        auto sliced    = sm.add_instruction(
+            migraphx::make_op("slice", {{"axes", {0}}, {"starts", {0}}, {"ends", {4}}}), scattered);
+        auto clone_output = sm.add_instruction(migraphx::make_op("contiguous"), sliced);
+        sm.add_return({clone_output});
+    });
+
+    auto& expected_main = *expected.get_main_module();
+    auto expected_data = expected_main.add_parameter("data", {migraphx::shape::float_type, {4, 2}});
+    auto expected_index_buffer = expected_main.add_parameter(
+        "index_buffer", migraphx::shape{migraphx::shape::int32_type, {dd{n}, dd{lit(2)}}});
+    auto expected_updates = expected_main.add_parameter(
+        "updates", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(2)}}});
+    auto fill_select = expected_main.add_instruction(
+        migraphx::make_op(
+            "select_module",
+            {{"output_dyn_shapes",
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
+                  migraphx::shape::int32_type, {dd{n}, dd{lit(2)}}, {lit(2), lit(1)}}}})}}),
+        std::vector<migraphx::instruction_ref>{expected_index_buffer},
+        fill_modules);
+    auto expected_indices = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 0}}), fill_select);
+    auto scatter_select = expected_main.add_instruction(
+        migraphx::make_op("select_module",
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                                migraphx::shape{migraphx::shape::float_type, {4, 2}}}})}}),
+        std::vector<migraphx::instruction_ref>{
+            expected_indices, expected_data, expected_index_buffer, expected_updates},
+        scatter_modules);
+    auto expected_output = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 0}}), scatter_select);
+    expected_main.add_return({expected_output});
+
+    EXPECT(matches_expected(p, expected));
+}
+
 TEST_CASE(split_sym_dim_materializes_attention_chain)
 {
     auto sequence = var("sequence_length", {1, 4}, {2});

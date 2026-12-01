@@ -26,6 +26,7 @@ Full documentation for MIGraphX is available at
 * Fixed incorrect MaxPool results for negative inputs when `eliminate_pad` folds explicit zero padding (#5537).
 * Fixed `simplify_algebra` creating a cycle, and the compile crashing or running out of memory, when `find_splits` fused a group whose members read each other, as in the TensorFlow object detection box decoder (#5517).
 * Fixed `ScatterND` ignoring negative indices, which the ONNX specification allows: they now count back from the end of their dimension on the reference and GPU targets. Before, a negative index was used as a huge unsigned offset and wrote out of bounds, which crashed the process, gave silently wrong results, or faulted the GPU (ROCM-30410). An index that is still outside the dimension raises an error on the reference target; on the GPU target the indices are required to be in bounds, as ONNX specifies, and this is only asserted. The same holds for programs with symbolic (dynamic) dimensions on the GPU, where the pass that pads the data now normalizes negative indices against the unpadded sizes (#5527).
+* Fixed `simplify_reshapes` failing with "same_dims: Dimensions do not match" when a pointwise operation takes a `squeeze` of a one-element `slice` to a scalar (#5516).
 
 
 ## MIGraphX 2.19 for ROCm 10.2.0

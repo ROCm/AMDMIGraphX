@@ -30,7 +30,7 @@ Full documentation for MIGraphX is available at
 * Fixed GPU programs compiled with `offload_copy` failing at run time with `Gpu register failed: invalid argument` when an input has no elements, such as a KV cache of length 0, and failing to copy back an empty output (#5559).
 * Fixed GPU compile hanging in `simplify_algebra` when the branches of an `if` use the same value of the enclosing module, for example a `MatMul` of the same input in both branches: the horizontal dot fusion and `find_splits` now only take the users in the module being simplified (#5546).
 * Fixed a GPU memory access fault when a single-element constant is converted to a wider type (for example an `int32` index or a `float` `Loop` trip count converted to `int64`): `propagate_constant` folds the `convert` again instead of leaving it to run on the host (regression from #5138).
-* Fixed `simplify_algebra`, `simplify_reshapes`, and `fuse_pointwise` rewrites replacing a one-element tensor with a scalar of the same lens, which changed the rank after an `unsqueeze` and failed compile with `Dimensions do not match` (#5555).
+* Fixed `simplify_algebra` and `fuse_pointwise` rewrites replacing a one-element tensor with a scalar of the same lens, which changed the rank after an `unsqueeze` and failed compile with `Dimensions do not match` (#5555).
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

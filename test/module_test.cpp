@@ -576,35 +576,6 @@ TEST_CASE(module_split2)
     EXPECT(mods[1].inputs[1] == inputs[2]);
 }
 
-TEST_CASE(module_split2_scalar)
-{
-    // The params of the second module stay scalar, as in a pointwise module
-    migraphx::shape s{migraphx::shape::float_type};
-    migraphx::module m;
-    std::vector<migraphx::instruction_ref> inputs;
-    std::vector<migraphx::instruction_ref> splits;
-    {
-        auto x1  = m.add_parameter("x1", s);
-        auto x2  = m.add_parameter("x2", s);
-        auto x3  = m.add_parameter("x3", s);
-        auto add = m.add_instruction(migraphx::make_op("add"), x1, x2);
-        auto mul = m.add_instruction(migraphx::make_op("mul"), add, x3);
-        m.add_return({mul});
-        inputs = {x1, x2, x3};
-        splits.push_back(add);
-    }
-    auto mods = m.split(inputs, splits);
-
-    migraphx::module m2;
-    {
-        auto x0  = m2.add_parameter("x0", s);
-        auto x1  = m2.add_parameter("x1", s);
-        auto mul = m2.add_instruction(migraphx::make_op("mul"), x0, x1);
-        m2.add_return({mul});
-    }
-    EXPECT(mods[1].mod.sort() == m2.sort());
-}
-
 TEST_CASE(module_split_2_dot_ins)
 {
     std::vector<migraphx::instruction_ref> inputs;

@@ -1308,10 +1308,8 @@ generic_split(const module& m,
     module m2;
     std::size_t n = 0;
     std::unordered_map<instruction_ref, instruction_ref> map_ins2;
-    // A scalar stays a scalar, as the params of a pointwise module are
-    auto param_shape = [](const shape& s) { return s.scalar() ? s : s.as_standard(); };
     for(auto ins : splits)
-        map_ins2[ins] = m2.add_parameter(param_name(n++), param_shape(ins->get_shape()));
+        map_ins2[ins] = m2.add_parameter(param_name(n++), ins->get_shape().as_standard());
     for(auto ins : iterator_for(m))
     {
         if(ins->name() != "@param")
@@ -1319,7 +1317,7 @@ generic_split(const module& m,
         if(not contains(instructions2, ins))
             continue;
         inputs2.push_back(param_map.at(ins));
-        map_ins2[ins] = m2.add_parameter(param_name(n++), param_shape(ins->get_shape()));
+        map_ins2[ins] = m2.add_parameter(param_name(n++), ins->get_shape().as_standard());
     }
     auto r = m2.add_instructions(instructions2, &map_ins2);
     m2.add_return(r);

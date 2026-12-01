@@ -1380,7 +1380,8 @@ TEST_CASE(standalone_attention)
 }
 
 // dot -> reduce whose pointwise first converts the dot result to float. With add_direct, the
-// pointwise also reads the dot result unconverted. With standalone, the dot is a standalone MLIR op.
+// pointwise also reads the dot result unconverted. With standalone, the dot is a standalone MLIR
+// op.
 static migraphx::program make_dot_widening_reduce(migraphx::shape::type_t type,
                                                   bool add_direct = false,
                                                   bool standalone = false)
@@ -1392,18 +1393,19 @@ static migraphx::program make_dot_widening_reduce(migraphx::shape::type_t type,
     auto* mm = p.get_main_module();
     auto a   = mm->add_parameter("a", s1);
     auto b   = mm->add_parameter("b", s2);
-    auto dot = standalone ? add_mlir(
-                                p,
-                                "mlir_dot0",
-                                {a, b},
-                                {"y0", "y1"},
-                                [](auto* pm, const auto& inputs) {
-                                    auto d = pm->add_instruction(
-                                        migraphx::make_op("dot"), inputs[0], inputs[1]);
-                                    return std::make_tuple(d->get_operator(), d);
-                                },
-                                "standalone_dot")
-                          : mm->add_instruction(migraphx::make_op("dot"), a, b);
+    auto dot =
+        standalone
+            ? add_mlir(
+                  p,
+                  "mlir_dot0",
+                  {a, b},
+                  {"y0", "y1"},
+                  [](auto* pm, const auto& inputs) {
+                      auto d = pm->add_instruction(migraphx::make_op("dot"), inputs[0], inputs[1]);
+                      return std::make_tuple(d->get_operator(), d);
+                  },
+                  "standalone_dot")
+            : mm->add_instruction(migraphx::make_op("dot"), a, b);
     auto rmax = add_reduce(
         p,
         "main:pointwise0:main:reduce_max0",

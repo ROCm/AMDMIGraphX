@@ -960,7 +960,18 @@ struct find_mlir_dot_widening_reduce
         // The converts are the first inputs. with_inputs::replace asserts equal lens, and the
         // instructions of a pointwise module are scalar
         std::fill_n(mods[1].inputs.begin(), converts.size(), x);
-        return std::move(mods[1]);
+        // split gives standard params, so rebuild them as the scalars of a pointwise module
+        module::with_inputs result;
+        result.mod.add_return(result.mod.fuse(
+            mods[1].mod, mods[1].inputs, nullptr, nullptr, [](const shape& s) {
+                return shape{s.type()};
+            }));
+        for(auto input : mods[1].inputs)
+        {
+            if(not contains(result.inputs, input))
+                result.inputs.push_back(input);
+        }
+        return result;
     }
 
     void apply(module_pass_manager& mpm, const match::matcher_result& r) const

@@ -1457,6 +1457,55 @@ TEST_CASE(dot_widening_reduce_skips_bf16_and_unconverted)
     }
 }
 
+TEST_CASE(dot_widening_reduce_keeps_other_converts)
+{
+    // The pointwise also converts another float input, to bool for a where: only the convert of
+    // the dot result is dropped
+    migraphx::shape s1{migraphx::shape::half_type, {2, 32, 64}};
+    migraphx::shape s2{migraphx::shape::half_type, {2, 64, 32}};
+    migraphx::shape sy{migraphx::shape::float_type, {2, 32, 32}};
+    auto to_float = migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}});
+    auto to_bool  = migraphx::make_op("convert", {{"target_type", migraphx::shape::bool_type}});
+    migraphx::program p1;
+    auto* mm  = p1.get_main_module();
+    auto a    = mm->add_parameter("a", s1);
+    auto b    = mm->add_parameter("b", s2);
+    auto y    = mm->add_parameter("y", sy);
+    auto dot  = mm->add_instruction(migraphx::make_op("dot"), a, b);
+    auto rmax = add_reduce(
+        p1,
+        "main:pointwise0:main:reduce_max0",
+        {dot, y},
+        {2},
+        [&](auto* rm, const auto& inputs, const auto& axes) {
+            auto pw =
+                add_pointwise(p1, rm, "main:pointwise0", inputs, [&](auto* pm, const auto& x) {
+                    auto f = pm->add_instruction(to_float, x[0]);
+                    auto c = pm->add_instruction(to_bool, x[1]);
+                    return pm->add_instruction(migraphx::make_op("where"), c, f, x[1]);
+                });
+            return rm->add_instruction(migraphx::make_op("reduce_max", {{"axes", axes}}), pw);
+        });
+    mm->add_return({rmax});
+    run_pass(p1);
+    auto reduce = find_reduce(p1);
+    EXPECT(reduce != p1.get_main_module()->end());
+    EXPECT(reduce->inputs().front()->name() == "gpu::mlir_op");
+    EXPECT(reduce->inputs().front()->get_shape().type() == migraphx::shape::float_type);
+    const auto* rm = reduce->module_inputs().front();
+    std::size_t bool_converts = 0;
+    for(const auto& ins : *rm)
+    {
+        if(ins.name() != "pointwise")
+            continue;
+        const auto* pm = ins.module_inputs().front();
+        bool_converts += std::count_if(pm->begin(), pm->end(), [](const auto& i) {
+            return i.name() == "convert" and i.get_shape().type() == migraphx::shape::bool_type;
+        });
+    }
+    EXPECT(bool_converts == 1);
+}
+
 TEST_CASE(fused_attention)
 {
     migraphx::shape s1{migraphx::shape::half_type, {1, 12, 256, 256}};

@@ -50,6 +50,7 @@
 #include <migraphx/compile_options.hpp>
 #include <migraphx/convert_to_json.hpp>
 #include <migraphx/load_save.hpp>
+#include <migraphx/external_data.hpp>
 #include <migraphx/json.hpp>
 #include <migraphx/version.h>
 #include <migraphx/env.hpp>
@@ -70,10 +71,14 @@
 #include <migraphx/time.hpp>
 #include <migraphx/netron_output.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <set>
 #include <sstream>
+#include <system_error>
 
 namespace {
 
@@ -207,6 +212,8 @@ struct loader
     bool brief                  = false;
     bool verbose                = false;
     bool strip_context          = false;
+    // Load the kernels of a compiled MIGraphX file; false opens files compiled for another GPU
+    bool finalize               = true;
     bool use_debug_symbols      = false;
     bool use_symbolic           = false;
     std::string output_type;
@@ -217,6 +224,12 @@ struct loader
     std::vector<std::string> dyn_param_dims;
     std::vector<std::string> output_names;
     std::vector<std::string> passes;
+
+    std::optional<std::size_t> external_weights;
+    std::string external_weights_file;
+    bool reuse_external_data     = false;
+    bool verify_external_weights = false;
+    std::vector<std::string> external_data_allow;
 
     void parse(argument_parser& ap)
     {
@@ -337,6 +350,72 @@ struct loader
            ap.help("Print out program as ONNX protobuf binary viewable in Netron."),
            ap.set_value("netron"));
         ap(output, {"--output", "-o"}, ap.help("Output to file."));
+        ap(external_weights,
+           {"--external-weights"},
+           ap.help("Save literals of at least N bytes to an external weights file (default N: "
+                   "128K; K, M and G suffixes are accepted). Requires binary or json output to a "
+                   "file. Without N, follow the flag with another flag or put it last, since the "
+                   "next value is taken as N."),
+           ap.write_action([](auto&, auto& x, const auto& params) {
+               x = params.empty() ? default_external_data_threshold
+                                  : parse_external_weights_size(params.back());
+           }));
+        ap(external_weights_file,
+           {"--external-weights-file"},
+           ap.help("Base name of the weights file written by --external-weights; each save "
+                   "writes a new <stem>.<id><extension> beside it (default: <output>.data)"));
+        ap(reuse_external_data,
+           {"--reuse-external-data"},
+           ap.help("Save a reference to the weights file each literal of a loaded MIGraphX "
+                   "program was read from instead of its data. Weights changed by compilation "
+                   "(layout, quantization) are saved inline, or to the weights file with "
+                   "--external-weights."),
+           ap.set_value(true));
+        ap(verify_external_weights,
+           {"--verify-external-weights"},
+           ap.help("Check the checksum of each external literal when loading a MIGraphX program"),
+           ap.set_value(true));
+        ap(external_data_allow,
+           {"--external-data-allow"},
+           ap.help("Directory outside the program file's directory that the external data of a "
+                   "loaded MIGraphX program may be read from; repeat for several"),
+           ap.append());
+    }
+
+    // The flag's optional value precedes the input file, which would otherwise be taken as it
+    static std::size_t parse_external_weights_size(const std::string& s)
+    {
+        std::error_code ec;
+        if(fs::is_regular_file(s, ec))
+            throw std::runtime_error("Invalid size: " + s +
+                                     " (--external-weights takes the next value as its size; put "
+                                     "it after the input file)");
+        return parse_byte_size(s);
+    }
+
+    // Bytes with an optional K, M or G suffix (base 1024)
+    static std::size_t parse_byte_size(const std::string& s)
+    {
+        std::size_t multiplier = 1;
+        if(not s.empty())
+        {
+            switch(std::toupper(static_cast<unsigned char>(s.back())))
+            {
+            case 'K': multiplier = std::size_t{1024}; break;
+            case 'M': multiplier = std::size_t{1024} * 1024; break;
+            case 'G': multiplier = std::size_t{1024} * 1024 * 1024; break;
+            default: break;
+            }
+        }
+        auto digits = multiplier == 1 ? s : s.substr(0, s.size() - 1);
+        if(digits.empty() or not std::all_of(digits.begin(), digits.end(), [](unsigned char c) {
+               return std::isdigit(c);
+           }))
+            throw std::runtime_error("Invalid size: " + s);
+        auto n = std::stoull(digits);
+        if(n > std::numeric_limits<std::size_t>::max() / multiplier)
+            throw std::runtime_error("Size too large: " + s);
+        return n * multiplier;
     }
 
     static auto parse_param_dims(const std::vector<std::string>& param_dims_info)
@@ -528,8 +607,11 @@ struct loader
             if(file_type == "json")
             {
                 file_options options;
-                options.format = "json";
-                p              = migraphx::load(file, options);
+                options.format                      = "json";
+                options.finalize                    = finalize;
+                options.verify_external_weights     = verify_external_weights;
+                options.external_data_allowed_paths = external_data_allow;
+                p                                   = migraphx::load(file, options);
             }
 #ifdef MIGRAPHX_ENABLE_ONNX
             else if(file_type == "onnx")
@@ -551,7 +633,11 @@ struct loader
 #endif
             else if(file_type == "migraphx")
             {
-                p = migraphx::load(file);
+                file_options options;
+                options.verify_external_weights     = verify_external_weights;
+                options.external_data_allowed_paths = external_data_allow;
+                options.finalize                    = finalize;
+                p                                   = migraphx::load(file, options);
             }
         }
         if(trim > 0)
@@ -606,9 +692,23 @@ struct loader
                 type = "binary";
         }
 
-        if(output.empty() and type == "text")
+        if(output.empty() and type == "text" and not external_weights.has_value())
         {
             std::cout << p << std::endl;
+            return;
+        }
+
+        bool file_format = not output.empty() and (type == "binary" or type == "json");
+        if(external_weights.has_value() and not file_format)
+            MIGRAPHX_THROW("--external-weights requires binary or json output to a file (-o)");
+        if(external_weights.has_value() or (reuse_external_data and file_format))
+        {
+            file_options options;
+            options.format                     = type == "json" ? "json" : "msgpack";
+            options.external_weights_threshold = external_weights;
+            options.external_weights_file      = external_weights_file;
+            options.reuse_external_data        = reuse_external_data;
+            migraphx::save(p, output, options);
             return;
         }
 
@@ -833,6 +933,16 @@ struct compiler_target
     }
 };
 
+static void apply_backend_options(compile_options& co, const std::string& backend_options)
+{
+    if(backend_options.empty())
+        return;
+    auto v = from_json_string(convert_to_json(backend_options));
+    if(not v.is_object())
+        MIGRAPHX_THROW("--backend-options must be a JSON object");
+    migraphx::set_backend_options(co, v);
+}
+
 struct compiler
 {
     loader l;
@@ -859,7 +969,7 @@ struct compiler
            ap.help("Target-specific compile options, as a JSON object (format: "
                    "\"{convolution_layout:channels_last}\"). Options the target does not "
                    "recognize are ignored."));
-        ap.post_action([this](auto&&) { this->apply_backend_options(); });
+        ap.post_action([this](auto&&) { apply_backend_options(co, backend_options); });
         ap(co.offload_copy,
            {"--enable-offload-copy"},
            ap.help("Enable implicit offload copying"),
@@ -871,6 +981,11 @@ struct compiler
         ap(co.exhaustive_tune,
            {"--exhaustive-tune"},
            ap.help("Exhastively search for best tuning parameters for kernels"),
+           ap.set_value(true));
+        ap(co.recompilable,
+           {"--recompilable"},
+           ap.help("Keep each kernel's compile recipe, so the recompile command can recompile "
+                   "the program for another GPU, of a newer or an older generation"),
            ap.set_value(true));
         ap(co.compile_mode,
            {"--compile-mode"},
@@ -885,16 +1000,6 @@ struct compiler
         ap(to_int8, {"--int8"}, ap.help("Quantize for int8"), ap.set_value(true));
         ap(to_fp8, {"--fp8"}, ap.help("Quantize for fp8"), ap.set_value(true));
         ap(to_int4, {"--int4-weights"}, ap.help("Quantize weights for int4"), ap.set_value(true));
-    }
-
-    void apply_backend_options()
-    {
-        if(backend_options.empty())
-            return;
-        auto v = from_json_string(convert_to_json(backend_options));
-        if(not v.is_object())
-            MIGRAPHX_THROW("--backend-options must be a JSON object");
-        migraphx::set_backend_options(co, v);
     }
 
     auto params(const program& p)
@@ -985,7 +1090,49 @@ struct read : command<read>
 
     void run()
     {
-        auto p = l.load();
+        // Open files compiled for another GPU without loading their kernels
+        l.finalize = false;
+        auto p     = l.load();
+        l.save(p);
+    }
+};
+
+struct recompile_cmd : command<recompile_cmd>
+{
+    loader l;
+    compiler_target ct;
+    compile_options co;
+    std::string backend_options;
+
+    void parse(argument_parser& ap)
+    {
+        l.parse(ap);
+        ct.parse(ap);
+        ap(co.exhaustive_tune,
+           {"--exhaustive-tune"},
+           ap.help("Recompile with exhaustive tuning. The options recorded in the program are "
+                   "not used"),
+           ap.set_value(true));
+        ap(backend_options,
+           {"--backend-options"},
+           ap.help("Target-specific compile options, as a JSON object (format: "
+                   "\"{problem_cache_files:[cache.json]}\")."));
+    }
+
+    void run()
+    {
+        if(l.output.empty())
+            MIGRAPHX_THROW("recompile: an output file is required (-o <out.mxr>)");
+        // The kernels may have been compiled for another GPU, so they are not loaded
+        l.finalize = false;
+        auto p     = l.load();
+        if(not p.is_compiled())
+            MIGRAPHX_THROW("recompile: " + l.file + " is not a compiled program");
+        apply_backend_options(co, backend_options);
+        log::info() << "Recompiling ...";
+        timer t{};
+        p.recompile(ct.get_target(), co);
+        log::info() << "Recompile time: " << t.record<std::chrono::milliseconds>() << "ms";
         l.save(p);
     }
 };
@@ -1039,7 +1186,7 @@ struct verify : command<verify>
         ap(vo.compiled_model, {"--compiled-model", "-c"}, ap.help("Compiled model to use"));
     }
 
-    void run()
+    int run()
     {
         auto p = c.l.load();
         c.l.save(p);
@@ -1067,26 +1214,28 @@ struct verify : command<verify>
         log::info() << "atol: " << tols.atol;
         log::info() << "rtol: " << tols.rtol;
 
+        bool passed = false;
         if(per_instruction)
         {
-            verify_instructions(p, t, c.co, vo, tols);
+            passed = verify_instructions(p, t, c.co, vo, tols);
         }
         else if(reduce)
         {
-            verify_reduced_program(p, t, c.co, vo, m, tols);
+            passed = verify_reduced_program(p, t, c.co, vo, m, tols);
         }
         else if(bisect)
         {
-            verify_bisected_program(p, t, c.co, vo, m, tols);
+            passed = verify_bisected_program(p, t, c.co, vo, m, tols);
         }
         else if(layerwise)
         {
-            verify_layerwise_program(p, t, c.co, vo, m, tols);
+            passed = verify_layerwise_program(p, t, c.co, vo, m, tols);
         }
         else
         {
-            verify_program(c.l.file, p, t, c.co, vo, m, tols);
+            passed = verify_program(c.l.file, p, t, c.co, vo, m, tols);
         }
+        return passed ? 0 : 1;
     }
 };
 
@@ -1369,7 +1518,7 @@ int main(int argc, const char* argv[], const char* envp[])
 
         auto start_time = std::chrono::system_clock::now();
 
-        m.at(cmd)(ap, {args.begin() + 1, args.end()});
+        const int result = m.at(cmd)(ap, {args.begin() + 1, args.end()});
 
         // Dump all the MIGraphX (consumed) Environment Variables:
         const auto mgx_env_map = migraphx::get_all_envs();
@@ -1388,11 +1537,8 @@ int main(int argc, const char* argv[], const char* envp[])
             std::chrono::duration_cast<std::chrono::duration<double>>(end_time - start_time);
         migraphx::log::info() << "[ " << get_version() << " ] Complete(" << duration.count()
                               << "s): " << driver_invocation;
-    }
-    else
-    {
-        run_command<main_command>(ap, args);
+        return result;
     }
 
-    return 0;
+    return run_command<main_command>(ap, args);
 }

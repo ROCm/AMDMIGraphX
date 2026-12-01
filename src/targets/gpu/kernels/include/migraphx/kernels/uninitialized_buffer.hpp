@@ -30,7 +30,8 @@
 
 namespace migraphx {
 
-template <typename T, index_int N, index_int Align = alignof(T)>
+// Default to at least 16, as clang gives plain arrays, so elements can use wide lds accesses
+template <typename T, index_int N, index_int Align = (alignof(T) > 16 ? alignof(T) : 16)>
 struct uninitialized_buffer
 {
     // Use aligned char storage to avoid initialization

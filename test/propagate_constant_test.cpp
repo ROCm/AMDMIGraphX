@@ -631,4 +631,23 @@ TEST_CASE(propagate_narrowing_convert)
     EXPECT(m1.sort() == m2.sort());
 }
 
+TEST_CASE(propagate_widening_convert_of_scalar)
+{
+    migraphx::module m1;
+    {
+        auto lit  = m1.add_literal(migraphx::literal{{migraphx::shape::float_type, {1}}, {5.0f}});
+        auto conv = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::int64_type}}), lit);
+        m1.add_instruction(non_const_pass_op{}, conv);
+    }
+    run_pass(m1);
+    migraphx::module m2;
+    {
+        auto lit =
+            m2.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {int64_t{5}}});
+        m2.add_instruction(non_const_pass_op{}, lit);
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

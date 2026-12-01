@@ -44,8 +44,17 @@ QUANTIZED_OPS = ('MatMulNBits', 'MatMulBnb4')
 
 def parse_args():
     p = argparse.ArgumentParser(description="Model zoo accuracy check")
-    p.add_argument('test_dir', metavar='test_loc')
-    p.add_argument('--name', help='test name to print (default: folder name)')
+    p.add_argument('test_dir',
+                   metavar='test_loc',
+                   nargs='?',
+                   help='model folder, or the .onnx model file')
+    p.add_argument('--model',
+                   help='the .onnx model (default: the first one in test_loc)')
+    p.add_argument('--data',
+                   help='folder with the golden data (default: test_loc, or '
+                   'the folder of the model)')
+    p.add_argument('--name',
+                   help='test name to print (default: folder or model name)')
     p.add_argument('--target', default='gpu')
     p.add_argument('--fp16', action='store_true')
     p.add_argument('--compare',
@@ -118,15 +127,52 @@ def write_driver_args(path, shapes, args, dim_params=None):
         pfile.write(''.join(line + '\n' for line in lines))
 
 
+def locate(args):
+    """(model path, golden data folder, default test name) of the arguments."""
+    loc = args.test_dir
+    if loc and not os.path.exists(loc):
+        raise ValueError("Not found: {}".format(loc))
+    folder = loc if loc and os.path.isdir(loc) else None
+    model = args.model or (loc if loc and not folder else None)
+    if model is None:
+        if folder is None:
+            raise ValueError("Give a model folder, an .onnx file or --model")
+        models = golden.find_models(folder)
+        if not models:
+            raise ValueError("No .onnx model found in {}".format(folder))
+        model = models[0]
+        if len(models) > 1:
+            # stderr, so that the output of --precisions stays one line.
+            print("WARNING: {} holds several models ({}); checking {}, name "
+                  "another with --model".format(
+                      folder, ', '.join(os.path.basename(m) for m in models),
+                      os.path.basename(model)),
+                  file=sys.stderr)
+    elif not os.path.isfile(model):
+        raise ValueError("Model not found: {}".format(model))
+    data = args.data or folder or os.path.dirname(os.path.abspath(model))
+    if not os.path.isdir(data):
+        raise ValueError("Golden data folder not found: {}".format(data))
+    if folder:
+        name = os.path.basename(os.path.normpath(folder))
+    else:
+        name = os.path.splitext(os.path.basename(model))[0]
+
+    return model, data, name
+
+
 def main():
     args = parse_args()
-    test_loc = args.test_dir
+    try:
+        model_path, test_loc, default_name = locate(args)
+    except ValueError as e:
+        print(e)
+        sys.exit(1)
     if args.precisions:
-        model_path = os.path.join(test_loc, tr.get_model_name(test_loc))
         print('int8' if is_quantized(model_path) else 'fp32 fp16')
         return
 
-    name = args.name or os.path.basename(os.path.normpath(test_loc))
+    name = args.name or default_name
     rms = args.compare == 'rms'
     if rms:
         tolerance = 'rms_tol {:g}'.format(args.rms_tol)
@@ -138,27 +184,30 @@ def main():
     print("Grading: {}, gold {}, {}\n".format(
         'fp16' if args.fp16 else 'as-parsed', args.gold, tolerance))
 
-    model_name = tr.get_model_name(test_loc)
-    if not model_name:
-        print("No .onnx model found in {}".format(test_loc))
-        sys.exit(1)
-    model_path = os.path.join(test_loc, model_name)
     params = tr.model_parameter_names(model_path)
     outs = tr.model_output_names(model_path)
 
-    shapes, cases = golden.load_cases(test_loc, params, outs)
+    skipped = []
+    shapes, cases = golden.load_cases(test_loc, params, outs, skipped)
     if not cases:
         # Nothing to grade. Perf can still run with the sizes that
         # <model>.onnx.json gives to the model's symbolic dimensions.
         if args.emit_driver_args:
             write_driver_args(args.emit_driver_args, {}, args,
                               golden.read_dim_params(model_path))
-        print("SKIPPED: no golden data (test_data_set_* or test_data_*.npz) "
-              "in {}".format(test_loc))
+        if skipped:
+            print("SKIPPED: no usable golden data in {} ({})".format(
+                test_loc, '; '.join('{}: {}'.format(label, reason)
+                                    for label, reason in skipped)))
+        else:
+            print("SKIPPED: no golden data (test_data_set_* or "
+                  "test_data_*.npz) in {}".format(test_loc))
         return
     for pname, dims in shapes.items():
         print("Input: {}, shape: {}".format(pname, tuple(dims)))
     print()
+    for label, reason in skipped:
+        print("\tCase {}: SKIPPED, {}".format(label, reason))
 
     if args.emit_driver_args:
         write_driver_args(args.emit_driver_args, shapes, args)

@@ -73,6 +73,20 @@ COMPARE=rms LOG_DIR=logs/atg ./test_models.sh /path/to/atg_zoo
 COMPARE=rms MODEL_LIST=/path/to/atg_zoo/ci-models.txt ./test_models.sh /path/to/atg_zoo
 ```
 
+In a folder with several `.onnx` files the first one in sorted order is run,
+with a warning, because the golden data does not say which model it belongs to.
+To run another, list the model file; its golden data is read from its folder,
+or from the folder that `DATA` gives (below the root, or an absolute path):
+
+```bash
+#   AdamCodd__vit-base-nsfw-detector/onnx/model_uint8.onnx
+#   AdamCodd__vit-base-nsfw-detector/onnx/model_bnb4.onnx DATA=golden/model_bnb4
+COMPARE=rms MODEL_LIST=/path/to/atg_zoo/ci-models.txt ./test_models.sh /path/to/atg_zoo
+
+# The same for one model, without the shell script
+python3 zoo_check.py --model <folder>/model_uint8.onnx [--data <golden data folder>] --compare rms
+```
+
 - `COMPARE=allclose` (default) passes a case when every element is within
   `ATOL + RTOL * abs(expected)`.
 - `COMPARE=rms` passes a case when the RMS error of every output is at most
@@ -80,10 +94,13 @@ COMPARE=rms MODEL_LIST=/path/to/atg_zoo/ci-models.txt ./test_models.sh /path/to/
   the one of `migraphx-driver verify`; the log has it for each output.
 - A model without golden data is `SKIPPED` in accuracy and is left out of the
   health check. Performance still runs, with the `dim_params` of `.onnx.json`.
+  A test set whose golden data is missing or cannot be read (no `cat.csv` or
+  `.pb` files, a missing row or file, a malformed row) is skipped, and the log
+  gives the reason.
 - A model folder with quantization operators in its graph is run once, like the
   `int8`/`qdq` archives.
-- The logs of a model folder are named by its path below the root, with `/`
-  replaced by `__`.
+- The logs of a model folder or listed model file are named by its path below
+  the root, without `.onnx` and with `/` replaced by `__`.
 
 [`golden.py`](golden.py) reads the golden data and [`compare.py`](compare.py)
 grades the outputs; both can be imported by other tools.

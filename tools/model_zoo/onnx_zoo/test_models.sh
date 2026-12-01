@@ -93,17 +93,18 @@ function iterate() {
 }
 
 function run_list() {
-    local root="$1" entry model setting i
+    local root="$1" entry model setting word i
     local -a models=() settings=() words
     while IFS= read -r entry || [[ -n "$entry" ]]; do
         [[ -z "$entry" || "$entry" = \#* ]] && continue
-        # Trailing KEY=value words set a tolerance for this model only.
+        # Trailing KEY=value words set a tolerance or the golden data folder
+        # for this model only.
         setting=""
         while [[ ! -e "$root/$entry" \
             && "$entry" =~ ^(.*[^[:space:]])[[:space:]]+([A-Z0-9_]+=[^[:space:]]+)$ ]]; do
             entry="${BASH_REMATCH[1]}"
             case "${BASH_REMATCH[2]%%=*}" in
-                ATOL | RTOL | FP16_ATOL | FP16_RTOL | RMS_TOL | FP16_RMS_TOL) ;;
+                ATOL | RTOL | FP16_ATOL | FP16_RTOL | RMS_TOL | FP16_RMS_TOL | DATA) ;;
                 *)
                     echo "ERROR: unknown setting '${BASH_REMATCH[2]}' for listed model: $entry" >&2
                     exit 1
@@ -116,6 +117,17 @@ function run_list() {
             echo "ERROR: listed model not found: $model" >&2
             exit 1
         fi
+        for word in $setting; do
+            [[ "$word" = DATA=* ]] || continue
+            if [[ "$model" = *.tar.gz ]]; then
+                echo "ERROR: DATA does not apply to an archive: $entry" >&2
+                exit 1
+            fi
+            if [[ ! -d "$(data_dir "${word#DATA=}")" ]]; then
+                echo "ERROR: golden data folder not found: $(data_dir "${word#DATA=}")" >&2
+                exit 1
+            fi
+        done
         models+=("$model")
         settings+=("$setting")
     done < "$MODEL_LIST"
@@ -130,11 +142,23 @@ function run_list() {
     done
 }
 
+# A DATA setting is a folder below the model root, or an absolute path.
+function data_dir() {
+    if [[ "$1" = /* ]]; then
+        echo "$1"
+    else
+        echo "$ROOT/$1"
+    fi
+}
+
 # Name shown in the summary: the archive name, or the path of a model folder
-# below the model root.
+# or model file below the model root.
 function display_name() {
     local name
-    if [[ -d "$1" && "$1" != "$ROOT" ]]; then
+    if [[ "$1" = *.onnx ]]; then
+        name="${1#"$ROOT"/}"
+        echo "${name%.onnx}"
+    elif [[ -d "$1" && "$1" != "$ROOT" ]]; then
         echo "${1#"$ROOT"/}"
     else
         name="$(basename "$1")"
@@ -172,7 +196,7 @@ function process() {
     shift
     # Settings from the model list replace the global ones for this model.
     local ATOL="$ATOL" RTOL="$RTOL" FP16_ATOL="$FP16_ATOL" FP16_RTOL="$FP16_RTOL"
-    local RMS_TOL="$RMS_TOL" FP16_RMS_TOL="$FP16_RMS_TOL"
+    local RMS_TOL="$RMS_TOL" FP16_RMS_TOL="$FP16_RMS_TOL" DATA=""
     local setting dt
     for setting in "$@"; do
         printf -v "${setting%%=*}" '%s' "${setting#*=}"
@@ -180,7 +204,7 @@ function process() {
 
     # Quantized models are already quantized in-graph, so skip the fp16 pass.
     local dtypes="fp32 fp16"
-    if [[ -d "$file" ]]; then
+    if [[ -d "$file" || "$file" = *.onnx ]]; then
         # The name of a model folder need not say so: look at the graph.
         dtypes="$(python3 "$TESTER_SCRIPT" --precisions "$file" 2> /dev/null)" || true
         [[ "$dtypes" == "int8" ]] || dtypes="fp32 fp16"
@@ -204,11 +228,19 @@ function process() {
 function run_model() {
     local file="$1" dtypes="$2"
     local model_file
-    if [[ -d "$file" ]]; then
-        model_file="$(first_model "$file")"
-        if [[ -z "$model_file" ]]; then
+    local -a found
+    if [[ "$file" = *.onnx ]]; then
+        model_file="$file"
+    elif [[ -d "$file" ]]; then
+        mapfile -t found < <(find -L "$file" -maxdepth 1 -type f -name '*.onnx' ! -name '._*' | LC_ALL=C sort)
+        if [[ "${#found[@]}" -eq 0 ]]; then
             mark_skipped "$file" "no .onnx model found in folder" "$dtypes"
             return 0
+        fi
+        model_file="${found[0]}"
+        # The golden data does not say which model it belongs to.
+        if [[ "${#found[@]}" -gt 1 ]]; then
+            echo "WARNING: ${file}: several .onnx models, running $(basename "$model_file"); list another in MODEL_LIST"
         fi
     else
         if ! setup "$file"; then
@@ -246,7 +278,7 @@ function setup() {
 function cleanup() {
     local file="$1"
     echo "INFO: cleanup $file"
-    if [[ "$USE_LOCAL" -ne 1 && ! -d "$file" ]]; then
+    if [[ "$USE_LOCAL" -ne 1 && "$file" = *.tar.gz ]]; then
         local folder
         folder="$(cd -P -- "$(dirname -- "$file")" && pwd -P)" || return 0
         (cd "$folder" && git lfs prune) &> "${PIPE}" || true
@@ -283,14 +315,18 @@ function run_accuracy() {
     else
         flag=(--atol "$ATOL" --rtol "$RTOL" --rms-tol "$RMS_TOL" --target "$TARGET")
     fi
-    flag+=(--compare "$COMPARE")
-    if [[ -d "$file" ]]; then
+    flag+=(--compare "$COMPARE" --model "$model_file")
+    if [[ -n "$DATA" ]]; then
+        flag+=(--data "$(data_dir "$DATA")")
+    else
+        flag+=(--data "$(dirname "$model_file")")
+    fi
+    if [[ -d "$file" || "$file" = *.onnx ]]; then
         flag+=(--name "$(display_name "$file")")
     fi
     rm -f "$args_file"
     run_logged "$file" accuracy "$dtype" \
-        python3 "$TESTER_SCRIPT" "${flag[@]}" --emit-driver-args "$args_file" \
-            "$(dirname "$model_file")"
+        python3 "$TESTER_SCRIPT" "${flag[@]}" --emit-driver-args "$args_file"
 }
 
 function run_perf() {

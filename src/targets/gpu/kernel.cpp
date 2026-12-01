@@ -107,7 +107,7 @@ bool kernel::empty() const { return impl == nullptr; }
 
 hipFunction_t kernel::get_function() const { return impl == nullptr ? nullptr : impl->fun; }
 
-void kernel::set_lds_carveout(int percent) const
+void kernel::set_lds_carveout(int percent)
 {
     assert(impl != nullptr);
     if(percent < -1 or percent > 100)
@@ -117,7 +117,7 @@ void kernel::set_lds_carveout(int percent) const
     impl->lds_carveout = percent;
 }
 
-void kernel::set_cluster_size(std::size_t size) const
+void kernel::set_cluster_size(std::size_t size)
 {
     assert(impl != nullptr);
     if(size == 0)

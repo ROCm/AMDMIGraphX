@@ -125,12 +125,12 @@ struct MIGRAPHX_GPU_EXPORT kernel
     // kernel, via hipFuncAttributePreferredSharedMemoryCarveout. The value is stored here and
     // applied before every launch; -1 (the default) leaves the driver's split alone and makes
     // no HIP call. Throws if the value is outside -1 to 100.
-    void set_lds_carveout(int percent) const;
+    void set_lds_carveout(int percent);
 
     // The workgroup-cluster size to launch with (rocMLIR/Triton's numCTAs). 1 (the default)
     // launches with hipExtModuleLaunchKernel exactly as before; above 1 launches with
     // hipDrvLaunchKernelEx and a cluster-dimension launch attribute instead. Throws if size is 0.
-    void set_cluster_size(std::size_t size) const;
+    void set_cluster_size(std::size_t size);
 
     void launch(hipStream_t stream,
                 std::size_t global,

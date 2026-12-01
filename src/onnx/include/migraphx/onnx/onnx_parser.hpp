@@ -34,6 +34,7 @@
 #include <onnx.pb.h>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -52,7 +53,8 @@ struct onnx_parser
     fs::path path;
     std::string external_data_path;
     // External data files mapped so far, so every tensor stored in a file shares one mapping
-    mutable std::unordered_map<std::string, file_view> external_data_files;
+    std::shared_ptr<std::unordered_map<std::string, file_view>> external_data_files =
+        std::make_shared<std::unordered_map<std::string, file_view>>();
     using attribute_map = std::unordered_map<std::string, onnx::AttributeProto>;
     struct node_info
     {

@@ -967,9 +967,9 @@ literal onnx_parser::parse_tensor(const onnx::TensorProto& t) const
 
         const fs::path base_dir  = external_data_path.empty() ? path : fs::path{external_data_path};
         const fs::path data_path = resolve_external_data_path(base_dir, data_file);
-        auto file_it             = external_data_files.find(data_path.string());
-        if(file_it == external_data_files.end())
-            file_it = external_data_files.emplace(data_path.string(), map_file(data_path)).first;
+        auto file_it             = external_data_files->find(data_path.string());
+        if(file_it == external_data_files->end())
+            file_it = external_data_files->emplace(data_path.string(), map_file(data_path)).first;
         const file_view& file = file_it->second;
         if(offset > file.size() or nbytes > file.size() - offset)
             MIGRAPHX_THROW("PARSE_TENSOR: external data of " + t.name() + " reads " +

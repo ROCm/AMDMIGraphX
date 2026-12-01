@@ -1015,8 +1015,8 @@ struct find_mlir_dot_widening_reduce
                 if(op.name() == "pointwise" and contains(args, new_param))
                 {
                     auto wide = widen_pointwise(mod_args.front(), args, new_param);
-                    auto* npm = mpm.create_module(mod_args.front()->name() + ":float",
-                                                  std::move(wide.mod));
+                    auto* npm =
+                        mpm.create_module(mod_args.front()->name() + ":float", std::move(wide.mod));
                     npm->set_bypass();
                     return nm.insert_instruction(pos, op, wide.inputs, {npm});
                 }

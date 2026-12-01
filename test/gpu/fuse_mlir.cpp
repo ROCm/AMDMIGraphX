@@ -1492,7 +1492,7 @@ TEST_CASE(dot_widening_reduce_keeps_other_converts)
     EXPECT(reduce != p1.get_main_module()->end());
     EXPECT(reduce->inputs().front()->name() == "gpu::mlir_op");
     EXPECT(reduce->inputs().front()->get_shape().type() == migraphx::shape::float_type);
-    const auto* rm = reduce->module_inputs().front();
+    const auto* rm            = reduce->module_inputs().front();
     std::size_t bool_converts = 0;
     for(const auto& ins : *rm)
     {

@@ -25,6 +25,7 @@
 #include <migraphx/generate.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/make_op.hpp>
+#include <migraphx/op/common.hpp>
 #include <migraphx/pass_manager.hpp>
 #include <migraphx/program.hpp>
 #include <migraphx/register_target.hpp>
@@ -179,6 +180,10 @@ TEST_CASE(conv3x3s2_matcher)
     EXPECT(not rewritten(make_program(x, 8, post_op::bias_silu, {{"dilation", {2, 2}}})));
     EXPECT(not rewritten(make_program(x, 8, post_op::bias_silu, {}, shape::float_type, 2)));
     EXPECT(not rewritten(make_program(x, 8, post_op::bias_silu, {}, shape::half_type)));
+    EXPECT(not rewritten(make_program(
+        x, 8, post_op::bias_silu, {{"padding_mode", static_cast<int>(migraphx::op::same_upper)}})));
+    // 8.6 GB input, past the kernel's 32-bit byte offsets
+    EXPECT(not rewritten(make_program({1, 8, 16384, 16384}, 8)));
 
     migraphx::program p;
     auto* mm = p.get_main_module();

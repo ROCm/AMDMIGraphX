@@ -30,6 +30,8 @@
 #include <migraphx/module.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/stringutils.hpp>
+#include <cstdint>
+#include <limits>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -76,6 +78,8 @@ struct conv3x3s2_compiler : compiler<conv3x3s2_compiler>
         const auto& out_s = inputs.back();
         if(x_s.type() != shape::float_type or x_s.lens().size() != 4 or w_s.lens().size() != 3)
             MIGRAPHX_THROW("conv3x3s2: expects an FP32 NCHW input and [C, 9, KPAD] weights");
+        if(x_s.bytes() > std::numeric_limits<int32_t>::max())
+            MIGRAPHX_THROW("conv3x3s2: input exceeds the kernel's 32-bit byte offsets");
 
         const auto tk = v.get("tk", std::size_t{8});
         const auto tp = v.get("tp", std::size_t{2});

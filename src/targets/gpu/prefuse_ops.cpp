@@ -23,6 +23,7 @@
  */
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <tuple>
 #include <migraphx/dfor.hpp>
 #include <migraphx/matcher.hpp>
@@ -893,7 +894,8 @@ MIGRAPHX_PRED_MATCHER(conv_3x3s2_fp32, instruction_ref ins)
     if(ins->name() != "convolution")
         return false;
     auto v = ins->get_operator().to_value();
-    if(v.at("group").to<std::size_t>() != 1)
+    // Other padding modes place the padding differently from the kernel's fixed leading 1
+    if(v.at("group").to<std::size_t>() != 1 or v.at("padding_mode").to<int>() != 0)
         return false;
     auto all_equal = [&](const char* key, std::size_t x) {
         return all_of(v.at(key), [&](const value& e) { return e.to<std::size_t>() == x; });
@@ -909,6 +911,9 @@ MIGRAPHX_PRED_MATCHER(conv_3x3s2_fp32, instruction_ref ins)
     const auto& xl = x_s.lens();
     const auto& xs = x_s.strides();
     if(xl[1] < 8 or xl[2] % 2 != 0 or xl[3] % 2 != 0)
+        return false;
+    // The kernel addresses the input with 32-bit signed byte offsets
+    if(x_s.bytes() > std::numeric_limits<int32_t>::max())
         return false;
     if(xs[3] != 1 or xs[2] != xl[3] or not ins->get_shape().standard())
         return false;

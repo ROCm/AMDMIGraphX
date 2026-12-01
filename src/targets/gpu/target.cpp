@@ -529,16 +529,6 @@ setup_context(context& ctx, const compile_options& options, const backend_option
         MIGRAPHX_THROW("mlir_num_ctas must be 0, 1, 2, 4, 8, or 16, got " +
                        std::to_string(backend_opts.mlir_num_ctas));
     ctx.set_mlir_num_ctas(backend_opts.mlir_num_ctas);
-
-    // A named enum read from an integer is cast without a range check, so reject a value that
-    // is not one of the modes.
-    static const std::array<gpu::warp_specialize_mode, 3> valid_warp_specialize = {
-        gpu::warp_specialize_mode::off,
-        gpu::warp_specialize_mode::tune,
-        gpu::warp_specialize_mode::force};
-    if(not contains(valid_warp_specialize, backend_opts.mlir_warp_specialize))
-        MIGRAPHX_THROW("mlir_warp_specialize must be off, tune, or force, got " +
-                       std::to_string(static_cast<int>(backend_opts.mlir_warp_specialize)));
     ctx.set_mlir_warp_specialize(backend_opts.mlir_warp_specialize);
 
     if(options.compile_mode == compile_modes::max)

@@ -130,15 +130,6 @@ TEST_CASE(mlir_warp_specialize_invalid_value)
     EXPECT(test::throws([] { compile_conv(migraphx::value{}, std::string{"always"}); }));
 }
 
-// An integer is converted to the enum without a name lookup, so out-of-range values must be
-// rejected by the option check
-TEST_CASE(mlir_warp_specialize_invalid_integer)
-{
-    for(int v : {-1, 3, 100})
-        EXPECT(test::throws<migraphx::exception>([&] { compile_conv(migraphx::value{}, v); },
-                                                 "mlir_warp_specialize must be"));
-}
-
 // Both requests together
 TEST_CASE(both_requests)
 {

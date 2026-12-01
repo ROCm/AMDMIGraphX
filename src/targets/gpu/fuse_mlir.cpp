@@ -962,8 +962,8 @@ struct find_mlir_dot_widening_reduce
         std::fill_n(mods[1].inputs.begin(), converts.size(), x);
         // split gives standard params, so rebuild them as the scalars of a pointwise module
         module::with_inputs result;
-        result.mod.add_return(result.mod.fuse(
-            mods[1].mod, mods[1].inputs, nullptr, nullptr, [](const shape& s) {
+        result.mod.add_return(
+            result.mod.fuse(mods[1].mod, mods[1].inputs, nullptr, nullptr, [](const shape& s) {
                 return shape{s.type()};
             }));
         for(auto input : mods[1].inputs)

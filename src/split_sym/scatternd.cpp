@@ -38,7 +38,6 @@ inline namespace MIGRAPHX_INLINE_NS {
 namespace split_sym {
 namespace {
 
-
 // The symbols that have a single value in this clone: those that are exactly a dimension of a
 // parameter whose range is one value.
 std::unordered_map<sym::expr, sym::expr>

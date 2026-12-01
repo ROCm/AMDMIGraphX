@@ -24,13 +24,12 @@
  */
 #include <migraphx/gpu/file_binary_cache.hpp>
 #include <migraphx/gpu/binary_cache_backend.hpp>
+#include <migraphx/compression.hpp>
 #include <migraphx/file_buffer.hpp>
 #include <migraphx/logger.hpp>
 #include <migraphx/md5.hpp>
 #include <migraphx/msgpack.hpp>
 #include <migraphx/serialize.hpp>
-#include <migraphx/tmp_dir.hpp>
-#include <system_error>
 #include <type_traits>
 
 namespace migraphx {
@@ -55,27 +54,6 @@ static fs::path entry_path(const fs::path& dir, const std::string& key)
     return dir / (md5(key) + ".mxr");
 }
 
-/// Publish by rename so a reader never sees a half-written file. The temporary stays beside
-/// the destination since the rename is only atomic within one filesystem. Its short random
-/// suffix keeps concurrent writers of the same entry apart without lengthening an already deep
-/// path, which on Windows must stay under MAX_PATH for std::ofstream to open it.
-static void write_atomically(const fs::path& dest, const std::vector<char>& content)
-{
-    auto suffix = md5(unique_string("cache")).substr(0, 16);
-    auto tmp    = dest.parent_path() / (dest.stem().string() + "." + suffix + ".tmp");
-    try
-    {
-        write_buffer(tmp, content);
-        fs::rename(tmp, dest);
-    }
-    catch(...)
-    {
-        std::error_code ec;
-        fs::remove(tmp, ec);
-        throw;
-    }
-}
-
 optional<binary_cache_entry> file_binary_cache::load(const std::string& version,
                                                      const std::string& device,
                                                      const std::string& key) const
@@ -86,7 +64,7 @@ optional<binary_cache_entry> file_binary_cache::load(const std::string& version,
     {
         if(not fs::exists(path))
             return nullopt;
-        migraphx::from_value(from_msgpack(read_buffer(path)), e);
+        migraphx::from_value(from_msgpack(zstd_decompress(read_buffer(path))), e);
     }
     catch(const std::exception& ex)
     {
@@ -113,7 +91,7 @@ void file_binary_cache::store(const std::string& version,
     // The content is decided entirely by the key, so a writer that loses the publish race
     // replaces the file with the same bytes and no locking is needed.
     for(const auto& e : entries)
-        write_atomically(entry_path(dir, e.key), to_msgpack(migraphx::to_value(e)));
+        write_atomically(entry_path(dir, e.key), zstd_compress(to_msgpack(migraphx::to_value(e))));
 }
 
 } // namespace gpu

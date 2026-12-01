@@ -99,6 +99,8 @@
 #include <migraphx/gpu/target.hpp>
 #include <migraphx/gpu/write_literals.hpp>
 #include <migraphx/gpu/fuse_mlss.hpp>
+#include <migraphx/ranges.hpp>
+#include <array>
 #include <limits>
 
 namespace migraphx {
@@ -167,6 +169,21 @@ struct backend_options
     // Size cap, as a percentage of the GPU memory shortfall, up to which literals are staged
     // through scratch largest-first (fewest copies) rather than smallest-first (lowest peak).
     std::size_t literal_staging_peak_percent = 5;
+    // Percentage (0 to 100) of the combined L1/LDS storage to use as LDS on devices with a
+    // configurable split, or -1 to keep the driver's default split (also the default when the
+    // device has no such split). The kernel is compiled against the LDS budget at this carveout
+    // and launched with the same value. Forwarded unconditionally; rocMLIR is responsible for
+    // accepting, ignoring, or rejecting it based on actual device support.
+    int lds_carveout = -1;
+    // Cluster size requested from rocMLIR for MLIR kernels: 0 leaves the cluster sizes to
+    // rocMLIR's tuning space, 1 (the default) asks for unclustered candidates only, and 2, 4, 8
+    // or 16 asks it to also offer candidates with up to that many workgroups per cluster.
+    // rocMLIR builds the candidates and caps the size by what the device supports.
+    int mlir_num_ctas = 1;
+    // Warp-specialization request for MLIR kernels: off (the default), tune (rocMLIR adds a
+    // warp-specialized copy of each eligible candidate, so the benchmark decides) or force
+    // (rocMLIR replaces each eligible candidate by its copy).
+    gpu::warp_specialize_mode mlir_warp_specialize = gpu::warp_specialize_mode::off;
 
     template <class Self, class F>
     static auto reflect(Self& self, F f)
@@ -187,6 +204,9 @@ struct backend_options
                     f(self.hiprtc_disable_processes, "hiprtc_disable_processes"),
                     f(self.eliminate_concat_past_present, "eliminate_concat_past_present"),
                     f(self.literal_staging_peak_percent, "literal_staging_peak_percent"),
+                    f(self.lds_carveout, "lds_carveout"),
+                    f(self.mlir_num_ctas, "mlir_num_ctas"),
+                    f(self.mlir_warp_specialize, "mlir_warp_specialize"),
                     f(self.problem_cache_files, "problem_cache_files"),
                     f(self.read_only_problem_cache_files, "read_only_problem_cache_files"));
     }
@@ -497,6 +517,19 @@ setup_context(context& ctx, const compile_options& options, const backend_option
     ctx.set_exhaustive_tune_flag(options.exhaustive_tune);
     ctx.set_disable_processes(backend_opts.hiprtc_disable_processes);
     ctx.set_mlir_float16_accumulation(backend_opts.mlir_float16_accumulation);
+
+    if(backend_opts.lds_carveout < -1 or backend_opts.lds_carveout > 100)
+        MIGRAPHX_THROW("lds_carveout must be -1 (driver default) or a percentage between 0 and "
+                       "100, got " +
+                       std::to_string(backend_opts.lds_carveout));
+    ctx.set_lds_carveout(backend_opts.lds_carveout);
+
+    static const std::array<int, 6> valid_num_ctas = {0, 1, 2, 4, 8, 16};
+    if(not contains(valid_num_ctas, backend_opts.mlir_num_ctas))
+        MIGRAPHX_THROW("mlir_num_ctas must be 0, 1, 2, 4, 8, or 16, got " +
+                       std::to_string(backend_opts.mlir_num_ctas));
+    ctx.set_mlir_num_ctas(backend_opts.mlir_num_ctas);
+    ctx.set_mlir_warp_specialize(backend_opts.mlir_warp_specialize);
 
     if(options.compile_mode == compile_modes::max)
         ctx.set_exhaustive_tune_flag(true);

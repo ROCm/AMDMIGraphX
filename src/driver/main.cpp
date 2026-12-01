@@ -49,6 +49,7 @@
 #include <migraphx/stringutils.hpp>
 #include <migraphx/compile_options.hpp>
 #include <migraphx/convert_to_json.hpp>
+#include <migraphx/filesystem.hpp>
 #include <migraphx/load_save.hpp>
 #include <migraphx/json.hpp>
 #include <migraphx/version.h>
@@ -885,8 +886,15 @@ struct compiler
         ap(co.recompilable,
            {"--recompilable"},
            ap.help("Keep each kernel's compile recipe, so the recompile command can recompile "
-                   "the program for the same or a newer GPU generation"),
+                   "the program for another GPU, of a newer or an older generation"),
            ap.set_value(true));
+        ap(co.weights_file,
+           {"--weights-file"},
+           ap.help("Save the weights to this file instead of in the compiled program, which "
+                   "reads them back when it is loaded. The target decides the format of the "
+                   "file. A relative path is within the directory of the output file (-o), and "
+                   "the compiled program looks for it in the directory it is loaded from. Only "
+                   "applies to targets that support it"));
         ap(co.compile_mode,
            {"--compile-mode"},
            ap.help("Set compilation mode: eager, balanced, max, or an integer 0-100"),
@@ -975,6 +983,21 @@ struct compiler
         }
         log::info() << "Compiling ...";
         timer c{};
+        // Files the program refers to by a relative path go beside the program
+        co.relative_path = fs::path{l.output}.parent_path();
+        if(not co.weights_file.empty() and not l.output.empty())
+        {
+            auto weights_path = fs::path{co.weights_file};
+            if(not weights_path.is_absolute())
+                weights_path = co.relative_path / weights_path;
+            // Made absolute first, as a relative path with no leading part that exists is left
+            // relative
+            if(migraphx::weakly_canonical(fs::absolute(weights_path)) ==
+                   migraphx::weakly_canonical(fs::absolute(l.output)) or
+               (fs::exists(weights_path) and fs::exists(l.output) and
+                fs::equivalent(weights_path, l.output)))
+                MIGRAPHX_THROW("compile: weights file and output file must be different");
+        }
         p.compile(t, co);
         auto r = c.record<std::chrono::milliseconds>();
         log::info() << "Compilation time: " << r << "ms";
@@ -1029,6 +1052,8 @@ struct recompile_cmd : command<recompile_cmd>
         if(not p.is_compiled())
             MIGRAPHX_THROW("recompile: " + l.file + " is not a compiled program");
         apply_backend_options(co, backend_options);
+        // Files the program refers to by a relative path are beside the program being read
+        co.relative_path = fs::path{l.file}.parent_path();
         log::info() << "Recompiling ...";
         timer t{};
         p.recompile(ct.get_target(), co);
@@ -1086,7 +1111,7 @@ struct verify : command<verify>
         ap(vo.compiled_model, {"--compiled-model", "-c"}, ap.help("Compiled model to use"));
     }
 
-    void run()
+    int run()
     {
         auto p = c.l.load();
         c.l.save(p);
@@ -1114,26 +1139,28 @@ struct verify : command<verify>
         log::info() << "atol: " << tols.atol;
         log::info() << "rtol: " << tols.rtol;
 
+        bool passed = false;
         if(per_instruction)
         {
-            verify_instructions(p, t, c.co, vo, tols);
+            passed = verify_instructions(p, t, c.co, vo, tols);
         }
         else if(reduce)
         {
-            verify_reduced_program(p, t, c.co, vo, m, tols);
+            passed = verify_reduced_program(p, t, c.co, vo, m, tols);
         }
         else if(bisect)
         {
-            verify_bisected_program(p, t, c.co, vo, m, tols);
+            passed = verify_bisected_program(p, t, c.co, vo, m, tols);
         }
         else if(layerwise)
         {
-            verify_layerwise_program(p, t, c.co, vo, m, tols);
+            passed = verify_layerwise_program(p, t, c.co, vo, m, tols);
         }
         else
         {
-            verify_program(c.l.file, p, t, c.co, vo, m, tols);
+            passed = verify_program(c.l.file, p, t, c.co, vo, m, tols);
         }
+        return passed ? 0 : 1;
     }
 };
 
@@ -1416,7 +1443,7 @@ int main(int argc, const char* argv[], const char* envp[])
 
         auto start_time = std::chrono::system_clock::now();
 
-        m.at(cmd)(ap, {args.begin() + 1, args.end()});
+        const int result = m.at(cmd)(ap, {args.begin() + 1, args.end()});
 
         // Dump all the MIGraphX (consumed) Environment Variables:
         const auto mgx_env_map = migraphx::get_all_envs();
@@ -1435,11 +1462,8 @@ int main(int argc, const char* argv[], const char* envp[])
             std::chrono::duration_cast<std::chrono::duration<double>>(end_time - start_time);
         migraphx::log::info() << "[ " << get_version() << " ] Complete(" << duration.count()
                               << "s): " << driver_invocation;
-    }
-    else
-    {
-        run_command<main_command>(ap, args);
+        return result;
     }
 
-    return 0;
+    return run_command<main_command>(ap, args);
 }

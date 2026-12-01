@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cassert>
 #include <functional>
+#include <iterator>
 #include <numeric>
 #include <string>
 #include <utility>
@@ -201,6 +202,37 @@ void group_unique(Iterator start, Iterator last, Output out, Predicate pred)
         out(start, it);
         start = it;
     }
+}
+
+/// Groups consecutive elements n at a time, with what remains in the last group, passing each
+/// group's range to out
+template <class Iterator, class Output>
+void group_n(Iterator start,
+             Iterator last,
+             typename std::iterator_traits<Iterator>::difference_type n,
+             Output out)
+{
+    assert(n > 0);
+    // Counted once, so a forward range is not walked to its end again for every group
+    auto remaining = std::distance(start, last);
+    while(remaining > 0)
+    {
+        auto size = std::min(n, remaining);
+        auto it   = std::next(start, size);
+        out(start, it);
+        start = it;
+        remaining -= size;
+    }
+}
+
+/// Like std::find for a sequence that ends with a sentinel value instead of an end iterator, such
+/// as a C string or environ. Returns the iterator at the sentinel.
+template <class Iterator, class T>
+Iterator find_sentinel(Iterator first, const T& sentinel)
+{
+    while(*first != sentinel)
+        ++first;
+    return first;
 }
 
 template <class Iterator, class Predicate, class Output>

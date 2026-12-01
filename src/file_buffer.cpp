@@ -24,8 +24,12 @@
 #include <migraphx/file_buffer.hpp>
 #include <migraphx/errors.hpp>
 #include <migraphx/fileutils.hpp>
+#include <migraphx/logger.hpp>
+#include <cerrno>
 #include <fstream>
 #include <iostream>
+#include <string>
+#include <system_error>
 #include <utility>
 
 #ifdef _WIN32
@@ -94,8 +98,10 @@ const char* file_view::end() const { return data() + size(); }
 std::shared_ptr<const char> file_view::ptr() const { return m_ptr; }
 
 // For a file that cannot be mapped, such as one on a filesystem without mapping support
-static file_view read_file_view(const fs::path& filename)
+static file_view read_file_view(const fs::path& filename, const std::string& error)
 {
+    log::warn() << "Failed to memory map " << filename.string() << ": " << error
+                << ", reading the whole file instead";
     auto buffer = std::make_shared<const std::vector<char>>(read_buffer(filename));
     return {std::shared_ptr<const char>{buffer, buffer->data()}, buffer->size()};
 }
@@ -125,11 +131,11 @@ file_view map_file(const fs::path& filename)
         return {};
     handle_ptr mapping{CreateFileMappingW(file.get(), nullptr, PAGE_READONLY, 0, 0, nullptr)};
     if(mapping == nullptr)
-        return read_file_view(filename);
+        return read_file_view(filename, std::system_category().message(GetLastError()));
     // The view keeps the file open, so it outlives both handles
     void* mem = MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0);
     if(mem == nullptr)
-        return read_file_view(filename);
+        return read_file_view(filename, std::system_category().message(GetLastError()));
     std::shared_ptr<void> view{mem, [](void* p) { UnmapViewOfFile(p); }};
     return {std::shared_ptr<const char>{view, static_cast<const char*>(mem)}, size};
 }
@@ -167,7 +173,7 @@ file_view map_file(const fs::path& filename)
     // The mapping keeps the file open, so it outlives the close of file
     void* mem = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, file.fd, 0);
     if(mem == MAP_FAILED)
-        return read_file_view(filename);
+        return read_file_view(filename, std::generic_category().message(errno));
     std::shared_ptr<void> mapping{mem, [size](void* p) { munmap(p, size); }};
     return {std::shared_ptr<const char>{mapping, static_cast<const char*>(mem)}, size};
 }

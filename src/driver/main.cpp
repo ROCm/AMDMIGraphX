@@ -210,7 +210,7 @@ struct loader
     // Load the kernels of a compiled MIGraphX file; false opens files compiled for another GPU
     bool finalize               = true;
     bool use_debug_symbols      = false;
-    bool use_symbolic           = false;
+    bool use_symbolic           = true;
     std::string output_type;
     std::string output;
     std::string default_dyn_dim;
@@ -254,8 +254,9 @@ struct loader
            ap.set_value(true));
         ap(use_symbolic,
            {"--enable-symbolic"},
-           ap.help("Build input shapes with symbolic dimensions. Named dim_params (--dim-param) "
-                   "and unnamed dynamic dims (--default-dyn-dim) become symbolic dimensions. "
+           ap.help("Build input shapes with symbolic dimensions (the default). Named dim_params "
+                   "(--dim-param) and unnamed dynamic dims (--default-dyn-dim) become symbolic "
+                   "dimensions. "
                    "--dyn-input-dim entries that carry a \"name\" field are symbolic regardless "
                    "of this flag. "
                    "Example: --enable-symbolic --default-dyn-dim \"{min:1, max:1024}\""),

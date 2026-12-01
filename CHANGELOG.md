@@ -16,6 +16,7 @@ Full documentation for MIGraphX is available at
 
 ### Resolved issues
 
+* Fixed the ONNX parser producing an empty literal for a scalar initializer stored as external data.
 * Fixed `migraphx-driver verify` exiting with code 0 when verification fails, which made scripts and CI that check only the exit code record failed verifications as passing. `verify` now exits with a non-zero code whenever it reports a verification failure, in the default mode and with `--per-instruction`, `--reduce`, `--bisect`, and `--layerwise`. `--reduce` and `--bisect` only compare truncated programs, and `--bisect` does not compare the operation that produces the program output, so a mismatch there is not reported by `--bisect` (AIMIGRAPHX-1316).
 * Fixed compiling an `if` whose branches return non-standard views, such as transposes, failing with "Invalid module": a pass that changed the outputs of the branches, such as `auto_contiguous` making them standard, left the `if` with the shapes of the old outputs. The pass manager now updates the shape of an instruction, such as an `if` or `loop`, whose submodules a pass changed (#5549).
 * Fixed `simplify_reshapes` generating an inverse shape transform that merges a split axis's sub-axes in the wrong order when a transpose separates the split from the merge, producing a correctly shaped output with its data permuted (#5563).
@@ -31,6 +32,10 @@ Full documentation for MIGraphX is available at
 * Fixed GPU programs compiled with `offload_copy` failing at run time with `Gpu register failed: invalid argument` when an input has no elements, such as a KV cache of length 0, and failing to copy back an empty output (#5559).
 * Fixed GPU compile hanging in `simplify_algebra` when the branches of an `if` use the same value of the enclosing module, for example a `MatMul` of the same input in both branches: the horizontal dot fusion and `find_splits` now only take the users in the module being simplified (#5546).
 * Fixed a GPU memory access fault when a single-element constant is converted to a wider type (for example an `int32` index or a `float` `Loop` trip count converted to `int64`): `propagate_constant` folds the `convert` again instead of leaving it to run on the host (regression from #5138).
+
+### Optimized
+
+* Optimized ONNX models with external data: each external data file is memory mapped once and its tensors become literals that point into the mapping, rather than being read and copied into host memory, and the GPU target copies literals to the device straight from that data instead of from a second host copy. The files must stay unmodified while the program, including one compiled for the GPU, holds those literals.
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

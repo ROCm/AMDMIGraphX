@@ -951,38 +951,19 @@ struct find_mlir_dot_widening_reduce
         });
     }
 
-    // A copy of the pointwise module pm whose params taking x are float, without their converts
-    static module_ref widen_pointwise(module_pass_manager& mpm,
-                                      const_module_ref pm,
-                                      const std::vector<instruction_ref>& inputs,
-                                      instruction_ref x)
+    // The pointwise module pm with the float converts of x split off into params, and its inputs
+    static module::with_inputs widen_pointwise(const_module_ref pm,
+                                               const std::vector<instruction_ref>& inputs,
+                                               instruction_ref x)
     {
-        auto wide      = params_of(pm, inputs, x);
-        module_ref npm = mpm.create_module(pm->name() + ":float");
-        npm->set_bypass();
-        std::unordered_map<instruction_ref, instruction_ref> map_ins;
-        for(auto param : pm->get_parameters())
-        {
-            auto s = contains(wide, param) ? shape{shape::float_type} : param->get_shape();
-            map_ins[param] =
-                npm->add_parameter(any_cast<builtin::param>(param->get_operator()).parameter, s);
-        }
-        auto outputs =
-            npm->add_instructions(pm,
-                                  &map_ins,
-                                  [&](module& m,
-                                      instruction_ref pos,
-                                      const operation& op,
-                                      const std::vector<instruction_ref>& args,
-                                      const std::vector<module_ref>& mod_args) {
-                                      if(op.name() == "convert" and args.size() == 1 and
-                                         args.front()->get_shape().type() == shape::float_type and
-                                         args.front()->name() == "@param")
-                                          return args.front();
-                                      return m.insert_instruction(pos, op, args, mod_args);
-                                  });
-        npm->add_return(outputs);
-        return npm;
+        std::vector<instruction_ref> converts;
+        for(auto param : params_of(pm, inputs, x))
+            converts.insert(converts.end(), param->outputs().begin(), param->outputs().end());
+        auto mods = pm->split(inputs, converts);
+        // The converts are the first inputs. with_inputs::replace asserts equal lens, and the
+        // instructions of a pointwise module are scalar
+        std::fill_n(mods[1].inputs.begin(), converts.size(), x);
+        return std::move(mods[1]);
     }
 
     void apply(module_pass_manager& mpm, const match::matcher_result& r) const
@@ -1032,8 +1013,13 @@ struct find_mlir_dot_widening_reduce
                 const std::vector<instruction_ref>& args,
                 const std::vector<module_ref>& mod_args) {
                 if(op.name() == "pointwise" and contains(args, new_param))
-                    return nm.insert_instruction(
-                        pos, op, args, {widen_pointwise(mpm, mod_args.front(), args, new_param)});
+                {
+                    auto wide = widen_pointwise(mod_args.front(), args, new_param);
+                    auto* npm = mpm.create_module(mod_args.front()->name() + ":float",
+                                                  std::move(wide.mod));
+                    npm->set_bypass();
+                    return nm.insert_instruction(pos, op, wide.inputs, {npm});
+                }
                 return nm.insert_instruction(pos, op, args, mod_args);
             });
         nrm->add_return(outputs);

@@ -72,8 +72,9 @@ struct parse_slice : op_parser<parse_slice>
     /**
      * Slice a static or symbolic input by run-time starts and/or ends with dyn_slice. Each run-time
      * bound becomes a symbol bounded by its axis length, so the result has a symbolic shape rather
-     * than a range-based one; ops such as TopK with a run-time k need a symbolic input. Returns
-     * nullopt when this does not apply: constant bounds, run-time axes, or non-unit steps.
+     * than a range-based one; ops such as TopK with a run-time k need a symbolic input. A static
+     * input takes this path only with symbolic shapes enabled. Returns nullopt when this does not
+     * apply: constant bounds, run-time axes, or non-unit steps.
      */
     static std::optional<instruction_ref>
     parse_runtime_bounds(onnx_parser& parser,
@@ -82,6 +83,8 @@ struct parse_slice : op_parser<parse_slice>
     {
         const auto& data_shape = args[0]->get_shape();
         if(args.size() < 3 or (data_shape.dynamic() and not data_shape.symbolic()))
+            return std::nullopt;
+        if(not data_shape.dynamic() and not parser.use_symbolic_shapes)
             return std::nullopt;
         const auto starts_arg = args[1]->eval();
         const auto ends_arg   = args[2]->eval();

@@ -28,8 +28,10 @@
 // The first Slice gives a symbolic output, so the second Slice must also use dyn_slice.
 TEST_CASE(slice_var_ends_twice_test)
 {
-    auto prog = read_onnx("slice_var_ends_twice_test.onnx");
-    auto* mm  = prog.get_main_module();
+    migraphx::onnx_options options;
+    options.use_symbolic_shapes = true;
+    auto prog                   = read_onnx("slice_var_ends_twice_test.onnx", options);
+    auto* mm                    = prog.get_main_module();
 
     std::vector<migraphx::instruction_ref> slices;
     for(auto ins : migraphx::iterator_for(*mm))

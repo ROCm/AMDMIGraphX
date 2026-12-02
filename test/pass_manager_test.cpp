@@ -126,6 +126,36 @@ TEST_CASE(parent_modules_of_nested_if)
     EXPECT(r.parents->at("inner_else") == names{"outer_then", "main"});
 }
 
+TEST_CASE(parent_modules_of_shared_module)
+{
+    // A module used by the ifs of two branches has both branches as parents, and the main
+    // module once
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    auto cond   = mm->add_parameter("cond", migraphx::shape{migraphx::shape::bool_type});
+    auto x      = mm->add_parameter("x", s);
+    auto* inner = p.create_module("inner");
+    inner->add_return({inner->add_instruction(migraphx::make_op("relu"), x)});
+    auto branch = [&](const std::string& name) {
+        auto* bm = p.create_module(name);
+        auto ins = bm->add_instruction(migraphx::make_op("if"), {cond}, {inner, inner});
+        bm->add_return(
+            {bm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), ins)});
+        return bm;
+    };
+    auto* then_mod = branch("then");
+    auto* else_mod = branch("else");
+    auto ret       = mm->add_instruction(migraphx::make_op("if"), {cond}, {then_mod, else_mod});
+    mm->add_return({mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), ret)});
+
+    record_parent_modules r;
+    migraphx::run_passes(p, {r});
+    auto parents = r.parents->at("inner");
+    std::sort(parents.begin(), parents.end());
+    EXPECT(parents == std::vector<std::string>{"else", "main", "then"});
+}
+
 TEST_CASE(parent_modules_without_program)
 {
     migraphx::module m;

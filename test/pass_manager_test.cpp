@@ -86,9 +86,12 @@ struct record_parent_modules
     std::string name() const { return "record_parent_modules"; }
     void apply(migraphx::module_pass_manager& mpm) const
     {
-        auto& names = (*parents)[mpm.get_module().name()];
-        for(auto* m : mpm.get_parent_modules())
-            names.push_back(m->name());
+        auto modules = mpm.get_parent_modules();
+        auto& names  = (*parents)[mpm.get_module().name()];
+        std::transform(modules.begin(),
+                       modules.end(),
+                       std::back_inserter(names),
+                       [](const migraphx::module* m) { return m->name(); });
     }
 };
 

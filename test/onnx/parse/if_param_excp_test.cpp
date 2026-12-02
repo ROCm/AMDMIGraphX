@@ -29,6 +29,5 @@ TEST_CASE(if_param_excp_test)
     auto prog       = read_onnx("if_param_excp_test.onnx");
     auto* mm        = prog.get_main_module();
     auto out_shapes = mm->get_output_shapes();
-    
     EXPECT(out_shapes.front().lens() == std::vector<std::size_t>{2, 4});
 }

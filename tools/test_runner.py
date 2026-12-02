@@ -264,7 +264,14 @@ class _NumpyUnpickler(pickle.Unpickler):
 def _load_npz_array(archive, name):
     with archive.open(name + '.npy') as stream:
         version = np.lib.format.read_magic(stream)
-        shape, _, dtype = np.lib.format._read_array_header(stream, version)
+        readers = {
+            (1, 0): np.lib.format.read_array_header_1_0,
+            (2, 0): np.lib.format.read_array_header_2_0,
+        }
+        if version not in readers:
+            raise ValueError(
+                "Unsupported .npy version {} in legacy NPZ".format(version))
+        shape, _, dtype = readers[version](stream)
         if dtype.hasobject:
             array = _NumpyUnpickler(stream, fix_imports=True,
                                     encoding='bytes').load()

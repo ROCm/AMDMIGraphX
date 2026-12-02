@@ -23,6 +23,9 @@
  */
 
 #include <migraphx/gpu/compile_hipblaslt.hpp>
+#include <migraphx/gpu/context.hpp>
+#include <migraphx/gpu/device_description.hpp>
+#include <migraphx/gpu/device_name.hpp>
 #include <migraphx/gpu/hip_gemm.hpp>
 #include <migraphx/gpu/lowering.hpp>
 #include <migraphx/gpu/eliminate_device_copy.hpp>
@@ -77,6 +80,15 @@ TEST_CASE(hipblaslt_op)
         }
         EXPECT(m1 == m2);
     }
+}
+#endif
+
+#if !MIGRAPHX_USE_HIPBLASLT
+TEST_CASE(gfx_default_rocblas_disabled)
+{
+    auto ctx = migraphx::gpu::context{migraphx::gpu::device_description{"gfx90a"}};
+    EXPECT(not migraphx::gpu::gfx_default_rocblas());
+    EXPECT(not migraphx::gpu::gfx_default_rocblas(ctx));
 }
 #endif
 

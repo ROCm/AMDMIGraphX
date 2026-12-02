@@ -47,8 +47,10 @@
 #include <cctype>
 #include <iomanip>
 #include <iterator>
+#include <optional>
 #include <set>
 #include <sstream>
+#include <unordered_set>
 #include <vector>
 
 namespace migraphx {
@@ -415,64 +417,66 @@ static shape::dynamic_dimension dim_param_bounds(const onnx_parser& parser,
     return parser.default_dyn_dim_value;
 }
 
+// Every occurrence of a repeated dim_param represents the same runtime extent. The first explicit
+// constraint is inherited by unspecified occurrences; any other explicit constraint must match it
+// exactly. If none is supplied, all occurrences use the default.
 static std::unordered_map<std::string, shape::dynamic_dimension>
 resolve_repeated_dim_params(const onnx_parser& parser, const onnx::GraphProto& graph)
 {
-    struct dim_param_state
-    {
-        shape::dynamic_dimension::interval bounds;
-        std::set<std::size_t> optimals;
-        std::size_t count = 0;
-    };
-
-    std::unordered_map<std::string, dim_param_state> states;
+    std::unordered_map<std::string, std::size_t> occurrences;
+    std::unordered_map<std::string, shape::dynamic_dimension> constraints;
     for(const auto& input : graph.input())
     {
-        const auto override_it = parser.map_dyn_input_dims.find(input.name());
-        const auto* overrides =
-            override_it == parser.map_dyn_input_dims.end() ? nullptr : &override_it->second;
+        if(any_of(graph.initializer(),
+                  [&](const auto& initializer) { return initializer.name() == input.name(); }))
+            continue;
         const auto& model_dims = input.type().tensor_type().shape().dim();
-        const auto num_dims =
-            overrides == nullptr or overrides->empty() ? model_dims.size() : overrides->size();
-        for(std::size_t axis = 0; axis < num_dims and axis < model_dims.size(); ++axis)
+        for(std::size_t axis = 0; axis < model_dims.size(); ++axis)
         {
             const auto& model_dim = model_dims.Get(axis);
             if(not model_dim.has_dim_param())
                 continue;
-            const shape::dynamic_dimension* override_dim =
-                overrides != nullptr and axis < overrides->size() ? &overrides->at(axis) : nullptr;
-            const auto bounds   = dim_param_bounds(parser, model_dim.dim_param(), override_dim);
-            const auto interval = bounds.get_interval();
-            auto& state         = states[model_dim.dim_param()];
-            if(state.count == 0)
+            const auto& name = model_dim.dim_param();
+            ++occurrences[name];
+
+            std::optional<shape::dynamic_dimension> constraint;
+            if(auto static_it = parser.map_input_dims.find(input.name());
+               static_it != parser.map_input_dims.end() and axis < static_it->second.size())
             {
-                state.bounds = interval;
+                const auto value = static_it->second.at(axis);
+                constraint       = shape::dynamic_dimension{value, value};
             }
-            else
+            else if(auto dynamic_it = parser.map_dyn_input_dims.find(input.name());
+                    dynamic_it != parser.map_dyn_input_dims.end() and
+                    axis < dynamic_it->second.size())
             {
-                state.bounds.min = std::max(state.bounds.min, interval.min);
-                state.bounds.max = std::min(state.bounds.max, interval.max);
-                if(state.bounds.min > state.bounds.max)
-                    MIGRAPHX_THROW("PARSE_GRAPH: Conflicting bounds for named dimension '" +
-                                   model_dim.dim_param() + "'");
+                constraint = dynamic_it->second.at(axis);
             }
-            const auto optimals = bounds.get_optimals();
-            state.optimals.insert(optimals.begin(), optimals.end());
-            ++state.count;
+            else if(contains(parser.dim_params, name))
+            {
+                constraint = parser.dim_params.at(name);
+            }
+            if(not constraint.has_value())
+                continue;
+
+            auto [it, inserted] = constraints.emplace(name, *constraint);
+            if(not inserted and it->second != *constraint)
+            {
+                MIGRAPHX_THROW("PARSE_GRAPH: Contradictory constraints for named dimension '" +
+                               name + "': " + migraphx::to_string(it->second) + " and " +
+                               migraphx::to_string(*constraint));
+            }
         }
     }
 
     std::unordered_map<std::string, shape::dynamic_dimension> result;
-    for(auto& [name, state] : states)
+    for(const auto& [name, count] : occurrences)
     {
-        if(state.count < 2)
+        if(count < 2)
             continue;
-        auto& optimals = state.optimals;
-        optimals.erase(optimals.begin(), optimals.lower_bound(state.bounds.min));
-        optimals.erase(optimals.upper_bound(state.bounds.max), optimals.end());
-        result.emplace(
-            name,
-            shape::dynamic_dimension{state.bounds.min, state.bounds.max, std::move(optimals)});
+        result.emplace(name,
+                       contains(constraints, name) ? constraints.at(name)
+                                                   : parser.default_dyn_dim_value);
     }
     return result;
 }
@@ -1126,8 +1130,12 @@ map_dyn_dim(onnx_parser& parser,
         return *override_dim;
     if(model_dim != nullptr and model_dim->has_dim_param() and parser.use_symbolic_shapes and
        contains(resolved_dim_params, model_dim->dim_param()))
-        return make_symbol(
-            parser, model_dim->dim_param(), resolved_dim_params.at(model_dim->dim_param()));
+    {
+        const auto& resolved = resolved_dim_params.at(model_dim->dim_param());
+        if(resolved.is_symbolic())
+            return resolved;
+        return make_symbol(parser, model_dim->dim_param(), resolved);
+    }
     if(model_dim != nullptr and model_dim->has_dim_param())
     {
         const auto& dim_param = model_dim->dim_param();

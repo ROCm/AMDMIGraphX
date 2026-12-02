@@ -60,7 +60,7 @@ TEST_CASE(repeated_fixed_named_dimension_test)
     options.map_dyn_input_dims["input"]        = {shape::dynamic_dimension{1, 1},
                                                   shape::dynamic_dimension{sequence_length},
                                                   shape::dynamic_dimension{18, 18}};
-    options.map_dyn_input_dims["position_ids"] = {shape::dynamic_dimension{1, 4},
+    options.map_dyn_input_dims["position_ids"] = {shape::dynamic_dimension{1, 1},
                                                   shape::dynamic_dimension{sequence_length}};
 
     auto p                    = read_onnx("repeated_fixed_named_dimension_test.onnx", options);
@@ -102,4 +102,46 @@ TEST_CASE(repeated_named_dimension_preserves_explicit_expressions_test)
     EXPECT(position_dims.at(0).sym_expr == sequence);
     EXPECT(input_dims.at(1).sym_expr == shifted_sequence);
     EXPECT(position_dims.at(1).sym_expr == shifted_sequence);
+}
+
+TEST_CASE(repeated_named_dimension_inherits_explicit_override_test)
+{
+    using migraphx::shape;
+    using migraphx::sym::lit;
+    using migraphx::sym::same_symbol;
+    using migraphx::sym::var;
+
+    const auto sequence = var("sequence_length", {1, 8}, {4});
+
+    migraphx::onnx_options options;
+    options.use_symbolic_shapes         = true;
+    options.map_dyn_input_dims["input"] = {shape::dynamic_dimension{1, 1},
+                                           shape::dynamic_dimension{sequence},
+                                           shape::dynamic_dimension{18, 18}};
+
+    auto p                    = read_onnx("repeated_fixed_named_dimension_test.onnx", options);
+    auto parameter_shapes     = p.get_parameter_shapes();
+    const auto& input_dims    = parameter_shapes.at("input").dyn_dims();
+    const auto& position_dims = parameter_shapes.at("position_ids").dyn_dims();
+
+    EXPECT(position_dims.at(0).sym_expr == lit(1));
+    EXPECT(same_symbol(input_dims.at(1).sym_expr, position_dims.at(1).sym_expr));
+    EXPECT(position_dims.at(1).get_interval() == input_dims.at(1).get_interval());
+}
+
+TEST_CASE(repeated_named_dimension_rejects_contradictory_overrides_test)
+{
+    using migraphx::shape;
+
+    migraphx::onnx_options options;
+    options.use_symbolic_shapes                = true;
+    options.map_dyn_input_dims["input"]        = {shape::dynamic_dimension{1, 1},
+                                                  shape::dynamic_dimension{8, 8},
+                                                  shape::dynamic_dimension{18, 18}};
+    options.map_dyn_input_dims["position_ids"] = {shape::dynamic_dimension{1, 1},
+                                                  shape::dynamic_dimension{4, 16}};
+
+    EXPECT(test::throws<migraphx::exception>(
+        [&] { read_onnx("repeated_fixed_named_dimension_test.onnx", options); },
+        "Contradictory constraints for named dimension 'sequence_length'"));
 }

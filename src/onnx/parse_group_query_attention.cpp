@@ -28,6 +28,7 @@
 #include <migraphx/instruction.hpp>
 #include <migraphx/float_equal.hpp>
 #include <migraphx/op/builder/insert.hpp>
+#include <migraphx/symbolic_shape_helpers.hpp>
 #include <cassert>
 
 #include <algorithm>
@@ -83,17 +84,19 @@ struct parse_group_query_attention : op_parser<parse_group_query_attention>
         if(lens.has_value() and not input->get_shape().dynamic())
             return info.add_instruction(make_op("multibroadcast", {{"out_lens", *lens}}), input);
 
-        auto shape_sources = info.mod->get_parameters();
-        auto output        = migraphx::try_add_runtime_allocation(
-            *info.mod, input->get_shape().type(), dims, shape_sources);
-        if(not output.has_value())
-        {
-            append_shape_source(shape_sources, input);
-            for(auto source : extra_shape_sources)
-                append_shape_source(shape_sources, source);
+        std::vector<instruction_ref> preferred_sources = {input};
+        for(auto source : extra_shape_sources)
+            append_shape_source(preferred_sources, source);
+        std::vector<sym::expr> expressions;
+        std::transform(dims.begin(),
+                       dims.end(),
+                       std::back_inserter(expressions),
+                       [](const auto& dim) { return dim.sym_expr; });
+        auto shape_sources = find_expression_sources(*info.mod, preferred_sources, expressions);
+        std::optional<instruction_ref> output;
+        if(shape_sources.has_value())
             output = migraphx::try_add_runtime_allocation(
-                *info.mod, input->get_shape().type(), dims, shape_sources);
-        }
+                *info.mod, input->get_shape().type(), dims, *shape_sources);
         if(output.has_value())
             return info.add_instruction(
                 make_op("multibroadcast", {{"out_dyn_dims", to_value(dims)}}), input, *output);

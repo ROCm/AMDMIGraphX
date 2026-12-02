@@ -159,7 +159,10 @@ struct concat_past_present
         auto past_kv_shape        = past.get_shape();
         const auto& past_kv_lens  = past_kv_shape.lens();
         auto past_sequence_length = past_kv_lens[2];
-        std::size_t head_size     = present_lens[3];
+        if(sequence_length > past_sequence_length)
+            MIGRAPHX_THROW(
+                "CONCAT_PAST_PRESENT: sequence length exceeds the destination cache capacity");
+        std::size_t head_size = present_lens[3];
 
         cache_parameters cache_params        = {};
         cache_params.batch_size              = batch_size;

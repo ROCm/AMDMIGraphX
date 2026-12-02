@@ -62,12 +62,15 @@ std::vector<std::vector<float>> run_gqa(const std::string& model,
     migraphx::shape seqlens_shape{migraphx::shape::int32_type, {1, 1}};
     std::vector<int> seqlens_data = {8};
 
+    migraphx::literal qkv{qkv_shape, qkv_data};
+    migraphx::literal key_cache{cache_shape, key_cache_data};
+    migraphx::literal value_cache{cache_shape, value_cache_data};
     migraphx::parameter_map parameters;
-    parameters["qkv"]                   = migraphx::argument(qkv_shape, qkv_data.data());
+    parameters["qkv"]                   = qkv.get_argument();
     parameters["key"]                   = migraphx::argument(scalar_shape, scalar_data.data());
     parameters["value"]                 = migraphx::argument(scalar_shape, scalar_data.data());
-    parameters["past_key_values_key"]   = migraphx::argument(cache_shape, key_cache_data.data());
-    parameters["past_key_values_value"] = migraphx::argument(cache_shape, value_cache_data.data());
+    parameters["past_key_values_key"]   = key_cache.get_argument();
+    parameters["past_key_values_value"] = value_cache.get_argument();
     parameters["seqlens_k"]             = migraphx::argument(seqlens_shape, seqlens_data.data());
 
     std::vector<std::vector<float>> result;

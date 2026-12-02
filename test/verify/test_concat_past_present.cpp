@@ -74,6 +74,30 @@ struct test_concat_past_present_runtime_sequence
     }
 };
 
+struct test_concat_past_present_runtime_decode
+    : verify_program<test_concat_past_present_runtime_decode>
+{
+    migraphx::program create_program() const
+    {
+        migraphx::program p;
+        auto* mm = p.get_main_module();
+        auto present =
+            mm->add_parameter("present", migraphx::shape{migraphx::shape::half_type, {1, 2, 4, 4}});
+        auto cache =
+            mm->add_parameter("cache", migraphx::shape{migraphx::shape::half_type, {1, 2, 4, 4}});
+        auto slk = mm->add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::int32_type, {1, 1}}, {2}});
+        auto sequence_length = mm->add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}}, {1}});
+        mm->add_instruction(migraphx::make_op("concat_past_present", {{"kv_num_heads", 2}}),
+                            present,
+                            slk,
+                            sequence_length,
+                            cache);
+        return p;
+    }
+};
+
 struct test_concat_past_present_dynamic_runtime_sequence
     : verify_program<test_concat_past_present_dynamic_runtime_sequence>
 {

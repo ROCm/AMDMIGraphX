@@ -238,7 +238,7 @@ TEST_CASE(set_loop_limit_iterations2)
     migraphx::onnx_options option;
     option.set_limit_loop_iterations(10);
     auto p                             = read_onnx("loop_test_implicit_tripcnt.onnx", option);
-    auto out_shapes = p.get_output_shapes();
+    auto out_shapes                    = p.get_output_shapes();
     std::vector<std::size_t> out_lens0 = {1};
     EXPECT(out_shapes[0].lengths() == out_lens0);
     std::vector<std::size_t> out_lens1 = {10, 1};
@@ -273,9 +273,10 @@ TEST_CASE(set_external_initializer)
 {
     // conv.weight on disk holds 1s; using 2s shows the in-memory data takes precedence
     std::vector<float> weight_data(1210, 2);
+    migraphx::argument weights(migraphx::shape(migraphx_shape_float_type, {1210}),
+                               weight_data.data());
     migraphx::onnx_options options;
-    options.set_external_initializer(
-        "conv.weight", weight_data.data(), weight_data.size() * sizeof(float));
+    options.set_external_initializer("conv.weight", weights.data(), weights.get_shape().bytes());
     auto onnx_buffer = migraphx::read_string("external_data_test.onnx");
     auto p           = migraphx::parse_onnx_buffer(onnx_buffer, options);
     p.compile(migraphx::target("ref"));
@@ -295,9 +296,10 @@ TEST_CASE(set_external_initializer)
 TEST_CASE(set_external_initializer_size_mismatch)
 {
     std::vector<float> weight_data(1209, 2);
+    migraphx::argument weights(migraphx::shape(migraphx_shape_float_type, {1209}),
+                               weight_data.data());
     migraphx::onnx_options options;
-    options.set_external_initializer(
-        "conv.weight", weight_data.data(), weight_data.size() * sizeof(float));
+    options.set_external_initializer("conv.weight", weights.data(), weights.get_shape().bytes());
     auto onnx_buffer = migraphx::read_string("external_data_test.onnx");
     EXPECT(test::throws([&] { migraphx::parse_onnx_buffer(onnx_buffer, options); }));
 }
@@ -305,9 +307,17 @@ TEST_CASE(set_external_initializer_size_mismatch)
 TEST_CASE(set_external_initializer_null_name)
 {
     migraphx::onnx_options options;
-    float data = 0;
+    std::vector<char> data(4);
     CHECK(migraphx_onnx_options_set_external_initializer(
-              options.get_handle_ptr(), nullptr, &data, sizeof(data)) == migraphx_status_bad_param);
+              options.get_handle_ptr(), nullptr, data.data(), data.size()) ==
+          migraphx_status_bad_param);
+}
+
+TEST_CASE(set_external_initializer_null_options)
+{
+    std::vector<char> data(4);
+    CHECK(migraphx_onnx_options_set_external_initializer(
+              nullptr, "conv.weight", data.data(), data.size()) == migraphx_status_bad_param);
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

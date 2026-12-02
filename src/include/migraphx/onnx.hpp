@@ -68,8 +68,8 @@ struct onnx_options
     std::string external_data_path = "";
     /// Raw data of initializers provided by the caller instead of being stored in the onnx
     /// buffer, keyed by initializer name. This takes precedence over any data in the onnx
-    /// tensor. The data is not owned: it must stay valid for every parse that uses these options,
-    /// and can be freed once parsing is done because the parser copies it into the program.
+    /// tensor. The data is not owned: it must stay valid until every program parsed with these
+    /// options has been compiled.
     std::unordered_map<std::string, std::pair<const char*, std::size_t>> external_initializers = {};
 };
 

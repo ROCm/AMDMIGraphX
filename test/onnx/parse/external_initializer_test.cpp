@@ -28,16 +28,17 @@
 // filled with 1s. The caller provided values differ, so the result shows which source was used.
 TEST_CASE(external_initializer_test)
 {
-    std::vector<float> weight_data(1210, 2);
-    std::vector<float> bias_data(10, 3);
+    migraphx::literal weight_data{migraphx::shape{migraphx::shape::float_type, {10, 1, 11, 11}},
+                                  std::vector<float>(1210, 2)};
+    migraphx::literal bias_data{migraphx::shape{migraphx::shape::float_type, {10}},
+                                std::vector<float>(10, 3)};
 
     migraphx::program p;
-    auto* mm  = p.get_main_module();
-    auto bias = mm->add_literal(migraphx::literal({migraphx::shape::float_type, {10}}, bias_data));
-    auto weights = mm->add_literal(
-        migraphx::literal({migraphx::shape::float_type, {10, 1, 11, 11}}, weight_data));
-    auto param = mm->add_parameter("input", {migraphx::shape::float_type, {1, 1, 224, 224}});
-    auto conv  = mm->add_instruction(
+    auto* mm     = p.get_main_module();
+    auto bias    = mm->add_literal(bias_data);
+    auto weights = mm->add_literal(weight_data);
+    auto param   = mm->add_parameter("input", {migraphx::shape::float_type, {1, 1, 224, 224}});
+    auto conv    = mm->add_instruction(
         migraphx::make_op("convolution", {{"padding", {0, 0, 0, 0}}}), param, weights);
     auto bias_bcast = mm->add_instruction(
         migraphx::make_op("broadcast", {{"axis", 1}, {"out_lens", {1, 10, 214, 214}}}), bias);
@@ -45,26 +46,25 @@ TEST_CASE(external_initializer_test)
     mm->add_return({add});
 
     migraphx::onnx_options options;
-    options.external_initializers["conv.weight"] = {
-        reinterpret_cast<const char*>(weight_data.data()), weight_data.size() * sizeof(float)};
-    options.external_initializers["conv.bias"] = {reinterpret_cast<const char*>(bias_data.data()),
-                                                  bias_data.size() * sizeof(float)};
+    options.external_initializers["conv.weight"] = {weight_data.data(),
+                                                    weight_data.get_shape().bytes()};
+    options.external_initializers["conv.bias"] = {bias_data.data(), bias_data.get_shape().bytes()};
     auto prog                                  = read_onnx("external_data_test.onnx", options);
     EXPECT(p == prog);
 }
 
 TEST_CASE(external_initializer_partial_test)
 {
-    std::vector<float> weight_data(1210, 2);
-    std::vector<float> bias_data(10, 1);
+    migraphx::literal weight_data{migraphx::shape{migraphx::shape::float_type, {10, 1, 11, 11}},
+                                  std::vector<float>(1210, 2)};
 
     migraphx::program p;
     auto* mm  = p.get_main_module();
-    auto bias = mm->add_literal(migraphx::literal({migraphx::shape::float_type, {10}}, bias_data));
-    auto weights = mm->add_literal(
-        migraphx::literal({migraphx::shape::float_type, {10, 1, 11, 11}}, weight_data));
-    auto param = mm->add_parameter("input", {migraphx::shape::float_type, {1, 1, 224, 224}});
-    auto conv  = mm->add_instruction(
+    auto bias = mm->add_literal(
+        migraphx::literal({migraphx::shape::float_type, {10}}, std::vector<float>(10, 1)));
+    auto weights = mm->add_literal(weight_data);
+    auto param   = mm->add_parameter("input", {migraphx::shape::float_type, {1, 1, 224, 224}});
+    auto conv    = mm->add_instruction(
         migraphx::make_op("convolution", {{"padding", {0, 0, 0, 0}}}), param, weights);
     auto bias_bcast = mm->add_instruction(
         migraphx::make_op("broadcast", {{"axis", 1}, {"out_lens", {1, 10, 214, 214}}}), bias);
@@ -72,9 +72,9 @@ TEST_CASE(external_initializer_partial_test)
     mm->add_return({add});
 
     migraphx::onnx_options options;
-    options.external_initializers["conv.weight"] = {
-        reinterpret_cast<const char*>(weight_data.data()), weight_data.size() * sizeof(float)};
-    auto prog = read_onnx("external_data_test.onnx", options);
+    options.external_initializers["conv.weight"] = {weight_data.data(),
+                                                    weight_data.get_shape().bytes()};
+    auto prog                                    = read_onnx("external_data_test.onnx", options);
     EXPECT(p == prog);
 }
 
@@ -84,19 +84,19 @@ TEST_CASE(external_initializer_scalar_test)
     options.default_dyn_dim_value = {2, 8, {3}};
     auto p                        = read_onnx("clip_dyn_min_only_test.onnx", options);
 
-    float min_val                        = 0.0f;
-    options.external_initializers["min"] = {reinterpret_cast<const char*>(&min_val),
-                                            sizeof(min_val)};
+    migraphx::literal min_val{0.0f};
+    options.external_initializers["min"] = {min_val.data(), min_val.get_shape().bytes()};
     auto prog                            = read_onnx("clip_dyn_min_only_test.onnx", options);
     EXPECT(p == prog);
 }
 
 TEST_CASE(external_initializer_size_mismatch_test)
 {
-    std::vector<float> weight_data(1209, 2);
+    migraphx::literal weight_data{migraphx::shape{migraphx::shape::float_type, {1209}},
+                                  std::vector<float>(1209, 2)};
     migraphx::onnx_options options;
-    options.external_initializers["conv.weight"] = {
-        reinterpret_cast<const char*>(weight_data.data()), weight_data.size() * sizeof(float)};
+    options.external_initializers["conv.weight"] = {weight_data.data(),
+                                                    weight_data.get_shape().bytes()};
     EXPECT(test::throws([&] { read_onnx("external_data_test.onnx", options); }));
 }
 

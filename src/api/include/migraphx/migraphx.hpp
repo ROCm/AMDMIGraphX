@@ -1779,9 +1779,9 @@ struct onnx_options : MIGRAPHX_HANDLE_BASE(onnx_options)
     }
 
     /// Provide the raw data of an initializer instead of reading it from the onnx buffer or an
-    /// external data file. The data is not owned: it must stay valid for every parse that uses
-    /// these options, and can be freed once parsing is done because it is copied while parsing.
-    void set_external_initializer(const std::string& name, const void* data, size_t size)
+    /// external data file. The data is not owned: it must stay valid until every program parsed
+    /// with these options has been compiled.
+    void set_external_initializer(const std::string& name, const char* data, size_t size)
     {
         call(&migraphx_onnx_options_set_external_initializer,
              this->get_handle_ptr(),

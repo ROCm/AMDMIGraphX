@@ -361,11 +361,11 @@ static void set_external_data_path(onnx_options& options, const char* external_d
 }
 
 static void
-set_external_initializer(onnx_options& options, const char* name, const void* data, size_t size)
+set_external_initializer(onnx_options& options, const char* name, const char* data, size_t size)
 {
     if(name == nullptr)
         MIGRAPHX_THROW(migraphx_status_bad_param, "Bad parameter name: Null pointer");
-    options.external_initializers[name] = {static_cast<const char*>(data), size};
+    options.external_initializers[name] = {data, size};
 }
 
 static void set_limit_loop_iterations(onnx_options& options, int64_t value)
@@ -2820,7 +2820,7 @@ migraphx_onnx_options_set_external_data_path(migraphx_onnx_options_t onnx_option
 }
 
 extern "C" migraphx_status migraphx_onnx_options_set_external_initializer(
-    migraphx_onnx_options_t onnx_options, const char* name, const void* data, size_t size)
+    migraphx_onnx_options_t onnx_options, const char* name, const char* data, size_t size)
 {
     auto api_error_result = migraphx::try_([&] {
         if(onnx_options == nullptr)

@@ -572,7 +572,7 @@ if 'enable_onnx' in globals():
         )
         h.method(
             'set_external_initializer',
-            api.params(name='const char*', data='const void*', size='size_t'),
+            api.params(name='const char*', data='const char*', size='size_t'),
             invoke='migraphx::set_external_initializer($@)',
         )
         h.method(

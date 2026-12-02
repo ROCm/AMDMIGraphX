@@ -7,6 +7,34 @@ Full documentation for MIGraphX is available at
 
 ### Added
 
+* The binary cache is compressed with zstd, which makes a directory cache about half and a SQLite cache about 40% of the uncompressed size. MIGraphX now requires zstd to build.
+* Added MXR recompiling: `migraphx-driver compile --recompilable` stores each GPU kernel's compile recipe in the MXR, and `migraphx-driver recompile` (`program::recompile`) recompiles the kernels of a compiled MXR for another GPU, of a newer or an older generation, including cross-compiling with `--gpu-arch` and exhaustive tuning, without the original model. MXR files can be opened without loading their kernels (`file_options::finalize`). Setting `MIGRAPHX_GPU_DUMP_BENCHMARK_MXR` also dumps the unresolved benchmark candidates of a recompile as standalone MXRs for external tuning (#5466, #5581).
+* Added support for the `gfx1250-strict` offload target. It is a distinct target from `gfx1250`, so it gets its own code objects and kernel caches, and uses the same feature selection as `gfx1250`. Hyphenated processor names are now handled when parsing the GPU generation, when stripping arch flags in CMake, and when verifying offload archs, which previously could not tell `gfx1250` from `gfx1250-strict` (#5601).
+* Added the `mlir_float16_accumulation` GPU backend option, also settable through `MIGRAPHX_GPU_OPTIONS`, which sets the `rock.float16_accumulation` attribute on MLIR kernels so rocMLIR can use WMMA instructions with 16-bit accumulation for GEMMs and convolutions on gfx1250 (#5605).
+* Added KV cache attention flash decoding, based on env var (#5439).
+
+### Resolved issues
+
+* Fixed `migraphx-driver verify` exiting with code 0 when verification fails, which made scripts and CI that check only the exit code record failed verifications as passing. `verify` now exits with a non-zero code whenever it reports a verification failure, in the default mode and with `--per-instruction`, `--reduce`, `--bisect`, and `--layerwise`. `--reduce` and `--bisect` only compare truncated programs, and `--bisect` does not compare the operation that produces the program output, so a mismatch there is not reported by `--bisect` (AIMIGRAPHX-1316).
+* Fixed compiling an `if` whose branches return non-standard views, such as transposes, failing with "Invalid module": a pass that changed the outputs of the branches, such as `auto_contiguous` making them standard, left the `if` with the shapes of the old outputs. The pass manager now updates the shape of an instruction, such as an `if` or `loop`, whose submodules a pass changed (#5549).
+* Fixed `simplify_reshapes` generating an inverse shape transform that merges a split axis's sub-axes in the wrong order when a transpose separates the split from the merge, producing a correctly shaped output with its data permuted (#5563).
+* Fixed GPU kernel compilation aborting on HIP toolchains whose clang emits the experimental `-Wlifetime-safety-experimental-field-origin-escape` warning, which is treated as an error under the `-Weverything -Werror` flags used for JIT kernel compilation and is a false positive on `tensor_view`'s non-owning pointer accessors (ROCM-34291).
+* Fixed parsing ONNX models where a node with a subgraph (for example `Loop`) is listed before the producer of a value its subgraph reads from the outer scope, which failed with "unavailable due to unordered nodes" (#5507).
+* Fixed GPU `broadcast_with_dims` (ONNX `Expand` to a run-time shape) reading its dims on the host from GPU memory without a copy or a stream sync, which could give the output a wrong shape when a kernel computes the dims (#5531).
+* Fixed `compute_broadcasted_lens` broadcasting a dimension of 1 to 1 instead of 0 when the other dimension is 0, which made `broadcast_with_dims` produce one element for an empty target dimension (#5529).
+* Fixed `eliminate_concat` returning a strided view of the concat buffer as a program output when a concat input is also returned (for example a time cache kept as the last frames of a `concat`), which made integrations that allocate packed outputs, such as the ONNX Runtime MIGraphX EP, write past the end of the output buffer (#5484).
+* Fixed incorrect MaxPool results for negative inputs when `eliminate_pad` folds explicit zero padding (#5537).
+* Fixed `simplify_algebra` creating a cycle, and the compile crashing or running out of memory, when `find_splits` fused a group whose members read each other, as in the TensorFlow object detection box decoder (#5517).
+* Fixed `ScatterND` ignoring negative indices, which the ONNX specification allows: they now count back from the end of their dimension on the reference and GPU targets. Before, a negative index was used as a huge unsigned offset and wrote out of bounds, which crashed the process, gave silently wrong results, or faulted the GPU (ROCM-30410). An index that is still outside the dimension raises an error on the reference target; on the GPU target the indices are required to be in bounds, as ONNX specifies, and this is only asserted. The same holds for programs with symbolic (dynamic) dimensions on the GPU, where the pass that pads the data now normalizes negative indices against the unpadded sizes (#5527).
+* Fixed `simplify_reshapes` failing with "same_dims: Dimensions do not match" when a pointwise operation takes a `squeeze` of a one-element `slice` to a scalar (#5516).
+* Fixed GPU programs compiled with `offload_copy` failing at run time with `Gpu register failed: invalid argument` when an input has no elements, such as a KV cache of length 0, and failing to copy back an empty output (#5559).
+* Fixed GPU compile hanging in `simplify_algebra` when the branches of an `if` use the same value of the enclosing module, for example a `MatMul` of the same input in both branches: the horizontal dot fusion and `find_splits` now only take the users in the module being simplified (#5546).
+* Fixed a GPU memory access fault when a single-element constant is converted to a wider type (for example an `int32` index or a `float` `Loop` trip count converted to `int64`): `propagate_constant` folds the `convert` again instead of leaving it to run on the host (regression from #5138).
+
+## MIGraphX 2.19 for ROCm 10.2.0
+
+### Added
+
 * Added a binary cache for compiled GPU kernels: identical kernels within a model compile once, and setting the `MIGRAPHX_BINARY_CACHE` environment variable (or the `binary_cache` backend option) also persists them on disk so later compiles of the same kernels skip compilation entirely, in a directory or, for a path ending in `.db` or `.sqlite`, in a single SQLite database; a `binary_cache_verify` backend option recompiles reused kernels and fails if they differ.
 * Optimized GridSample by adding a GPU JIT kernel for the ONNX `nearest`, `linear`/`bilinear`, and `cubic`/`bicubic` modes, replacing the `concat`+`gathernd` decomposition in the ONNX parser for those modes (#5139).
 * Added the `split_sym_dim` pass, which specializes bounded symbolic dimensions into static `select_module` submodules (#5123).
@@ -30,6 +58,7 @@ Full documentation for MIGraphX is available at
 * Fixed `simplify_reshapes` generating invalid inverse shape transforms when moving an element-expanding shape-transform chain through a shared reduction (#5360).
 * Fixed non-standard GPU output layouts being exposed to integrations that require packed tensors (#5345).
 * Fixed mixed `uint8` and `int8` quantization (#5075).
+* Fixed out-of-process hiprtc compiles hanging on Windows: the `migraphx-hiprtc-driver` child could stay alive after writing its reply, because DLL detach deadlocked on compiler-library locks, so the parent never returned. The child now exits without running DLL detach.
 * Fixed flash-decoding rebuild for fused `@literal`/`@outline` and extra score-shaped `@param` inputs (#5114).
 
 ### Optimized
@@ -37,6 +66,7 @@ Full documentation for MIGraphX is available at
 * Optimized `dot` with repeated broadcasted input rows to evaluate one row and broadcast the result, avoiding large duplicate literals during constant propagation.
 * Added a `simplify_algebra` rewrite that folds `dot(a, b) + dot(a, c)` into `dot(a, b + c)` when `b` and `c` are constant, so one GEMM with half the weights replaces two GEMMs (or a double-width horizontally fused GEMM plus slices and an add) (#5415).
 * Reduced compile-time heap allocations in `simplify_algebra`, `simplify_reshapes`, and `fuse_pointwise`: `match::name` shares its name set across matcher copies, and read-only uses of an instruction's inputs bind a reference or move instead of copying the vector (#5362).
+* Optimized GPU kernels that use `uninitialized_buffer` for LDS by aligning it to at least 16 bytes by default, as clang does for plain arrays, so wide elements move with one LDS access; this recovers the ~20% FP32 `topk` slowdown introduced in #5324 (#5608).
 
 ### Removed
 

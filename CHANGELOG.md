@@ -41,6 +41,7 @@ Full documentation for MIGraphX is available at
 * Fixed `simplify_reshapes` replacing a slice of a 1-D tensor broadcast to a higher rank with the bare slice, which failed compile with `Dimensions do not match` (#5558).
 * Fixed `eliminate_convert` removing nested converts that change the values, a round trip through bool or a truncation from a floating point to an integer type (for example `float -> bool -> float` returned the input instead of 0 or 1) (#5534).
 * Fixed GPU MLIR fusion of a dot or convolution in a branch of an `if` that reads values of the enclosing module, which failed with `gpu::mlir_op: Mismatched dims` because those inputs were dropped (#5547).
+* Fixed ONNX `ConvTranspose` with a nonzero `output_padding` and a nonzero end pad writing zeros, or only the bias, to the `output_padding` positions instead of their computed values (#5638).
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

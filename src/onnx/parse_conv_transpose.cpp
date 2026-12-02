@@ -43,6 +43,35 @@ static std::vector<int64_t> to_int64_vector(const std::vector<T>& input_vector)
     return output_vector;
 }
 
+// output_shape replaces output_padding, so output_padding is zero when output_shape is given
+static std::vector<int64_t> parse_output_padding(const onnx_parser::node_info& info,
+                                                 std::size_t kdims)
+{
+    if(not contains(info.attributes, "output_padding") or contains(info.attributes, "output_shape"))
+        return std::vector<int64_t>(kdims, 0);
+    std::vector<int64_t> output_padding;
+    copy(info.attributes.at("output_padding").ints(), std::back_inserter(output_padding));
+    check_attr_sizes(
+        kdims, output_padding.size(), "PARSE_CONV_TRANSPOSE: inconsistent output padding");
+    return output_padding;
+}
+
+// When pads crop the high end, output_padding must come from the uncropped result, which only the
+// slice of the asymmetric padding path keeps. That path needs static shapes.
+static bool crop_output_padding(const std::vector<int64_t>& padding,
+                                const std::vector<int64_t>& output_padding,
+                                const shape& input_shape)
+{
+    auto nonzero = [](auto x) { return x != 0; };
+    if(std::none_of(padding.begin(), padding.end(), nonzero) or
+       std::none_of(output_padding.begin(), output_padding.end(), nonzero))
+        return false;
+    if(input_shape.dynamic())
+        MIGRAPHX_THROW("PARSE_CONV_TRANSPOSE: output_padding with padding not supported with "
+                       "dynamic shapes");
+    return true;
+}
+
 struct parse_conv_transpose : op_parser<parse_conv_transpose>
 {
     std::vector<op_desc> operators() const { return {{"ConvTranspose"}}; }
@@ -159,10 +188,21 @@ struct parse_conv_transpose : op_parser<parse_conv_transpose>
             values["group"] = parser.parse_value(info.attributes.at("group")).at<int>();
         }
 
+        // output_padding extends the uncropped result at the high end. When pads crop that
+        // end, the extra positions hold computed values, so crop them with the slice below
+        // instead of appending zeros.
+        auto output_padding = parse_output_padding(info, kdims);
+        if(crop_output_padding(padding, output_padding, l0->get_shape()))
+        {
+            asym_padding      = true;
+            values["padding"] = std::vector<std::size_t>(padding.size() / 2, 0);
+        }
+
         recalc_conv_attributes(values, kdims);
 
         op.from_value(values);
-        auto l1 = info.add_instruction(op, l0, args[1]);
+        auto l1       = info.add_instruction(op, l0, args[1]);
+        auto zero_pad = output_padding;
         if(asym_padding)
         {
             std::vector<int64_t> dims = to_int64_vector(l1->get_shape().lens());
@@ -173,28 +213,39 @@ struct parse_conv_transpose : op_parser<parse_conv_transpose>
             auto pad_kdim_start = padding.begin() + kdims;
             std::vector<int64_t> starts(padding.begin(), pad_kdim_start);
 
+            // output_padding is taken from the cropped end; only the part past the uncropped
+            // result stays as zero padding
+            std::vector<int64_t> crop_end{};
+            std::transform(
+                pad_kdim_start,
+                padding.end(),
+                output_padding.begin(),
+                std::back_inserter(crop_end),
+                [](auto pad_dim, auto out_pad) { return std::max<int64_t>(pad_dim - out_pad, 0); });
+            std::transform(
+                output_padding.begin(),
+                output_padding.end(),
+                pad_kdim_start,
+                zero_pad.begin(),
+                [](auto out_pad, auto pad_dim) { return std::max<int64_t>(out_pad - pad_dim, 0); });
+
             std::vector<int64_t> ends{};
             std::transform(curr_shape.begin(),
                            curr_shape.end(),
-                           pad_kdim_start,
+                           crop_end.begin(),
                            std::back_inserter(ends),
-                           [](auto curr_dim, auto pad_dim) { return curr_dim - pad_dim; });
+                           [](auto curr_dim, auto crop_dim) { return curr_dim - crop_dim; });
 
             l1 = info.add_instruction(
                 make_op("slice", {{"axes", axes}, {"starts", starts}, {"ends", ends}}), l1);
         }
 
         // TODO, should check output_padding < (strides or dilations)
-        if(contains(info.attributes, "output_padding") and
-           not contains(info.attributes, "output_shape"))
+        if(std::any_of(zero_pad.begin(), zero_pad.end(), [](auto x) { return x != 0; }))
         {
-            size_t non_kdims = l1->get_shape().ndim() * 2 - kdims;
-            std::vector<int64_t> output_padding(non_kdims, 0);
-            copy(info.attributes["output_padding"].ints(), std::back_inserter(output_padding));
-            check_attr_sizes(kdims,
-                             output_padding.size() - non_kdims,
-                             "PARSE_CONV_TRANSPOSE: inconsistent output padding");
-            l1 = info.add_instruction(make_op("pad", {{"pads", output_padding}}), l1);
+            std::vector<int64_t> pads(l1->get_shape().ndim() * 2 - kdims, 0);
+            pads.insert(pads.end(), zero_pad.begin(), zero_pad.end());
+            l1 = info.add_instruction(make_op("pad", {{"pads", pads}}), l1);
         }
 
         // TODO, doing unnecessary calcuations with this. Could instead

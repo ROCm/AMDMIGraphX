@@ -88,15 +88,10 @@ def disabled_tests_onnx_1_7_0(backend_test):
     # data-dependent output shape.
     backend_test.exclude(r'test_nonzero_example_cpu')
 
-    # from OnnxBackendPyTorchConvertedModelTest
-    backend_test.exclude(r'test_ConvTranspose2d_cpu')
-    backend_test.exclude(r'test_ConvTranspose2d_no_bias_cpu')
-
     # from OnnxBackendPyTorchOperatorModelTest
     backend_test.exclude(r'test_operator_add_broadcast_cpu')
     backend_test.exclude(r'test_operator_add_size1_right_broadcast_cpu')
     backend_test.exclude(r'test_operator_addconstant_cpu')
-    backend_test.exclude(r'test_operator_convtranspose_cpu')
 
     # errors
     # from OnnxBackendNodeModelTest

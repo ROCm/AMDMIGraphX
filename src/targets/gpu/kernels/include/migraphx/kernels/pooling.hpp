@@ -141,12 +141,13 @@ struct lpnorm_pool : lpnorm_pool_base, pool_op<lpnorm_pool<P>>
     }
 };
 
-template <class Window, class Stride, class Padding>
+template <class Window, class Stride, class Padding, class Dilation>
 struct window
 {
-    Window win      = {};
-    Stride stride   = {};
-    Padding padding = {};
+    Window win        = {};
+    Stride stride     = {};
+    Padding padding   = {};
+    Dilation dilation = {};
 
     using rank = decltype(Window{}.size());
 
@@ -170,7 +171,11 @@ struct window
             diff_int p = padding[j];
             return (dim * s) - p;
         });
-        return [=](auto j) { return f(win_start + win.multi(j)); };
+        // Window element j sits dilation apart along each axis (ignoring dilation pooled
+        // adjacent elements, e.g. for dilated AveragePool with padding). Keep the same
+        // expression shape as before: the unsigned result lets padded (negative) positions
+        // wrap and fail the bounds check in pooling().
+        return [=](auto j) { return f(win_start + win.multi(j) * dilation); };
     }
 
     template <class Index, class F>
@@ -180,10 +185,11 @@ struct window
     }
 };
 
-template <class Window, class Stride, class Padding>
-constexpr window<Window, Stride, Padding> make_window(Window w, Stride s, Padding p)
+template <class Window, class Stride, class Padding, class Dilation>
+constexpr window<Window, Stride, Padding, Dilation>
+make_window(Window w, Stride s, Padding p, Dilation d)
 {
-    return {w, s, p};
+    return {w, s, p, d};
 }
 
 template <index_int N, class OutputIndex, class F>

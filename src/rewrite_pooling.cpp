@@ -143,12 +143,20 @@ static void replace_dilations_with_gather_pooling(module& m, instruction_ref ins
     bool default_padding =
         std::all_of(op.padding.cbegin(), op.padding.cend(), [](auto i) { return i == 0; });
 
+    // op.padding is either one value per spatial dim (symmetric) or all pre values followed by
+    // all post values (2 * ndim, as the ONNX parser produces). Indexing it as the former wrote
+    // past `dims` and threw "invalid vector subscript" for padded dilated pooling.
+    const auto ndim = dims.size();
+    std::vector<size_t> pad_pre(ndim, 0);
+    std::vector<size_t> pad_post(ndim, 0);
     if(not default_padding)
     {
-        for(size_t idx{0}; idx < op.padding.size(); ++idx)
+        for(size_t idx{0}; idx < ndim; ++idx)
         {
-            // We need to pad both ends
-            dims[idx] += op.padding.at(idx) * 2;
+            pad_pre.at(idx)  = op.padding.at(idx);
+            pad_post.at(idx) = op.padding.size() == 2 * ndim ? op.padding.at(idx + ndim)
+                                                             : op.padding.at(idx);
+            dims.at(idx) += pad_pre.at(idx) + pad_post.at(idx);
         }
     }
     std::vector<size_t> kernels   = op.lengths;
@@ -160,8 +168,8 @@ static void replace_dilations_with_gather_pooling(module& m, instruction_ref ins
 
     for(auto idx{0}; idx < dims.size(); ++idx)
     {
-        // Only consider if iw fits into the window
-        for(size_t stride{0}; stride < dims.at(idx) - dilations.at(idx) * (kernels.at(idx) - 1);
+        // Only consider if iw fits into the window (written to avoid size_t underflow)
+        for(size_t stride{0}; stride + dilations.at(idx) * (kernels.at(idx) - 1) < dims.at(idx);
             stride += strides.at(idx))
         {
             for(size_t step{0}; step < kernels.at(idx); ++step)
@@ -177,18 +185,19 @@ static void replace_dilations_with_gather_pooling(module& m, instruction_ref ins
         // Pad supports asym, we need to provide both ends
         std::vector<size_t> padding(2 * s.lens().size(), 0);
         // Format will be e.g {N, C, P1, P2, N, C, P1, P2}
-        for(size_t idx{0}; idx < op.padding.size(); ++idx)
+        for(size_t idx{0}; idx < ndim; ++idx)
         {
             // Ignore N, C axes
-            padding.at(2 + idx)                   = op.padding.at(idx);
-            padding.at(2 + idx + s.lens().size()) = op.padding.at(idx);
+            padding.at(2 + idx)                   = pad_pre.at(idx);
+            padding.at(2 + idx + s.lens().size()) = pad_post.at(idx);
         }
 
-        // Default value needed for Max pooling
+        // Neutral element of the pooling: lowest for max, 0 for lpnorm (|0|^p adds nothing).
+        // (Padded average pooling never gets here, see rewrite_pooling::apply.)
+        float pad_value =
+            op.mode == op::pooling_mode::max ? std::numeric_limits<float>::lowest() : 0.0f;
         elements = m.insert_instruction(
-            ins,
-            make_op("pad", {{"pads", padding}, {"value", std::numeric_limits<float>::lowest()}}),
-            elements);
+            ins, make_op("pad", {{"pads", padding}, {"value", pad_value}}), elements);
     }
 
     for(auto idx{0}; idx < axis_indices.size(); ++idx)
@@ -199,21 +208,17 @@ static void replace_dilations_with_gather_pooling(module& m, instruction_ref ins
             ins, make_op("gather", {{"axis", idx + 2 /*ignore N,C*/}}), elements, indices);
     }
 
+    // Copy the op so lp_order, count_include_pad etc. are kept (rebuilding it from a few fields
+    // reset lp_order to 2, so dilated LpPool with p != 2 was wrong).
+    auto new_op = op;
     // Ignore padding
-    std::vector<size_t> new_padding(kernels.size(), 0);
+    new_op.padding = std::vector<size_t>(kernels.size(), 0);
     // The kernel window elements are places next to each other. E.g. {x1, y1, x2, y2, ...}
     // We need to skip them to not overlap
-    std::vector<size_t> new_strides(kernels);
+    new_op.stride = kernels;
     // Ignore dilations
-    std::vector<size_t> new_dilations(kernels.size(), 1);
-    m.replace_instruction(ins,
-                          make_op("pooling",
-                                  {{"mode", op.mode},
-                                   {"padding", new_padding},
-                                   {"stride", new_strides},
-                                   {"lengths", kernels},
-                                   {"dilations", new_dilations}}),
-                          elements);
+    new_op.dilations = std::vector<size_t>(kernels.size(), 1);
+    m.replace_instruction(ins, new_op, elements);
 }
 
 void rewrite_pooling::apply(module& m) const
@@ -242,8 +247,11 @@ void rewrite_pooling::apply(module& m) const
             std::all_of(op.padding.cbegin(), op.padding.cend(), [](auto i) { return i == 0; });
         bool default_dilations =
             std::all_of(op.dilations.cbegin(), op.dilations.cend(), [](auto i) { return i == 1; });
-        if(same_kernel_as_shape and (default_strides or strides_equal_lengths) and
-           default_padding and default_dilations)
+        // replace_with_reduce only has reduce_mean / reduce_max, so lpnorm (e.g. GlobalLpPool)
+        // became reduce_max. Leave lpnorm to the pooling kernel, which implements it.
+        bool reducible_mode = op.mode != op::pooling_mode::lpnorm;
+        if(reducible_mode and same_kernel_as_shape and
+           (default_strides or strides_equal_lengths) and default_padding and default_dilations)
         {
             replace_with_reduce(m, ins);
         }
@@ -251,6 +259,13 @@ void rewrite_pooling::apply(module& m) const
         {
             // Dilated AvgPool with padding is not supported
             if(not default_padding and op.mode == op::pooling_mode::average)
+            {
+                continue;
+            }
+            // The gather rewrite only builds full windows, so it can't express ceil_mode's
+            // trailing partial window; with auto padding op.padding isn't the real padding.
+            // The pooling kernel handles both (with dilation).
+            if(op.ceil_mode or op.padding_mode != op::padding_mode_t::default_)
             {
                 continue;
             }

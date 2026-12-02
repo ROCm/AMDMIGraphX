@@ -49,7 +49,7 @@ extern "C" {
 MIGRAPHX_GLOBAL void pooling_kernel(void* in_data, void* output)
 {
     transform_args(make_tensors(), rotate_last())(in_data, output)([](auto&&... xs) {
-        pooling<${algo}, ${group_size}>(${op}, make_window(index_ints<${window}>{}, index_ints<${stride}>{}, index_ints<${padding}>{}), xs...);
+        pooling<${algo}, ${group_size}>(${op}, make_window(index_ints<${window}>{}, index_ints<${stride}>{}, index_ints<${padding}>{}, index_ints<${dilation}>{}), xs...);
     });
 }
 
@@ -160,9 +160,10 @@ struct pooling_compiler : compiler<pooling_compiler>
             }
         };
 
-        auto padding = read_value("padding", 0);
-        auto stride  = read_value("stride", 1);
-        auto window  = read_value("lengths", 1);
+        auto padding  = read_value("padding", 0);
+        auto stride   = read_value("stride", 1);
+        auto window   = read_value("lengths", 1);
+        auto dilation = read_value("dilations", 1);
 
         const auto& mode_v = v.at("mode");
         std::string mode =
@@ -186,14 +187,15 @@ struct pooling_compiler : compiler<pooling_compiler>
             other_elements * ((fast_dim + algo.group_size - 1) / algo.group_size);
         options.set_launch_params(
             v, compute_global_for(ctx, grouped_elements * algo.reduce_size, 256), algo.block_size);
-        normalize(options.virtual_inputs, padding, stride, window);
+        normalize(options.virtual_inputs, padding, stride, window, dilation);
         auto src = interpolate_string(pooling_kernel,
                                       {{"op", op + "{}"},
                                        {"algo", algo.name},
                                        {"group_size", to_string(algo.group_size)},
                                        {"window", to_string_range(window)},
                                        {"stride", to_string_range(stride)},
-                                       {"padding", to_string_range(padding)}});
+                                       {"padding", to_string_range(padding)},
+                                       {"dilation", to_string_range(dilation)}});
 
         return compile_hip_code_object(ctx, src, options);
     }

@@ -28,6 +28,8 @@
 #include <test.hpp>
 #include <algorithm>
 #include <iterator>
+#include <map>
+#include <memory>
 
 // Transposes what a submodule returns, which changes the shape of its outputs
 struct transpose_submodule_outputs
@@ -74,6 +76,63 @@ TEST_CASE(if_shape_follows_branch_outputs)
     EXPECT(mm->validate() == mm->end());
     EXPECT(ret->get_shape().sub_shapes().front().lens() == std::vector<std::size_t>{3, 2});
     EXPECT(out->get_shape().lens() == std::vector<std::size_t>{3, 2});
+}
+
+// Records the names of the parent modules of each module it runs on
+struct record_parent_modules
+{
+    std::shared_ptr<std::map<std::string, std::vector<std::string>>> parents =
+        std::make_shared<std::map<std::string, std::vector<std::string>>>();
+    std::string name() const { return "record_parent_modules"; }
+    void apply(migraphx::module_pass_manager& mpm) const
+    {
+        auto& names = (*parents)[mpm.get_module().name()];
+        for(auto* m : mpm.get_parent_modules())
+            names.push_back(m->name());
+    }
+};
+
+TEST_CASE(parent_modules_of_nested_if)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    auto cond   = mm->add_parameter("cond", migraphx::shape{migraphx::shape::bool_type});
+    auto x      = mm->add_parameter("x", s);
+    auto branch = [&](const std::string& name) {
+        auto* bm = p.create_module(name);
+        bm->add_return({bm->add_instruction(migraphx::make_op("relu"), x)});
+        return bm;
+    };
+    auto* inner_then = branch("inner_then");
+    auto* inner_else = branch("inner_else");
+    auto* outer_then = p.create_module("outer_then");
+    auto inner =
+        outer_then->add_instruction(migraphx::make_op("if"), {cond}, {inner_then, inner_else});
+    outer_then->add_return(
+        {outer_then->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), inner)});
+    auto* outer_else = branch("outer_else");
+    auto outer = mm->add_instruction(migraphx::make_op("if"), {cond}, {outer_then, outer_else});
+    mm->add_return(
+        {mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), outer)});
+
+    record_parent_modules r;
+    migraphx::run_passes(p, {r});
+    using names = std::vector<std::string>;
+    EXPECT(r.parents->at("main").empty());
+    EXPECT(r.parents->at("outer_then") == names{"main"});
+    EXPECT(r.parents->at("outer_else") == names{"main"});
+    EXPECT(r.parents->at("inner_then") == names{"outer_then", "main"});
+    EXPECT(r.parents->at("inner_else") == names{"outer_then", "main"});
+}
+
+TEST_CASE(parent_modules_without_program)
+{
+    migraphx::module m;
+    m.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {2}});
+    record_parent_modules r;
+    migraphx::run_passes(m, {r});
+    EXPECT(r.parents->at(m.name()).empty());
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

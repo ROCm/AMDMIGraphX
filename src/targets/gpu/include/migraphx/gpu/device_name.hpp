@@ -28,8 +28,6 @@
 #include <cstddef>
 #include <string>
 
-struct hipDeviceProp_t; // NOLINT(readability-identifier-naming)
-
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
 namespace gpu {

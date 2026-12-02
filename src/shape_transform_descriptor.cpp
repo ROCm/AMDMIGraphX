@@ -1497,10 +1497,13 @@ static void insert_empty_1s(std::vector<dimension>& dimensions, std::size_t rank
 {
     if(dimensions.empty())
         return;
+    // Only the first rank dimensions come from an axis; the others are broadcast
     transform(dimensions,
-              range(rank),
+              range(dimensions.size()),
               dimensions.begin(),
-              [](const dimension& d, std::size_t i) -> dimension {
+              [&](const dimension& d, std::size_t i) -> dimension {
+                  if(i >= rank)
+                      return {{dimension::sub{d.len(), {}}}};
                   auto result = dimension::sub{d.len(), {i}};
                   if(result.len > 1)
                       result.hide();

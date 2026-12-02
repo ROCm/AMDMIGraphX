@@ -4557,6 +4557,28 @@ def external_data_shape_large_test():
 
 
 @onnx_test()
+def external_data_scalar_test():
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [])
+
+    weight_file = 'external_data_scalar_test.weight'
+    np.array([2.5], dtype=np.float32).tofile(weight_file)
+
+    tensor = onnx.TensorProto()
+    tensor.name = 'x'
+    tensor.data_type = TensorProto.FLOAT
+    tensor.data_location = TensorProto.EXTERNAL
+    for key, value in [('location', weight_file), ('offset', '0'),
+                       ('length', '4')]:
+        entry = tensor.external_data.add()
+        entry.key = key
+        entry.value = value
+
+    node = onnx.helper.make_node('Identity', inputs=['x'], outputs=['y'])
+
+    return ([node], [], [y], [tensor])
+
+
+@onnx_test()
 def raw_data_short_test():
     y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [1024, 1024])
 
@@ -7785,6 +7807,28 @@ def if_literal_test():
                                  else_branch=else_body)
 
     return ([node], [cond_input], [ret])
+
+
+@onnx_test()
+def if_param_initializer_cond_test():
+    # cond is an input with a default value (an initializer); the branches return {2, 3} and
+    # {2, 4}
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [2, 3])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 4])
+    cond = helper.make_tensor_value_info('cond', TensorProto.BOOL, [1])
+    cond_default = helper.make_tensor('cond', TensorProto.BOOL, [1], [True])
+
+    def body(name, src, dims):
+        out = helper.make_tensor_value_info(name + '_out', TensorProto.FLOAT,
+                                            dims)
+        node = helper.make_node('Identity', [src], [name + '_out'])
+        return helper.make_graph([node], name, [], [out])
+
+    ret = helper.make_tensor_value_info('ret', TensorProto.FLOAT, [])
+    node = helper.make_node('If', ['cond'], ['ret'],
+                            then_branch=body('then', 'x', [2, 3]),
+                            else_branch=body('else', 'y', [2, 4]))
+    return ([node], [cond, x, y], [ret], [cond_default])
 
 
 @onnx_test()

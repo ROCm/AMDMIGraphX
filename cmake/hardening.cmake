@@ -27,45 +27,73 @@ include(CheckCCompilerFlag)
 include(CheckCXXCompilerFlag)
 
 option(MIGRAPHX_ENABLE_HARDENING "Enable Linux exploit-mitigation compiler and linker flags" ON)
+option(MIGRAPHX_ENABLE_CET "Enable Intel CET (-fcf-protection=full) when hardening is enabled" OFF)
 
-# HIP offload compiles one invocation for the host and the device. Prefer
-# -Xarch_host when clang accepts it so the flag stays on the host pass. GCC
-# does not accept that form, and those builds use the bare flag.
+# Adds a hardening flag for C and C++, optionally limited to the given configs.
+#
+# HIP offload compiles one invocation for the host and the device, and the
+# device compiler (amdgcn) rejects host-only flags such as stack-clash
+# protection. Prefer -Xarch_host so the flag stays on the host pass. The bare
+# flag is only used when the compiler cannot do HIP offload at all (e.g. GCC),
+# since the ordinary probes never exercise the device pass.
 function(migraphx_add_hardening_option flag)
+    cmake_parse_arguments(PARSE_ARGV 1 arg "" "" "CONFIGS")
     string(MAKE_C_IDENTIFIER "${flag}" flag_id)
-    set(host_flag "-Xarch_host ${flag}")
 
-    check_cxx_compiler_flag("${host_flag}" MIGRAPHX_HARDEN_CXX_HOST_${flag_id})
-    check_c_compiler_flag("${host_flag}" MIGRAPHX_HARDEN_C_HOST_${flag_id})
+    set(wrap_begin "")
+    set(wrap_end "")
+    if(arg_CONFIGS)
+        # Use a generator expression so multi-config generators, where
+        # CMAKE_BUILD_TYPE is empty, are handled as well.
+        set(config_exprs)
+        foreach(config IN LISTS arg_CONFIGS)
+            list(APPEND config_exprs "$<CONFIG:${config}>")
+        endforeach()
+        string(REPLACE ";" "," config_exprs "${config_exprs}")
+        set(wrap_begin "$<$<OR:${config_exprs}>:")
+        set(wrap_end ">")
+    endif()
+
+    check_cxx_compiler_flag("-Xarch_host ${flag}" MIGRAPHX_HARDEN_CXX_HOST_${flag_id})
+    check_c_compiler_flag("-Xarch_host ${flag}" MIGRAPHX_HARDEN_C_HOST_${flag_id})
     if(MIGRAPHX_HARDEN_CXX_HOST_${flag_id} AND MIGRAPHX_HARDEN_C_HOST_${flag_id})
-        separate_arguments(host_flag_list NATIVE_COMMAND "${host_flag}")
-        add_compile_options(${host_flag_list})
+        # SHELL: keeps the pair together; otherwise CMake de-duplicates the
+        # repeated -Xarch_host and the later flags would lose it.
+        add_compile_options("${wrap_begin}SHELL:-Xarch_host ${flag}${wrap_end}")
+        return()
+    endif()
+
+    if(MIGRAPHX_HARDEN_HAS_HIP_OFFLOAD)
+        message(STATUS "Skipping ${flag}: compiler supports HIP offload but not -Xarch_host")
         return()
     endif()
 
     check_cxx_compiler_flag("${flag}" MIGRAPHX_HARDEN_CXX_${flag_id})
     check_c_compiler_flag("${flag}" MIGRAPHX_HARDEN_C_${flag_id})
     if(MIGRAPHX_HARDEN_CXX_${flag_id} AND MIGRAPHX_HARDEN_C_${flag_id})
-        add_compile_options("${flag}")
+        add_compile_options("${wrap_begin}${flag}${wrap_end}")
     elseif(MIGRAPHX_HARDEN_CXX_${flag_id})
-        add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:${flag}>")
+        add_compile_options("${wrap_begin}$<$<COMPILE_LANGUAGE:CXX>:${flag}>${wrap_end}")
     elseif(MIGRAPHX_HARDEN_C_${flag_id})
-        add_compile_options("$<$<COMPILE_LANGUAGE:C>:${flag}>")
+        add_compile_options("${wrap_begin}$<$<COMPILE_LANGUAGE:C>:${flag}>${wrap_end}")
     endif()
 endfunction()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND MIGRAPHX_ENABLE_HARDENING)
     message(STATUS "Linux build hardening enabled")
 
+    check_cxx_compiler_flag("--cuda-host-only -x hip" MIGRAPHX_HARDEN_HAS_HIP_OFFLOAD)
+
     migraphx_add_hardening_option("-fstack-protector-strong")
     migraphx_add_hardening_option("-Wformat-security")
     migraphx_add_hardening_option("-fstack-clash-protection")
 
     # glibc warns that _FORTIFY_SOURCE needs optimization, and -Werror turns
-    # that into a failed build for Debug and for an empty CMAKE_BUILD_TYPE.
-    string(TOUPPER "${CMAKE_BUILD_TYPE}" migraphx_hardening_config)
-    if(migraphx_hardening_config MATCHES "^(RELEASE|RELWITHDEBINFO|MINSIZEREL)$")
-        migraphx_add_hardening_option("-D_FORTIFY_SOURCE=2")
+    # that into a failed build for Debug and for an empty build type.
+    migraphx_add_hardening_option("-D_FORTIFY_SOURCE=2" CONFIGS Release RelWithDebInfo MinSizeRel)
+
+    if(MIGRAPHX_ENABLE_CET)
+        migraphx_add_hardening_option("-fcf-protection=full")
     endif()
 
     check_cxx_compiler_flag("-Wl,-z,relro" MIGRAPHX_HAS_RELRO)
@@ -79,7 +107,4 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND MIGRAPHX_ENABLE_HARDENING)
     if(MIGRAPHX_HAS_PIE)
         string(APPEND CMAKE_EXE_LINKER_FLAGS " -pie")
     endif()
-
-    # -fcf-protection is Intel CET. The probe only compiles for the host, so it
-    # accepts the bare flag, and that flag is then an error on amdgcn.
 endif()

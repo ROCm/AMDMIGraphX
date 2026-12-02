@@ -44,10 +44,22 @@ if ! command -v readelf >/dev/null 2>&1; then
 fi
 
 shopt -s nullglob
-binaries=(
-    "${build_dir}/bin/migraphx-driver"
-    "${build_dir}/lib/libmigraphx.so"*
-)
+driver_bins=("${build_dir}/bin/migraphx-driver")
+library_bins=("${build_dir}/lib/libmigraphx.so"*)
+binaries=("${driver_bins[@]}" "${library_bins[@]}")
+
+# Returns success when at least one of the given paths is a regular file.
+any_exists() {
+    local path
+    for path in "$@"; do
+        [[ -f "${path}" ]] && return 0
+    done
+    return 1
+}
+
+missing=()
+any_exists "${driver_bins[@]}" || missing+=("${build_dir}/bin/migraphx-driver")
+any_exists "${library_bins[@]}" || missing+=("${build_dir}/lib/libmigraphx.so*")
 
 run_checksec() {
     local bin="$1"
@@ -175,9 +187,18 @@ for bin in "${binaries[@]}"; do
     fi
 done
 
-if ((found == 0)); then
-    echo "No MIGraphX binaries found under ${build_dir}; skipping"
-    exit 0
+if ((${#missing[@]} > 0)); then
+    if [[ "${require_checksec}" == "1" ]]; then
+        printf 'Expected artifact not found: %s
+' "${missing[@]}"
+        exit 1
+    fi
+    if ((found == 0)); then
+        echo "No MIGraphX binaries found under ${build_dir}; skipping"
+        exit 0
+    fi
+    printf 'Artifact not found, not checked: %s
+' "${missing[@]}"
 fi
 
 exit "${failed}"

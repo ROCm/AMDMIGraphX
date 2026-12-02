@@ -67,28 +67,6 @@ bool matches_expected(migraphx::program& actual, migraphx::program expected)
     return actual.sort() == expected.sort();
 }
 
-migraphx::instruction_ref add_expected_dyn_slice(migraphx::module& m,
-                                                 migraphx::instruction_ref input,
-                                                 migraphx::instruction_ref extent_source,
-                                                 const std::vector<int64_t>& axes,
-                                                 const std::vector<se>& ends)
-{
-    std::vector<se> starts(ends.size(), lit(0));
-    auto runtime_starts = m.add_instruction(
-        migraphx::make_op("eval_expr_from_shape", {{"expressions", migraphx::to_value(starts)}}),
-        std::vector<migraphx::instruction_ref>{extent_source});
-    auto runtime_ends = m.add_instruction(
-        migraphx::make_op("eval_expr_from_shape", {{"expressions", migraphx::to_value(ends)}}),
-        std::vector<migraphx::instruction_ref>{extent_source});
-    return m.add_instruction(migraphx::make_op("dyn_slice",
-                                               {{"axes", axes},
-                                                {"starts", migraphx::to_value(starts)},
-                                                {"ends", migraphx::to_value(ends)}}),
-                             input,
-                             runtime_starts,
-                             runtime_ends);
-}
-
 migraphx::instruction_ref add_expected_clone_extent(migraphx::module& m,
                                                     const se& expression,
                                                     const se& root,

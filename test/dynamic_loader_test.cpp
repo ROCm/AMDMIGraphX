@@ -30,17 +30,20 @@
 // The helper library's constructor does a failed dlsym() lookup while it is being loaded, which
 // leaves a stale dlerror() message pending after a successful dlopen(). That is not a load
 // failure, so dynamic_loader must not throw (this is what happens when a HIP library is loaded
-// while rocprofiler-register finds no profiler tool).
+// while rocprofiler-register finds no profiler tool). The helper is next to the test executable,
+// in the build tree and in the installed tests, so it is found relative to the executable.
 TEST_CASE(load_ignores_stale_dlerror)
 {
-    auto lib = migraphx::dynamic_loader::try_load(MIGRAPHX_TEST_STALE_DLERROR_LIB);
+    auto lib = migraphx::dynamic_loader::try_load(
+        migraphx::fs::canonical("/proc/self/exe").parent_path() / MIGRAPHX_TEST_STALE_DLERROR_LIB);
     EXPECT(bool{lib});
     EXPECT(lib->get_symbol("migraphx_test_stale_dlerror_marker") != nullptr);
 }
 
 TEST_CASE(load_clears_stale_dlerror)
 {
-    auto lib = migraphx::dynamic_loader::try_load(MIGRAPHX_TEST_STALE_DLERROR_LIB);
+    auto lib = migraphx::dynamic_loader::try_load(
+        migraphx::fs::canonical("/proc/self/exe").parent_path() / MIGRAPHX_TEST_STALE_DLERROR_LIB);
     EXPECT(bool{lib});
     EXPECT(dlerror() == nullptr);
 }
@@ -52,7 +55,8 @@ TEST_CASE(load_missing_library_throws)
 
 TEST_CASE(get_missing_symbol_throws)
 {
-    auto lib = migraphx::dynamic_loader::try_load(MIGRAPHX_TEST_STALE_DLERROR_LIB);
+    auto lib = migraphx::dynamic_loader::try_load(
+        migraphx::fs::canonical("/proc/self/exe").parent_path() / MIGRAPHX_TEST_STALE_DLERROR_LIB);
     EXPECT(bool{lib});
     EXPECT(test::throws([&] { lib->get_symbol("migraphx_symbol_that_does_not_exist"); }));
 }

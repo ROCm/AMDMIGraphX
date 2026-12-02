@@ -69,10 +69,24 @@ set_tests_properties(test_env PROPERTIES
 if(NOT WIN32)
     # A shared library whose constructor does a failed dlsym lookup, used by test_dynamic_loader_test
     add_library(migraphx_test_stale_dlerror SHARED dynamic_loader/stale_dlerror.cpp)
-    target_link_libraries(migraphx_test_stale_dlerror ${CMAKE_DL_LIBS})
+    target_link_libraries(migraphx_test_stale_dlerror PUBLIC ${CMAKE_DL_LIBS})
+    # The test dlopen()s the helper at run time, so it must not be linked into the test: its
+    # constructor has to run during that dlopen(). Only add a build dependency, and keep the
+    # helper next to the test executable, in the build tree and in the installed tests, so that
+    # the test finds it relative to its own location.
     add_dependencies(test_dynamic_loader_test migraphx_test_stale_dlerror)
+    # The test calls dlerror() directly, and on older glibc that is provided by libdl. Use the
+    # plain signature, the test target is already linked with it above.
+    target_link_libraries(test_dynamic_loader_test ${CMAKE_DL_LIBS})
+    set_target_properties(migraphx_test_stale_dlerror PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:test_dynamic_loader_test>)
     target_compile_definitions(test_dynamic_loader_test PRIVATE
-        MIGRAPHX_TEST_STALE_DLERROR_LIB="$<TARGET_FILE:migraphx_test_stale_dlerror>")
+        MIGRAPHX_TEST_STALE_DLERROR_LIB="$<TARGET_FILE_NAME:migraphx_test_stale_dlerror>")
+    # rocm_install_test only handles executables, so install the helper next to the installed tests
+    install(TARGETS migraphx_test_stale_dlerror
+            COMPONENT tests
+            LIBRARY DESTINATION $<TARGET_PROPERTY:tests,ROCM_TEST_INSTALLDIR>/bin
+            EXCLUDE_FROM_ALL)
 endif()
 
 if(MIGRAPHX_ENABLE_GPU)

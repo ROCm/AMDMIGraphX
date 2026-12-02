@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -26,5 +26,9 @@
 
 TEST_CASE(if_param_excp_test)
 {
-    EXPECT(test::throws([&] { read_onnx("if_param_excp_test.onnx"); }));
+    auto prog = read_onnx("if_param_excp_test.onnx");
+    auto* mm  = prog.get_main_module();
+    auto out_shapes = mm->get_output_shapes();
+    
+    EXPECT(out_shapes.front().lens() == std::vector<std::size_t>{2, 4});
 }

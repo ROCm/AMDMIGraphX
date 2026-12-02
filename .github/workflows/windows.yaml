@@ -165,8 +165,8 @@ jobs:
       id: deps_cache
       with:
         path: ${{ github.workspace }}/cget
-        key: windows-cget-gpu-${{ hashFiles('requirements.txt', 'dev-requirements.txt', 'rbuild.ini') }}
-        restore-keys: windows-cget-gpu-
+        key: windows-cget-gpu-rocm${{ env.ROCM_VERSION }}-${{ hashFiles('requirements.txt', 'dev-requirements.txt', 'rbuild.ini') }}
+        restore-keys: windows-cget-gpu-rocm${{ env.ROCM_VERSION }}-
 
     # - name: Setup tmate session
     #   uses: mxschmitt/action-tmate@v3

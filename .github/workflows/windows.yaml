@@ -99,7 +99,7 @@ jobs:
     # build-only, so any target with complete TheRock library support works.
     env:
       GPU_ARCH: gfx942
-      ROCM_VERSION: "7.13"
+      ROCM_VERSION: "10.2"
 
     steps:
     - name: Free disk space
@@ -142,10 +142,9 @@ jobs:
 
     - name: Install ROCm from TheRock python wheels
       # See https://github.com/ROCm/TheRock/blob/main/RELEASES.md
-      # repo.amd.com/rocm/whl-multi-arch is TheRock's stable release wheel index
-      # (the therock-release-python bucket)
+      # stable.repo.amd.com/rocm/whl-next is the ROCm release wheel index
       run: |
-        pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ \
+        pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ \
           "rocm[libraries,devel,device-${GPU_ARCH}]==${ROCM_VERSION}.*"
         rocm-sdk init
 

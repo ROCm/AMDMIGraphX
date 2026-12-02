@@ -100,7 +100,7 @@ To learn which options can be used with which commands, see the :ref:`MIGraphX d
    *  - --external-weights-file
       - Sets the base name of the weights file used by ``--external-weights`` (Default: ``<output>.data``). Each save writes a new file ``<stem>.<id><extension>`` beside it and deletes the weights files of the program it replaces that are no longer referenced
    *  - --reuse-external-data
-      - Saves references to the weights files the literals of a loaded MIGraphX program were read from instead of their data
+      - Saves references to the weights files the literals of a loaded MIGraphX program were read from instead of their data. ``recompile`` turns this and ``--external-weights`` on for a program with external weights unless ``MIGRAPHX_RECOMPILE_INLINE_MXR`` is set
    *  - --verify-external-weights
       - Checks the MD5 checksum of each externally stored literal when loading a MIGraphX program, and rejects literals saved without one. MD5 is an integrity check against corruption, not against tampering
    *  - --external-data-allow

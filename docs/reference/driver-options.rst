@@ -37,6 +37,10 @@ Recompiles the GPU kernels of a compiled program, which was compiled with ``--re
 another one, and writes the result to the output file. The kernels of the input file are not loaded, so the file can be
 for a GPU that is not in the machine. The output file, ``--output`` or ``-o``, is required. See :ref:`recompile-mxr`.
 
+If the input file keeps its weights in external files, the output references them, as with ``--reuse-external-data``,
+and other weights of at least the ``--external-weights`` size (default 128K) go to a new weights file. Set
+``MIGRAPHX_RECOMPILE_INLINE_MXR=1`` to save the weights as the given options say, which is inline without options.
+
 .. include:: ../driver/read.rst
 
 .. option::  --gpu-arch [std::string]

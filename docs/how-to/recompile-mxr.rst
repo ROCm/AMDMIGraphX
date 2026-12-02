@@ -109,6 +109,10 @@ Or cross-compile for a GPU that is not in the machine:
 
 The ``-o`` option is required. If the recompile fails, nothing is written and the input file is not changed.
 
+If ``model.mxr`` was saved with ``--external-weights``, the recompiled file references the weights file of
+``model.mxr`` instead of copying the weights, so keep that file next to it. Set ``MIGRAPHX_RECOMPILE_INLINE_MXR=1`` to
+get a single file with the weights inline instead, or add ``--external-weights`` to that to write a new weights file.
+
 The command prints a short report:
 
 .. code-block:: text

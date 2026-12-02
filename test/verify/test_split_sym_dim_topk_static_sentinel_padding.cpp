@@ -23,6 +23,7 @@
  */
 
 #include "verify_program.hpp"
+#include <migraphx/literal.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/program.hpp>
 #include <migraphx/sym.hpp>
@@ -30,6 +31,12 @@
 struct test_split_sym_dim_topk_static_sentinel_padding
     : verify_program<test_split_sym_dim_topk_static_sentinel_padding>
 {
+    migraphx::parameter_map get_inputs() const
+    {
+        return {{"indices",
+                 migraphx::literal{{migraphx::shape::int64_type, {2}}, {3, 7}}.get_argument()}};
+    }
+
     migraphx::program create_program() const
     {
         using dd = migraphx::shape::dynamic_dimension;

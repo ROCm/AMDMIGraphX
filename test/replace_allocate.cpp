@@ -190,6 +190,27 @@ TEST_CASE(allocate_with_out_return)
     }));
 }
 
+TEST_CASE(allocate_out_main_many_outputs_names)
+{
+    migraphx::shape s{migraphx::shape::float_type, {5}};
+    migraphx::module m{"main"};
+    std::vector<migraphx::instruction_ref> outputs;
+    for(std::size_t i = 0; i < 11; ++i)
+    {
+        outputs.push_back(
+            m.add_instruction(migraphx::make_op("allocate", {{"shape", migraphx::to_value(s)}})));
+    }
+    m.add_return(outputs);
+    run_pass(m, allocation_with_out_model{});
+
+    auto names = m.get_parameter_names();
+    EXPECT(names.size() == 11);
+    for(std::size_t i = 0; i < 11; ++i)
+    {
+        EXPECT(migraphx::contains(names, "main:#output_" + std::to_string(i)));
+    }
+}
+
 TEST_CASE(allocate_with_out_no_params)
 {
     migraphx::module m;

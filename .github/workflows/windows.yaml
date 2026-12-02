@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# cget prints Unicode status glyphs through rich; with the runner's default
+# cp1252 stdout a cold dependency build dies with UnicodeEncodeError.
+env:
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: "1"
+
 jobs:
   windows-cpu:
     runs-on: windows-2025

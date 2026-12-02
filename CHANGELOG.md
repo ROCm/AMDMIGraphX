@@ -17,6 +17,7 @@ Full documentation for MIGraphX is available at
 
 ### Resolved issues
 
+* Fixed the names of the main module output parameters for output index 10 and higher, which are zero padded (for example `main:#output_:00010`) since ROCm 7.14, so a lookup of `main:#output_10` with `offload_copy=false` failed. The names are again `main:#output_10` and so on, as in ROCm 7.2 (#5628).
 * Fixed MLIR kernels with a cluster size above one, which exhaustive tuning can pick, being launched without their cluster size, so they could compute wrong output. They are now launched with `hipDrvLaunchKernelEx` and their cluster size (#5613).
 
 * Fixed `migraphx-driver verify` exiting with code 0 when verification fails, which made scripts and CI that check only the exit code record failed verifications as passing. `verify` now exits with a non-zero code whenever it reports a verification failure, in the default mode and with `--per-instruction`, `--reduce`, `--bisect`, and `--layerwise`. `--reduce` and `--bisect` only compare truncated programs, and `--bisect` does not compare the operation that produces the program output, so a mismatch there is not reported by `--bisect` (AIMIGRAPHX-1316).

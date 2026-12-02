@@ -193,23 +193,27 @@ TEST_CASE(allocate_with_out_return)
 TEST_CASE(allocate_out_main_many_outputs_names)
 {
     migraphx::shape s{migraphx::shape::float_type, {5}};
-    migraphx::module m{"main"};
-    std::vector<migraphx::instruction_ref> outputs;
-    outputs.reserve(11);
-    for(std::size_t i = 0; i < 11; ++i)
+    migraphx::module m1{"main"};
     {
-        outputs.push_back(
-            m.add_instruction(migraphx::make_op("allocate", {{"shape", migraphx::to_value(s)}})));
+        std::vector<migraphx::instruction_ref> outputs(11);
+        std::generate(outputs.begin(), outputs.end(), [&] {
+            return m1.add_instruction(
+                migraphx::make_op("allocate", {{"shape", migraphx::to_value(s)}}));
+        });
+        m1.add_return(outputs);
     }
-    m.add_return(outputs);
-    run_pass(m, allocation_with_out_model{});
+    run_pass(m1, allocation_with_out_model{});
 
-    auto names = m.get_parameter_names();
-    EXPECT(names.size() == 11);
-    for(std::size_t i = 0; i < 11; ++i)
+    migraphx::module m2{"main"};
     {
-        EXPECT(migraphx::contains(names, "main:#output_" + std::to_string(i)));
+        std::vector<migraphx::instruction_ref> outputs(11);
+        std::size_t i = 0;
+        std::generate(outputs.begin(), outputs.end(), [&] {
+            return m2.add_parameter("main:#output_" + std::to_string(i++), s);
+        });
+        m2.add_return(outputs);
     }
+    EXPECT(m1.sort() == m2.sort());
 }
 
 TEST_CASE(allocate_with_out_no_params)

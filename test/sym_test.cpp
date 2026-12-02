@@ -1268,6 +1268,25 @@ TEST_CASE(eval_interval_stride_diff)
     EXPECT(diff.eval_interval() == interval{0, 120});
 }
 
+TEST_CASE(eval_interval_repeated_call)
+{
+    auto n = var("n", {1, 8});
+    auto c = var("c", {1, 16});
+    auto e = n * c - n;
+    EXPECT(e.eval_interval() == interval{0, 120});
+    EXPECT(e.eval_interval() == interval{0, 120});
+}
+
+TEST_CASE(eval_interval_pinned_variable_is_not_cached)
+{
+    auto n = var("n", {1, 8});
+    auto e = n + 1;
+    EXPECT(e.eval_interval({{n, interval{4, 4}}}) == interval{5, 5});
+    EXPECT(e.eval_interval() == interval{2, 9});
+    EXPECT(e.eval_interval({{n, interval{2, 3}}}) == interval{3, 4});
+    EXPECT(e.eval_interval() == interval{2, 9});
+}
+
 TEST_CASE(eval_interval_division)
 {
     auto n = var("n", {2, 10});

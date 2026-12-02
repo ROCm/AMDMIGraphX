@@ -42,6 +42,7 @@
 #include <iterator>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <unordered_set>
@@ -410,12 +411,20 @@ static std::size_t hash_node(const node_variant& nv)
     return std::visit([](const auto& x) { return hash_value(x); }, nv);
 }
 
+struct interval_cache
+{
+    std::once_flag once;
+    interval value;
+};
+
 struct expr::impl
 {
     node_variant node;
     std::vector<expr> children;
     bool raw_flag           = false;
     std::size_t cached_hash = 0;
+    // The interval with every variable at its own bounds, computed on first use
+    std::shared_ptr<interval_cache> bounds = std::make_shared<interval_cache>();
 };
 
 const expr::impl* expr::get_pimpl() const { return pimpl.get(); }
@@ -2000,8 +2009,15 @@ interval expr::eval_interval(const std::unordered_map<expr, interval>& vars) con
             return *v;
         return std::nullopt;
     };
-    std::unordered_map<expr, interval> cache;
-    return eval_interval_impl(*this, lookup, cache);
+    auto compute = [&] {
+        std::unordered_map<expr, interval> cache;
+        return eval_interval_impl(*this, lookup, cache);
+    };
+    if(not vars.empty() or pimpl == nullptr)
+        return compute();
+    auto& bounds = *pimpl->bounds;
+    std::call_once(bounds.once, [&] { bounds.value = compute(); });
+    return bounds.value;
 }
 
 interval expr::eval_interval_default(interval default_bounds) const

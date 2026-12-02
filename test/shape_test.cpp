@@ -1765,6 +1765,19 @@ TEST_CASE(test_symbolic_shape_equality)
     EXPECT(s1 != s3);
 }
 
+TEST_CASE(test_symbolic_dyn_dim_equality)
+{
+    auto n      = var("n", {1, 8});
+    auto narrow = var("n", {1, 4});
+    auto opt2   = var("n", {1, 8}, std::set<migraphx::sym::scalar>{int64_t{2}});
+    auto opt4   = var("n", {1, 8}, std::set<migraphx::sym::scalar>{int64_t{4}});
+    EXPECT(dd{n} == dd{n});
+    EXPECT(dd{n + 1} == dd{n + 1});
+    EXPECT(dd{n} != dd{narrow});
+    EXPECT(dd{opt2} != dd{opt4});
+    EXPECT(dd{n} != dd{var("c", {1, 8})});
+}
+
 TEST_CASE(test_symbolic_shape_print)
 {
     auto n      = var("n", {1, 8});

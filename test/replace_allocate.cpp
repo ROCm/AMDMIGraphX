@@ -195,6 +195,7 @@ TEST_CASE(allocate_out_main_many_outputs_names)
     migraphx::shape s{migraphx::shape::float_type, {5}};
     migraphx::module m{"main"};
     std::vector<migraphx::instruction_ref> outputs;
+    outputs.reserve(11);
     for(std::size_t i = 0; i < 11; ++i)
     {
         outputs.push_back(

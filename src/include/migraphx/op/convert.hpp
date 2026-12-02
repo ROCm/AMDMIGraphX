@@ -96,12 +96,17 @@ struct convert : unary<convert>
     argument compute(const dyn_output& dyn_out, std::vector<argument> args) const
     {
         argument result{dyn_out.computed_shape};
+        // bool tensors are visited as int8_t, so the generic path below would truncate
+        // (0.5 -> false, 2.5 -> 2, -1.5 -> -1). Cast to bool means "not zero" (NaN is true).
+        const bool to_bool = dyn_out.computed_shape.type() == shape::bool_type;
         result.visit([&](auto output) {
             args[0].visit([&](auto input) {
                 using output_type = typename decltype(output)::value_type;
                 par_transform(
-                    input.begin(), input.end(), output.begin(), [](auto x) -> output_type {
+                    input.begin(), input.end(), output.begin(), [=](auto x) -> output_type {
                         double dx = x;
+                        if(to_bool)
+                            return output_type(dx != 0.0 ? 1.0 : 0.0);
                         if(std::isnan(dx))
                             return std::numeric_limits<output_type>::quiet_NaN();
                         if(not std::is_integral<output_type>{} and std::isinf(dx))

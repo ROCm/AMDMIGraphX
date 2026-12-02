@@ -31,6 +31,7 @@ TEST_CASE(where_mixed_test)
     // input y={3,2,2} pins the broadcasted dimension, so the result has
     // fixed dims {3,2,2}.
     migraphx::onnx_options options;
+    options.use_symbolic_shapes   = false;
     options.default_dyn_dim_value = {1, 4};
     auto prog                     = read_onnx("where_mixed_test.onnx", options);
 

@@ -57,6 +57,7 @@ TEST_CASE(nms_dynamic_batch_test)
     mm->add_return({ret});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes   = false;
     options.default_dyn_dim_value = {1, 10};
 
     auto prog = read_onnx("nms_dynamic_batch_test.onnx", options);

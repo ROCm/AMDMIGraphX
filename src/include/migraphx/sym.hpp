@@ -253,8 +253,9 @@ MIGRAPHX_EXPORT expr var(std::string name,
                          std::vector<interval> constraints,
                          std::set<scalar> optimals = {});
 
-// Map names to unique identifiers accepted by var() and parse(). resolve() keeps repeated external
-// names stable, while allocate() reserves a new name for an internal symbol.
+// Map names to unique identifiers accepted by var() and parse() that start with a letter, so they
+// are never taken for pattern variables. resolve() keeps repeated external names stable, while
+// allocate() reserves a new name for an internal symbol.
 class MIGRAPHX_EXPORT symbol_name_registry
 {
     public:

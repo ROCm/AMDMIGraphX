@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -35,6 +35,7 @@ TEST_CASE(pad_cnst_dyn_test)
     mm->add_return({ret});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes     = false;
     options.map_dyn_input_dims["0"] = {{2, 4, {2}}, {2, 4, {2}}};
     auto prog                       = read_onnx("pad_cnst_dyn_test.onnx", options);
     EXPECT(p == prog);

@@ -173,8 +173,9 @@ the spelling :py:meth:`program.to_py` emits::
 
 A symbol name has to be a valid identifier, that is a letter or an underscore followed by
 letters, digits or underscores, because the expression has to survive being parsed back. Names
-taken from an ONNX model are rewritten to fit. For example, an unnamed dynamic axis 0 of an input
-named ``0`` yields ``_0_d0``, while a ``dim_param`` of ``batch.size`` yields ``batch_size``.
+taken from an ONNX model are rewritten to fit and to start with a letter, since a leading
+underscore marks a pattern variable. For example, an unnamed dynamic axis 0 of an input named
+``0`` yields ``s0_d0``, while a ``dim_param`` of ``batch.size`` yields ``batch_size``.
 
 Append each interval in brackets when a symbol asserts more than one constraint, which is what
 adding two differently bounded uses of the same name produces. Append the optional optimals in

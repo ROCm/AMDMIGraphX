@@ -13,6 +13,7 @@ Full documentation for MIGraphX is available at
 * Added a `weights_file` compile option (`migraphx-driver compile --weights-file`) that saves the weights to a separate file instead of in the compiled program, on targets that support it, so the MXR is small and equal tensors are stored once. A relative path is resolved against the new `relative_path` compile option while compiling and against the directory of the MXR when it is loaded (or `file_options::relative_path`), so the two files can be moved together. The options are available in the C, C++ and Python APIs. The GPU `compress_weights_level` backend option compresses the saved weights with zstd at the given level, which makes the file smaller and loading slower.
 * Added the `mlir_float16_accumulation` GPU backend option, also settable through `MIGRAPHX_GPU_OPTIONS`, which sets the `rock.float16_accumulation` attribute on MLIR kernels so rocMLIR can use WMMA instructions with 16-bit accumulation for GEMMs and convolutions on gfx1250 (#5605).
 * Added KV cache attention flash decoding, based on env var (#5439).
+* Added `onnx_options::map_input_values` and the driver option `--input-value` to give an ONNX input values instead of making it a parameter, so an `If` on that input only parses the branch it takes, for example the merged decoder of a model with KV cache (#5548).
 
 ### Changed
 

@@ -36,6 +36,10 @@ Full documentation for MIGraphX is available at
 * Fixed a GPU memory access fault when a single-element constant is converted to a wider type (for example an `int32` index or a `float` `Loop` trip count converted to `int64`): `propagate_constant` folds the `convert` again instead of leaving it to run on the host (regression from #5138).
 * Fixed GPU `fixed_pad` of a non-standard int64 tensor, such as the box indices of a `NonMaxSuppression` result that `split_sym_dim` pads to their bound, failing with "Unsupported data type on GPU" (#5524).
 
+### Optimized
+
+* Cached the interval of a symbolic expression (`sym::expr::eval_interval`) in the expression and made `dynamic_dimension ==` return as soon as two symbolic dimensions have the same expression. Programs with many symbolic shapes no longer re-derive the same intervals for every shape comparison and buffer size. Compiling the UL SSDMobileNetV2 (data-dependent `NonMaxSuppression` and `TopK`, with the open data-dependent PRs applied) went from 1695 s to 84 s.
+
 ## MIGraphX 2.19 for ROCm 10.2.0
 
 ### Added

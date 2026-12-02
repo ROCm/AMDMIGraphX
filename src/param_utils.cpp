@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -98,6 +98,18 @@ find_inputs(const std::unordered_map<instruction_ref, instruction_ref>& map_ins,
 {
     return find_inputs_impl(
         map_ins, sub, [&](instruction_ref ins) { return contains(parent_instructions, ins); });
+}
+
+std::vector<instruction_ref>
+find_inputs(const std::unordered_map<instruction_ref, instruction_ref>& map_ins,
+            const std::vector<const_module_ref>& scope,
+            const_module_ref sub)
+{
+    return find_inputs_impl(map_ins, sub, [&](instruction_ref ins) {
+        return std::any_of(scope.begin(), scope.end(), [&](const_module_ref m) {
+            return m->has_instruction(ins);
+        });
+    });
 }
 
 } // namespace MIGRAPHX_INLINE_NS

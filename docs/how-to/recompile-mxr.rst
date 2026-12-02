@@ -122,10 +122,6 @@ The command prints a short report:
    [INFO] note: graph decisions were made for gfx90a; compile the model again for best performance on gfx1151.
 
 * ``recompiling N kernels``: the number of kernels that have a recipe and are rebuilt.
-* ``left as compiled: ...``: printed when some kernels have no recipe link, so recompile cannot rebuild them. This
-  line only appears for a recompile on the same GPU. They were built for this GPU, so they are still valid, and
-  recompile keeps them unchanged while it rebuilds the other kernels. On a different GPU they cannot be reused, so
-  recompile stops instead. See :ref:`recompile-limitations` for when a file can have them.
 * ``note: graph decisions ...``: printed when the GPU generation changes. See :ref:`recompile-limitations`.
 
 These options change how the recompile runs:
@@ -227,8 +223,7 @@ What happens in each situation
    * - Recompile to
      - Result
    * - The same GPU that the file was compiled for
-     - Every kernel with a recipe is rebuilt and tuned again. Kernels without a recipe are kept as they are, because
-       they are still valid on this GPU.
+     - Every kernel with a recipe is rebuilt and tuned again.
    * - A different GPU of the same generation, a newer one, or an older one
      - Every kernel is rebuilt for the new GPU, if all of them have a recipe. If one has not, recompile stops. Going to
        an older generation prints a warning.
@@ -299,11 +294,6 @@ with its library, for example ``gpu::convolution (MIOpen)``. This happens when:
 
 Remove the setting that selects the library, or compile the model without ``--recompilable``.
 
-A file can still have kernels with no recipe when an operation does not compile to a single kernel, or its inputs
-cannot be traced back from the kernel. On the same GPU, these are kept as compiled. Each was built for that GPU, so it
-is still valid, and recompile keeps it and rebuilds the other kernels. On a different GPU such a kernel cannot be
-reused, so any one of them stops the whole recompile. If any remain, compile the model from the source for the new GPU.
-
 Graph decisions are not revisited
 --------------------------------------------------------------------
 
@@ -364,9 +354,6 @@ Troubleshoot
    * - Warning: ``retargeting from gfx11 (gfx1100) to the older gfx9 (gfx942); kernels that use features the older arch
        lacks may fail to compile``
      - Not an error. If a kernel then fails to compile, compile the model from the source for that GPU.
-   * - ``cannot retarget to gfxXXXX: these instructions ... cannot be regenerated (CK, hipBLASLt / rocBLAS, MIOpen, or
-       kernels without a recipe)``
-     - The file has kernels that cannot be rebuilt. Compile it from the model for the new GPU.
    * - ``the recompiled kernels need memory that the compiled program does not have``
      - Compile the model again for the new GPU.
    * - ``an output file is required (-o <out.mxr>)``

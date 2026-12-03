@@ -878,6 +878,9 @@ value program::to_value(const serialize_context& sctx) const
                 node["normalized"] = ins->is_normalized();
                 if(ins->name() == "@literal")
                     node["literal"] = migraphx::to_value(ins->get_literal(), sctx);
+                if(ins->name() == "@param")
+                    node["order"] =
+                        migraphx::to_value(any_cast<builtin::param>(ins->get_operator()).order);
                 node["operator"] = ins->get_operator().to_value(sctx);
                 std::vector<std::string> inputs;
                 std::transform(ins->inputs().begin(),
@@ -923,6 +926,22 @@ static void mod_from_val(module_ref mod,
                          const serialize_context& sctx)
 {
     const auto& module_val = v.at(mod->name());
+    // Parameters are numbered as they are added, so add them in their saved order first
+    std::vector<const value*> params;
+    for(const value& node : module_val.at("nodes"))
+    {
+        if(node.at("name").to<std::string>() == "@param")
+            params.push_back(&node);
+    }
+    std::stable_sort(params.begin(), params.end(), by(std::less<>{}, [](const value* node) {
+                         return node->get("order", std::uint64_t{0});
+                     }));
+    for(const value* node : params)
+    {
+        instructions[node->at("output").to<std::string>()] =
+            mod->add_parameter(node->at("operator").at("parameter").to<std::string>(),
+                               migraphx::from_value<shape>(node->at("shape")));
+    }
     for(const value& node : module_val.at("nodes"))
     {
         instruction_ref output;
@@ -932,9 +951,8 @@ static void mod_from_val(module_ref mod,
 
         if(name == "@param")
         {
-            output = mod->insert_parameter(mod->end(),
-                                           fields["parameter"].to<std::string>(),
-                                           migraphx::from_value<shape>(node.at("shape")));
+            output = mod->move_instruction(instructions.at(node.at("output").to<std::string>()),
+                                           mod->end());
         }
         else if(name == "@literal")
         {

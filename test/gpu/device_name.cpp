@@ -21,6 +21,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  */
+#include <migraphx/gpu/context.hpp>
 #include <migraphx/gpu/device_name.hpp>
 #include <test.hpp>
 
@@ -65,6 +66,26 @@ TEST_CASE(gfx_name_strips_features_only)
     // distinct from gfx1250.
     EXPECT(migraphx::gpu::get_gfx_name("gfx1250-strict") == "gfx1250-strict");
     EXPECT(migraphx::gpu::get_gfx_name("gfx1250-strict:xnack+") == "gfx1250-strict");
+}
+
+TEST_CASE(fp8ocp_intrinsics_gfx117x)
+{
+    migraphx::gpu::device_description desc;
+    desc.arch = "gfx1170";
+    EXPECT(migraphx::gpu::gfx_has_fp8ocp_intrinsics(migraphx::gpu::context{desc}));
+    desc.arch = "gfx1171";
+    EXPECT(migraphx::gpu::gfx_has_fp8ocp_intrinsics(migraphx::gpu::context{desc}));
+    desc.arch = "gfx1172";
+    EXPECT(migraphx::gpu::gfx_has_fp8ocp_intrinsics(migraphx::gpu::context{desc}));
+}
+
+TEST_CASE(fp8ocp_intrinsics_other_gfx11)
+{
+    migraphx::gpu::device_description desc;
+    desc.arch = "gfx1100";
+    EXPECT(not migraphx::gpu::gfx_has_fp8ocp_intrinsics(migraphx::gpu::context{desc}));
+    desc.arch = "gfx1151";
+    EXPECT(not migraphx::gpu::gfx_has_fp8ocp_intrinsics(migraphx::gpu::context{desc}));
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

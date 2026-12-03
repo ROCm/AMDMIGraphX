@@ -156,8 +156,9 @@ struct operand_plan
 
 struct freezer_context
 {
-    const std::unordered_map<sym::expr, std::size_t>& values;
-    const std::vector<instruction_ref>& runtime_extent_sources;
+    // Non-owning view of the tables the caller keeps alive for this freeze.
+    const std::unordered_map<sym::expr, std::size_t>* values = nullptr;
+    const std::vector<instruction_ref>* runtime_extent_sources = nullptr;
 };
 
 // Re-emits the operation in static form for the given fixed symbol values.

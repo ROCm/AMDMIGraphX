@@ -53,23 +53,23 @@ std::optional<instruction_ref> add_extent_value(module& m,
 instruction_ref
 add_runtime_extent(module& m, const sym::expr& expression, const freezer_context& context)
 {
-    if(auto result = add_extent_value(m, expression, context.runtime_extent_sources))
+    if(auto result = add_extent_value(m, expression, *context.runtime_extent_sources))
         return *result;
 
-    auto direct_variables = make_symbol_source_map(context.runtime_extent_sources);
+    auto direct_variables = make_symbol_source_map(*context.runtime_extent_sources);
     std::unordered_map<sym::expr, sym::expr> substitutions;
     for(const auto& variable : sym::find_variables(expression))
     {
         if(contains(direct_variables, variable))
             continue;
-        auto value = context.values.find(variable);
-        if(value == context.values.end())
+        auto value = context.values->find(variable);
+        if(value == context.values->end())
             MIGRAPHX_THROW("SPLIT_SYM_DIM: runtime extent has no source for " +
                            variable.to_string());
         substitutions.emplace(variable, sym::lit(value->second));
     }
     auto runtime_expression = expression.subs(substitutions);
-    if(auto result = add_extent_value(m, runtime_expression, context.runtime_extent_sources))
+    if(auto result = add_extent_value(m, runtime_expression, *context.runtime_extent_sources))
         return *result;
     MIGRAPHX_THROW("SPLIT_SYM_DIM: runtime extent has unresolved runtime variables");
 }

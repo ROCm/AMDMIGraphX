@@ -621,7 +621,7 @@ struct fold_eval_expr_projection : match::supports_dynamic_shapes
                                return static_cast<int64_t>(expression.eval_uint({}));
                            });
             replacement = m.insert_literal(
-                ins, literal{shape{shape::int64_type, {values.size()}}, std::move(values)});
+                ins, literal{shape{shape::int64_type, {values.size()}}, values});
         }
         else
         {
@@ -1108,13 +1108,12 @@ struct padding_resolution
         auto inputs = plan->info.propagate_padding(source, *merged);
         if(not inputs.has_value())
             return false;
-        for(const auto& input : *inputs)
-        {
+        return all_of(*inputs, [&](const auto& input) {
             if(input.input >= source->inputs().size())
                 return false;
             add_propagated({source, input});
-        }
-        return true;
+            return true;
+        });
     }
 
     bool propagate_internal()
@@ -2388,8 +2387,8 @@ struct clone_context
             clone = freezer(*clone_module,
                             source,
                             args,
-                            freezer_context{.values                 = *freeze,
-                                            .runtime_extent_sources = *runtime_extent_sources});
+                            freezer_context{.values                 = freeze,
+                                            .runtime_extent_sources = runtime_extent_sources});
         else
         {
             clone = clone_module->add_instruction(

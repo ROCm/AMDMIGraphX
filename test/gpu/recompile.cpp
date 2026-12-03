@@ -37,6 +37,7 @@
 #include <migraphx/msgpack.hpp>
 #include <migraphx/register_target.hpp>
 #include <migraphx/serialize.hpp>
+#include <migraphx/stringutils.hpp>
 #include <migraphx/tmp_dir.hpp>
 #include <migraphx/verify.hpp>
 #include <migraphx/gpu/code_object_op.hpp>
@@ -45,6 +46,7 @@
 #include <migraphx/gpu/device_description.hpp>
 #include <migraphx/gpu/device_name.hpp>
 #include <migraphx/gpu/fuse_mlir.hpp>
+#include <migraphx/gpu/check_external_libraries.hpp>
 #include <migraphx/gpu/check_recompiled_memory.hpp>
 #include <migraphx/gpu/record_compiled_for.hpp>
 #include <test.hpp>
@@ -155,8 +157,8 @@ static void expect_nms_result(const migraphx::program& p)
     EXPECT(indices == std::vector<std::int64_t>{0, 0, 3, 0, 0, 0, 0, 0, 5});
 }
 
-// Kept in sync by hand with gpu::restore_recipes::is_out_of_scope (restore_recipes.cpp): library
-// calls with no recipe, which recompile cannot regenerate for another device.
+// Library calls, which recompile cannot regenerate for another device. Listed by hand on purpose,
+// so the tests check gpu::external_library instead of repeating it.
 static bool has_out_of_scope_kernel(const migraphx::program& p)
 {
     static const std::vector<std::string> out_of_scope = {"gpu::gemm",
@@ -172,7 +174,7 @@ static bool has_out_of_scope_kernel(const migraphx::program& p)
                                                           "gpu::conv_bias",
                                                           "gpu::conv_bias_relu",
                                                           "gpu::lrn",
-                                                          "gpu::mlss_conv"};
+                                                          "gpu::pooling"};
 
     auto mods = p.get_modules();
     return migraphx::any_of(mods, [&](const auto* mod) {
@@ -878,6 +880,108 @@ TEST_CASE(recompilable_avoids_out_of_scope_convolution_backwards)
 
     EXPECT(not has_out_of_scope_kernel(p));
     EXPECT(all_have_recipes(p));
+}
+
+// A rejected op stays a library call even though recompilable forces it onto MLIR, so the
+// compile must refuse it. Cross-compiled for gfx942, since gfx11 and gfx12 use MLIR regardless.
+// With no library call (library not built, or the env var requests the op), it just compiles.
+TEST_CASE(recompilable_refuses_external_dot)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto a   = mm->add_parameter("a", {migraphx::shape::float_type, {4, 2048}});
+    auto b   = mm->add_parameter("b", {migraphx::shape::float_type, {2048, 256}});
+    mm->add_return({mm->add_instruction(migraphx::make_op("dot"), a, b)});
+    auto options = recipe_options();
+    options.backend_options["mlir_use_specific_ops"] =
+        migraphx::to_value(std::vector<std::string>{"!dot"});
+
+    std::string error;
+    try
+    {
+        p.compile(cross_target("gfx942"), options);
+    }
+    catch(const migraphx::exception& e)
+    {
+        error = e.what();
+    }
+    if(error.empty())
+    {
+        EXPECT(not has_out_of_scope_kernel(p));
+        return;
+    }
+    EXPECT(migraphx::contains(error, "cannot use external libraries"));
+    EXPECT(migraphx::contains(error, "(rocBLAS)") or migraphx::contains(error, "(hipBLASLt)"));
+}
+
+// Same as the dot, for a MIOpen convolution
+TEST_CASE(recompilable_refuses_external_convolution)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto img = mm->add_parameter("img", {migraphx::shape::float_type, {1, 3, 8, 8}});
+    auto w =
+        mm->add_literal(migraphx::generate_literal({migraphx::shape::float_type, {4, 3, 3, 3}}, 1));
+    mm->add_return({mm->add_instruction(migraphx::make_op("convolution"), img, w)});
+    auto options                                  = recipe_options();
+    options.backend_options["convolution_layout"] = "channels_first";
+    options.backend_options["mlir_use_specific_ops"] =
+        migraphx::to_value(std::vector<std::string>{"!convolution"});
+
+    std::string error;
+    try
+    {
+        p.compile(cross_target("gfx942"), options);
+    }
+    catch(const migraphx::exception& e)
+    {
+        error = e.what();
+    }
+    if(error.empty())
+    {
+        EXPECT(not has_out_of_scope_kernel(p));
+        return;
+    }
+    EXPECT(migraphx::contains(error, "cannot use external libraries"));
+    EXPECT(migraphx::contains(error, "(MIOpen)"));
+}
+
+TEST_CASE(check_external_libraries_refuses_ck)
+{
+    migraphx::module m;
+    migraphx::shape s{migraphx::shape::float_type, {1, 4, 4}};
+    auto a   = m.add_parameter("a", s);
+    auto b   = m.add_parameter("b", s);
+    auto out = m.add_parameter("output", s);
+    auto ck  = m.add_instruction(
+        migraphx::make_op("gpu::precompile_op",
+                          {{"op", migraphx::to_value(migraphx::make_op("gpu::ck_gemm"))}}),
+        {a, b, out},
+        {});
+    m.add_return({ck});
+
+    EXPECT(not migraphx::gpu::external_library(a).has_value());
+    EXPECT(migraphx::gpu::external_library(ck) == std::string{"CK"});
+    EXPECT(test::throws<migraphx::exception>(
+        [&] { migraphx::gpu::check_external_libraries{}.apply(m); },
+        "gpu::precompile_op[gpu::ck_gemm] (CK)"));
+}
+
+TEST_CASE(check_external_libraries_accepts_generated_kernels)
+{
+    migraphx::module m;
+    migraphx::shape s{migraphx::shape::float_type, {4, 4}};
+    auto x   = m.add_parameter("x", s);
+    auto out = m.add_parameter("output", s);
+    auto pre = m.add_instruction(
+        migraphx::make_op("gpu::precompile_op",
+                          {{"op", migraphx::to_value(migraphx::make_op("relu"))}}),
+        {x, out},
+        {});
+    m.add_return({pre});
+
+    EXPECT(not migraphx::gpu::external_library(pre).has_value());
+    migraphx::gpu::check_external_libraries{}.apply(m);
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

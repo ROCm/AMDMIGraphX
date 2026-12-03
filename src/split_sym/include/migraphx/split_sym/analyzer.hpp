@@ -157,7 +157,7 @@ struct operand_plan
 struct freezer_context
 {
     // Non-owning view of the tables the caller keeps alive for this freeze.
-    const std::unordered_map<sym::expr, std::size_t>* values = nullptr;
+    const std::unordered_map<sym::expr, std::size_t>* values   = nullptr;
     const std::vector<instruction_ref>* runtime_extent_sources = nullptr;
 };
 

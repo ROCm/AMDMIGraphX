@@ -140,11 +140,11 @@ struct analyze_slice : analyzer<analyze_slice>
                           ? analyze_axes(ins, {1, 2})
                           : analyze_axes(ins);
         result.force_static_parameters = true;
-        result.freezer = [bounds = std::move(*bounds), attributes = std::move(attributes)](
-                             module& m,
-                             instruction_ref /* source */,
-                             const std::vector<instruction_ref>& args,
-                             const freezer_context& context) {
+        result.freezer                 = [bounds = std::move(*bounds),
+                                          attributes](module& m,
+                                                      instruction_ref /* source */,
+                                                      const std::vector<instruction_ref>& args,
+                                                      const freezer_context& context) {
             assert(args.size() == 1 or args.size() == 3);
             return m.add_instruction(
                 make_op("slice",

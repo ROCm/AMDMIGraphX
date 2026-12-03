@@ -620,8 +620,8 @@ struct fold_eval_expr_projection : match::supports_dynamic_shapes
                            [](const auto& expression) {
                                return static_cast<int64_t>(expression.eval_uint({}));
                            });
-            replacement = m.insert_literal(
-                ins, literal{shape{shape::int64_type, {values.size()}}, values});
+            replacement =
+                m.insert_literal(ins, literal{shape{shape::int64_type, {values.size()}}, values});
         }
         else
         {

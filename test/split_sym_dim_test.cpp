@@ -4953,6 +4953,95 @@ TEST_CASE(split_sym_dim_data_dependent_nonzero_root)
     EXPECT(matches_expected(p, expected));
 }
 
+TEST_CASE(split_sym_dim_flattens_nested_nonzero_output)
+{
+    auto width = var("width", {0, 1});
+    auto count = var("count", {0, 2});
+
+    migraphx::program p;
+    auto& m      = *p.get_main_module();
+    auto x       = m.add_parameter("x", {migraphx::shape::float_type, {dd{lit(2)}, dd{width}}});
+    auto nonzero = m.add_instruction(migraphx::make_op("nonzero"), x);
+    auto indices = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), nonzero);
+    auto size    = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), nonzero);
+    auto starts  = m.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+
+    // The width-based slice pulls nonzero into the clone. The count-based slice still needs both
+    // tuple elements in the caller.
+    auto width_value = m.add_instruction(
+        migraphx::make_op("eval_expr_from_shape",
+                          {{"expressions", migraphx::to_value(std::vector<se>{width})}}),
+        x);
+    auto prefix = m.add_instruction(
+        migraphx::make_op("dyn_slice",
+                          {{"axes", {1}},
+                           {"starts", {0}},
+                           {"ends", migraphx::value::array{migraphx::to_value(width)}}}),
+        indices,
+        starts,
+        width_value);
+    prefix = m.add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), prefix);
+    auto selected = m.add_instruction(
+        migraphx::make_op("dyn_slice",
+                          {{"axes", {1}},
+                           {"starts", {0}},
+                           {"ends", migraphx::value::array{migraphx::to_value(count)}}}),
+        indices,
+        starts,
+        size);
+    m.add_return({prefix, selected});
+
+    run_pass(p);
+
+    migraphx::program expected;
+    auto* clone = expected.create_module("main:split_sym_dim_0_0");
+    auto clone_x =
+        clone->add_parameter("x", {migraphx::shape::float_type, {dd{lit(2)}, dd{width}}});
+    auto clone_nonzero = clone->add_instruction(migraphx::make_op("nonzero"), clone_x);
+    auto clone_indices =
+        clone->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), clone_nonzero);
+    auto clone_size =
+        clone->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), clone_nonzero);
+    auto clone_prefix = clone->add_instruction(
+        migraphx::make_op("slice", {{"axes", {1}}, {"starts", {0}}, {"ends", {1}}}), clone_indices);
+    clone_prefix = clone->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), clone_prefix);
+    clone->add_return({clone_prefix, clone_indices, clone_size});
+
+    auto& expected_main = *expected.get_main_module();
+    auto expected_x =
+        expected_main.add_parameter("x", {migraphx::shape::float_type, {dd{lit(2)}, dd{width}}});
+    auto expected_starts =
+        expected_main.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+    auto output_shapes = migraphx::shape{std::vector<migraphx::shape>{
+        {migraphx::shape::float_type, {dd{lit(2)}, dd{width}}, {lit(2), lit(1)}},
+        {migraphx::shape::int64_type, {2, 2}},
+        {migraphx::shape::int64_type, {1}}}};
+    auto select        = expected_main.add_instruction(
+        migraphx::make_op("select_module",
+                          {{"output_dyn_shapes", migraphx::to_value(output_shapes)}}),
+        std::vector<migraphx::instruction_ref>{expected_x},
+        std::vector<migraphx::module_ref>{clone});
+    auto expected_prefix =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
+    auto expected_indices =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), select);
+    auto expected_size =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 2}}), select);
+    auto expected_selected = expected_main.add_instruction(
+        migraphx::make_op("dyn_slice",
+                          {{"axes", {1}},
+                           {"starts", {0}},
+                           {"ends", migraphx::value::array{migraphx::to_value(count)}}}),
+        expected_indices,
+        expected_starts,
+        expected_size);
+    expected_main.add_return({expected_prefix, expected_selected});
+
+    EXPECT(matches_expected(p, expected));
+}
+
 TEST_CASE(split_sym_dim_specializes_nonnegative_cross_root_gather)
 {
     auto data_count  = var("gather_data_count", {0, 4});

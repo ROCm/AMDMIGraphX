@@ -59,6 +59,7 @@ add_library(migraphx
     common_dims.cpp
     compile_modes.cpp
     compile_src.cpp
+    compression.cpp
     convert_to_json.cpp
     convolution.cpp
     cpp_generator.cpp
@@ -75,6 +76,7 @@ add_library(migraphx
     eliminate_identity.cpp
     eliminate_pad.cpp
     env.cpp
+    external_data.cpp
     file_buffer.cpp
     fileutils.cpp
     fp_to_double.cpp
@@ -97,9 +99,11 @@ add_library(migraphx
     json.cpp
     layout_convolution.cpp
     lexing.cpp
+    literal.cpp
     load_save.cpp
     logger.cpp
     make_op.cpp
+    mapped_file.cpp
     md5.cpp
     memory_coloring.cpp
     module.cpp
@@ -228,6 +232,7 @@ register_migraphx_ops(
     dimensions_of
     div
     dot
+    dyn_concat
     dyn_slice
     elu
     equal
@@ -398,6 +403,13 @@ target_link_libraries(migraphx PRIVATE nlohmann_json::nlohmann_json)
 
 find_package(SQLite3 REQUIRED)
 target_link_libraries(migraphx PRIVATE SQLite::SQLite3)
+
+find_package(zstd 1.4 CONFIG REQUIRED)
+if(TARGET zstd::libzstd_static)
+    target_link_libraries(migraphx PRIVATE zstd::libzstd_static)
+else()
+    target_link_libraries(migraphx PRIVATE zstd::libzstd_shared)
+endif()
 
 # See: https://github.com/msgpack/msgpack-c/wiki/Q%26A#how-to-support-both-msgpack-c-c-version-5x-and-6x-
 # Prefer 6.x (msgpack-cxx)

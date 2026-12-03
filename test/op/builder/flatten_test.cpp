@@ -97,6 +97,17 @@ TEST_CASE(flatten_symbolic_op_builder_test)
         built.begin(), built.end(), [](const auto& ins) { return ins.name() == "flatten"; }));
 }
 
+TEST_CASE(flatten_symbolic_no_source_op_builder_test)
+{
+    using dd = migraphx::shape::dynamic_dimension;
+    auto n   = migraphx::sym::var("n", {1, 4});
+    migraphx::module mm;
+    mm.add_parameter("x", {migraphx::shape::float_type, {dd{n * 2}, dd{migraphx::sym::lit(3)}}});
+
+    EXPECT(test::throws<migraphx::exception>(
+        [&] { make_op_module("flatten", {{"axis", 0}}, mm.get_parameters()); }, "no shape source"));
+}
+
 TEST_CASE(flatten_range_dynamic_op_builder_test)
 {
     migraphx::module mm;

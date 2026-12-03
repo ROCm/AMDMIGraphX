@@ -5584,6 +5584,54 @@ TEST_CASE(resize_multi_input)
                  sizes);
 }
 
+TEST_CASE(resize_multi_input_scales_static)
+{
+    // A static input and a scales attribute give a static output shape
+    migraphx::shape input{migraphx::shape::float_type, {3, 4, 8, 8}};
+    migraphx::shape scales{migraphx::shape::float_type, {4}};
+    expect_shape(migraphx::shape{migraphx::shape::float_type, {3, 4, 16, 16}},
+                 migraphx::make_op("resize", {{"scales", {1.0f, 1.0f, 2.0f, 2.0f}}}),
+                 input,
+                 scales);
+}
+
+TEST_CASE(resize_multi_input_scales_dyn)
+{
+    migraphx::shape input{migraphx::shape::float_type, {{1, 4, {2}}, {4, 4}, {8, 8}, {8, 8}}};
+    migraphx::shape scales{migraphx::shape::float_type, {4}};
+    expect_shape(
+        migraphx::shape{migraphx::shape::float_type, {{1, 4, {2}}, {4, 4}, {16, 16}, {16, 16}}},
+        migraphx::make_op("resize", {{"scales", {1.0f, 1.0f, 2.0f, 2.0f}}}),
+        input,
+        scales);
+    expect_shape(
+        migraphx::shape{migraphx::shape::float_type, {{1, 4, {2}}, {4, 4}, {4, 4}, {4, 4}}},
+        migraphx::make_op("resize", {{"scales", {1.0f, 1.0f, 0.5f, 0.5f}}}),
+        input,
+        scales);
+}
+
+TEST_CASE(resize_multi_input_scales_sym)
+{
+    // Integer scales keep the symbolic dimensions
+    auto n = var("n", {1, 4});
+    migraphx::shape input{migraphx::shape::float_type, {dd{n}, dd{lit(4)}, dd{lit(8)}, dd{lit(8)}}};
+    migraphx::shape scales{migraphx::shape::float_type, {4}};
+    auto op = migraphx::make_op("resize", {{"scales", {1.0f, 1.0f, 2.0f, 2.0f}}});
+    expect_shape(
+        migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}, dd{lit(16)}, dd{lit(16)}}},
+        op,
+        input,
+        scales);
+    EXPECT(op.compute_shape({input, scales}).to_static({{n, 3}}) ==
+           op.compute_shape({input.to_static({{n, 3}}), scales}));
+    // Other scales give range dimensions
+    expect_shape(migraphx::shape{migraphx::shape::float_type, {{1, 4}, {4, 4}, {4, 4}, {4, 4}}},
+                 migraphx::make_op("resize", {{"scales", {1.0f, 1.0f, 0.5f, 0.5f}}}),
+                 input,
+                 scales);
+}
+
 TEST_CASE(return_shape_tuple)
 {
     using migraphx::shape;

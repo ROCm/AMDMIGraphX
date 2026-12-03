@@ -91,6 +91,13 @@ struct parse_resize : op_parser<parse_resize>
 
         bool is_constant_scale_input() const { return not vec_scale.empty(); }
 
+        // Constant float scales let the 2-input resize compute its output shape.
+        // For a sizes input, vec_scale comes from a static copy of the input shape.
+        std::vector<float> get_dyn_scales() const
+        {
+            return is_sizes_input ? std::vector<float>{} : vec_scale;
+        }
+
         std::string get_nearest_mode() const { return r_attr.nearest_mode; }
         std::string get_coord_trans_mode() const { return r_attr.coord_t_mode; }
         std::string get_mode() const { return r_attr.mode; }
@@ -367,7 +374,8 @@ struct parse_resize : op_parser<parse_resize>
         // Otherwise emit 2-input resize for dynamic case
         return info.add_instruction(
             make_op("resize",
-                    {{"nearest_mode", resize.get_nearest_mode()},
+                    {{"scales", resize.get_dyn_scales()},
+                     {"nearest_mode", resize.get_nearest_mode()},
                      {"coordinate_transformation_mode", resize.get_coord_trans_mode()}}),
             args_0,
             resize.get_scales_sizes_arg());
@@ -400,7 +408,8 @@ struct parse_resize : op_parser<parse_resize>
         // Otherwise emit 2-input resize for dynamic case
         return info.add_instruction(
             make_op("resize",
-                    {{"mode", resize.get_mode()},
+                    {{"scales", resize.get_dyn_scales()},
+                     {"mode", resize.get_mode()},
                      {"coordinate_transformation_mode", resize.get_coord_trans_mode()}}),
             args_0,
             resize.get_scales_sizes_arg());
@@ -435,7 +444,8 @@ struct parse_resize : op_parser<parse_resize>
         // Otherwise emit 2-input resize for dynamic case
         return info.add_instruction(
             make_op("resize",
-                    {{"mode", resize.get_mode()},
+                    {{"scales", resize.get_dyn_scales()},
+                     {"mode", resize.get_mode()},
                      {"coordinate_transformation_mode", resize.get_coord_trans_mode()},
                      {"cubic_coeff_a", resize.get_cubic_coeff()}}),
             args_0,

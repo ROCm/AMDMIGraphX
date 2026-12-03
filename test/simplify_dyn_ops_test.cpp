@@ -256,7 +256,7 @@ TEST_CASE(resize)
             migraphx::make_op("resize",
                               {{"mode", "nearest"},
                                {"nearest_mode", "floor"},
-                               // scales attr. should be ignored when there are 2 inputs
+                               // scales attr. is ignored when the 2nd input is sizes
                                {"scales", {1., 2.1, 3.1, 4.1}},
                                {"coordinate_transformation_mode", "asymmetric"}}),
             inx,
@@ -304,8 +304,8 @@ TEST_CASE(resize_scales)
             migraphx::make_op("resize",
                               {{"mode", "nearest"},
                                {"nearest_mode", "floor"},
-                               // scales attr. should be ignored when there are 2 inputs
-                               {"scales", {1., 2.1, 3.1, 4.1}},
+                               // scales attr. must match the scales input
+                               {"scales", {1., 1., 2., 3.}},
                                {"coordinate_transformation_mode", "asymmetric"}}),
             inx,
             li);

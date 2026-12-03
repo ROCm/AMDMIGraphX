@@ -60,6 +60,12 @@ bool is_variable_axis(const shape::dynamic_dimension& d)
     return d.is_symbolic() and not d.is_fixed();
 }
 
+bool supports_neg_inf(shape::type_t type)
+{
+    return contains({shape::half_type, shape::float_type, shape::double_type, shape::bf16_type},
+                    type);
+}
+
 bool supports_fill(shape::type_t type, fill_kind fill)
 {
     if(fill == fill_kind::neg_one and contains({shape::bool_type,
@@ -71,8 +77,7 @@ bool supports_fill(shape::type_t type, fill_kind fill)
         return false;
     if(fill != fill_kind::neg_inf)
         return true;
-    return contains({shape::half_type, shape::float_type, shape::double_type, shape::bf16_type},
-                    type);
+    return supports_neg_inf(type);
 }
 
 // Mask literals are built from float values, so reject fills that cannot be represented by the
@@ -82,8 +87,7 @@ bool supports_mask(shape::type_t type, fill_kind fill)
     if(contains({fill_kind::dont_care, fill_kind::zero, fill_kind::one}, fill))
         return true;
     if(fill == fill_kind::neg_inf)
-        return contains({shape::half_type, shape::float_type, shape::double_type, shape::bf16_type},
-                        type);
+        return supports_neg_inf(type);
     return contains({shape::float_type, shape::double_type}, type);
 }
 
@@ -120,7 +124,7 @@ propagate_padding_to_input(instruction_ref ins,
     const auto output_dims = ins->get_shape().to_symbolic().dyn_dims();
     if(not sym::same_symbol(output_dims.at(requirement.axis).sym_expr, requirement.extent))
         return std::nullopt;
-    const auto input_dims = input_shape.dyn_dims();
+    const auto& input_dims = input_shape.dyn_dims();
     if(not sym::same_symbol(input_dims.at(input_axis).sym_expr, requirement.extent))
         return std::nullopt;
     return std::vector<input_padding_requirement>{{input,
@@ -144,8 +148,8 @@ propagate_padding_to_input(instruction_ref ins,
     const auto& input_shape = ins->inputs().at(input)->get_shape();
     if(not input_shape.symbolic())
         return std::nullopt;
-    const auto input_dims = input_shape.dyn_dims();
-    auto input_axes       = find_all(range(input_dims.size()), [&](auto axis) {
+    const auto& input_dims = input_shape.dyn_dims();
+    auto input_axes        = find_all(range(input_dims.size()), [&](auto axis) {
         return sym::same_symbol(input_dims.at(axis).sym_expr, requirement.extent);
     });
     if(input_axes.size() != 1)
@@ -215,6 +219,17 @@ bool has_nonnegative_values(instruction_ref ins)
     }
     return (source->name() == "topk" and index == 1) or
            (contains({"nonzero", "nonmaxsuppression"}, source->name()) and index == 0);
+}
+
+instruction_ref wrap_negative_indices(module& m, instruction_ref indices, instruction_ref extent)
+{
+    const auto& s = indices->get_shape();
+    assert(extent->get_shape().type() == s.type() and extent->get_shape().lens() == s.lens());
+    auto zero     = m.add_literal(literal{shape{s.type(), {1}}, std::vector<int64_t>{int64_t{0}}});
+    zero          = m.add_instruction(make_op("multibroadcast", {{"out_lens", s.lens()}}), zero);
+    auto negative = m.add_instruction(make_op("less"), indices, zero);
+    auto wrapped  = m.add_instruction(make_op("add"), indices, extent);
+    return m.add_instruction(make_op("where"), negative, wrapped, indices);
 }
 
 std::vector<std::pair<std::size_t, sym::expr>> variable_prefix_axes(const shape& s,

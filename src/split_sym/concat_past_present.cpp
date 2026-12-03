@@ -34,13 +34,22 @@ struct analyze_concat_past_present : analyzer<analyze_concat_past_present>
 
     symbolic_op_info analyze(instruction_ref ins) const
     {
-        if(ins->inputs().size() != 3 and ins->inputs().size() != 4)
+        if(ins->inputs().size() != 3)
             return symbolic_op_info{ins};
-        const bool has_runtime_sequence = ins->inputs().size() == 4;
-        return analyze_axes(ins, [has_runtime_sequence](std::size_t input, std::size_t axis) {
-            // Without a runtime sequence length, padding present changes how many elements are
-            // written into the cache. The four-input form ignores the padded tail.
-            if(input == 0 and axis == 2 and not has_runtime_sequence)
+        const auto& present = ins->inputs().front()->get_shape();
+        const auto& cache   = ins->inputs().back()->get_shape();
+        // Prompt padding is masked by seqlens_k and overwritten before decode reads it. Requiring a
+        // direct variable also gives sequence length 1 its own clone so it stays in decode mode.
+        bool paddable = false;
+        if(present.symbolic() and present.ndim() == 4 and not cache.dynamic())
+        {
+            const auto& sequence = present.dyn_dims().at(2);
+            auto interval        = sequence.get_interval();
+            paddable             = sequence.sym_expr.name() == "variable" and interval.min >= 1 and
+                                   interval.max <= cache.lens().at(2);
+        }
+        return analyze_axes(ins, [paddable](std::size_t input, std::size_t axis) {
+            if(input == 0 and axis == 2 and not paddable)
                 return axis_desc{};
             return parallel_axis();
         });

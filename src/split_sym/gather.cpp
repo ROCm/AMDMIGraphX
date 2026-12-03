@@ -31,48 +31,45 @@ inline namespace MIGRAPHX_INLINE_NS {
 namespace split_sym {
 namespace {
 
-instruction_ref
-add_runtime_extent(module& m, const sym::expr& expression, const freezer_context& context)
+std::optional<instruction_ref> add_extent_value(module& m,
+                                                const sym::expr& expression,
+                                                const std::vector<instruction_ref>& sources)
 {
-    auto add_evaluation = [&](const sym::expr& runtime_expression) {
-        auto expression_sources = find_expression_sources(
-            m, *context.runtime_extent_sources, std::vector<sym::expr>{runtime_expression});
-        if(not expression_sources.has_value() or expression_sources->empty())
-            return std::optional<instruction_ref>{};
-        return std::optional<instruction_ref>{m.add_instruction(
-            make_op("eval_expr_from_shape",
-                    {{"expressions", to_value(std::vector<sym::expr>{runtime_expression})}}),
-            *expression_sources)};
-    };
-
     if(sym::find_variables(expression).empty())
     {
         const int64_t value = expression.eval_uint({});
         return m.add_literal(literal{shape{shape::int64_type, {1}}, std::vector<int64_t>{value}});
     }
+    auto expression_sources =
+        find_expression_sources(m, sources, std::vector<sym::expr>{expression});
+    if(not expression_sources.has_value() or expression_sources->empty())
+        return std::nullopt;
+    return m.add_instruction(
+        make_op("eval_expr_from_shape",
+                {{"expressions", to_value(std::vector<sym::expr>{expression})}}),
+        *expression_sources);
+}
 
-    if(auto result = add_evaluation(expression))
+instruction_ref
+add_runtime_extent(module& m, const sym::expr& expression, const freezer_context& context)
+{
+    if(auto result = add_extent_value(m, expression, context.runtime_extent_sources))
         return *result;
 
-    auto direct_variables = make_symbol_source_map(*context.runtime_extent_sources);
+    auto direct_variables = make_symbol_source_map(context.runtime_extent_sources);
     std::unordered_map<sym::expr, sym::expr> substitutions;
     for(const auto& variable : sym::find_variables(expression))
     {
         if(contains(direct_variables, variable))
             continue;
-        auto value = context.values->find(variable);
-        if(value == context.values->end())
+        auto value = context.values.find(variable);
+        if(value == context.values.end())
             MIGRAPHX_THROW("SPLIT_SYM_DIM: runtime extent has no source for " +
                            variable.to_string());
         substitutions.emplace(variable, sym::lit(value->second));
     }
     auto runtime_expression = expression.subs(substitutions);
-    if(sym::find_variables(runtime_expression).empty())
-    {
-        const int64_t value = runtime_expression.eval_uint({});
-        return m.add_literal(literal{shape{shape::int64_type, {1}}, std::vector<int64_t>{value}});
-    }
-    if(auto result = add_evaluation(runtime_expression))
+    if(auto result = add_extent_value(m, runtime_expression, context.runtime_extent_sources))
         return *result;
     MIGRAPHX_THROW("SPLIT_SYM_DIM: runtime extent has unresolved runtime variables");
 }
@@ -100,12 +97,9 @@ struct analyze_gather : analyzer<analyze_gather>
         // extent, so extending the data axis cannot change which valid element an index selects.
         auto result = analyze_axes(
             ins, [axis = *axis, nonnegative_indices](std::size_t input, std::size_t current_axis) {
-                if(input == 1)
+                if(input == 1 or current_axis != axis or not nonnegative_indices)
                     return parallel_axis();
-                if(current_axis != axis)
-                    return parallel_axis();
-                return nonnegative_indices ? contracted_axis(fill_kind::dont_care)
-                                           : padded_axis(fill_kind::dont_care, true);
+                return contracted_axis(fill_kind::dont_care);
             });
         if(has_variable_data_axis and not nonnegative_indices and result.supported)
         {
@@ -127,8 +121,7 @@ struct analyze_gather : analyzer<analyze_gather>
         assert(axis.has_value());
         const auto data_dims = source_data_shape.to_symbolic().dyn_dims();
         const auto& extent   = data_dims.at(*axis);
-        if(not is_variable_axis(extent))
-            return m.add_instruction(source->get_operator(), args);
+        assert(is_variable_axis(extent));
 
         const auto data     = args.front();
         const auto indices  = args.back();
@@ -138,14 +131,8 @@ struct analyze_gather : analyzer<analyze_gather>
                 make_op("convert", {{"target_type", indices->get_shape().type()}}), runtime_extent);
         runtime_extent = m.add_instruction(
             make_op("multibroadcast", {{"out_lens", indices->get_shape().lens()}}), runtime_extent);
-        auto zero = m.add_literal(
-            literal{shape{indices->get_shape().type(), {1}}, std::vector<int64_t>{0}});
-        zero = m.add_instruction(
-            make_op("multibroadcast", {{"out_lens", indices->get_shape().lens()}}), zero);
-        auto negative   = m.add_instruction(make_op("less"), indices, zero);
-        auto normalized = m.add_instruction(make_op("add"), indices, runtime_extent);
-        normalized      = m.add_instruction(make_op("where"), negative, normalized, indices);
-        auto result     = m.add_instruction(source->get_operator(), data, normalized);
+        auto normalized          = wrap_negative_indices(m, indices, runtime_extent);
+        auto result              = m.add_instruction(source->get_operator(), data, normalized);
         const auto& result_shape = result->get_shape();
         if(result_shape.symbolic() and result_shape.is_fixed() and result_shape.has_fixed_strides())
             result = m.add_instruction(

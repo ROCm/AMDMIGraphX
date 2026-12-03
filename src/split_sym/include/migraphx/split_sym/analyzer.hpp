@@ -50,6 +50,7 @@ namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
 namespace split_sym {
 
+// When several fills satisfy a requirement, the one declared first is used.
 enum class fill_kind
 {
     dont_care,
@@ -119,17 +120,17 @@ struct axis_mask
 
 struct padding_requirement
 {
-    std::size_t axis;
+    std::size_t axis = 0;
     sym::expr extent;
     std::set<fill_kind> fills;
-    padding_semantics semantics;
+    padding_semantics semantics = padding_semantics::exact;
     // False when the requirement must be transformed by an upstream operation before padding.
     bool materializable = true;
 };
 
 struct input_padding_requirement
 {
-    std::size_t input;
+    std::size_t input = 0;
     padding_requirement requirement;
 };
 
@@ -155,8 +156,8 @@ struct operand_plan
 
 struct freezer_context
 {
-    const std::unordered_map<sym::expr, std::size_t>* values   = nullptr;
-    const std::vector<instruction_ref>* runtime_extent_sources = nullptr;
+    const std::unordered_map<sym::expr, std::size_t>& values;
+    const std::vector<instruction_ref>& runtime_extent_sources;
 };
 
 // Re-emits the operation in static form for the given fixed symbol values.
@@ -243,6 +244,9 @@ preserve_padding(instruction_ref ins, const padding_requirement& requirement);
 std::optional<std::size_t> normalize_axis(int64_t axis, std::size_t rank);
 
 bool has_nonnegative_values(instruction_ref ins);
+
+// Adds extent to negative indices. Both inputs must have the same shape and type.
+instruction_ref wrap_negative_indices(module& m, instruction_ref indices, instruction_ref extent);
 
 std::vector<std::pair<std::size_t, sym::expr>> variable_prefix_axes(const shape& s,
                                                                     std::size_t naxes);

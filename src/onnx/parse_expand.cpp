@@ -104,13 +104,11 @@ struct parse_expand : op_parser<parse_expand>
                         "PARSE_EXPAND: range dynamic input tensor with fixed dims input not "
                         "supported");
 
-                std::vector<sym::expr> expressions;
+                std::vector<shape::dynamic_dimension> target_dims;
                 std::transform(dims.begin(),
                                dims.end(),
-                               std::back_inserter(expressions),
-                               [](auto dim) { return sym::lit(dim); });
-                const std::vector<shape::dynamic_dimension> target_dims(expressions.begin(),
-                                                                        expressions.end());
+                               std::back_inserter(target_dims),
+                               [](auto dim) { return shape::dynamic_dimension{sym::lit(dim)}; });
                 return add_symbolic_expand(info, args, target_dims);
             }
             const auto& in_lens = shape_0.lens();

@@ -139,10 +139,6 @@ struct onnx_parser
     parse_graph(module* mod, const onnx::GraphProto& graph, bool inlining = false);
     literal parse_value(const onnx::AttributeProto& attr) const;
     literal parse_tensor(const onnx::TensorProto& t) const;
-    shape parse_param_shape(const onnx::TypeProto& t, const std::string& name);
-    shape parse_param_shape(const onnx::TypeProto& t,
-                            const std::string& name,
-                            const std::vector<shape::dynamic_dimension>& override_dims);
     shape parse_param_shape(
         const onnx::TypeProto& t,
         const std::string& name,

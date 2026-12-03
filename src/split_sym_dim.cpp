@@ -47,6 +47,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -76,6 +77,18 @@ struct sliced_value : equality_comparable<sliced_value>
         return x.source == y.source and x.slice_axes == y.slice_axes;
     }
 };
+
+bool same_axis_extent(const padding_requirement& x, const padding_requirement& y)
+{
+    return x.axis == y.axis and sym::same_symbol(x.extent, y.extent);
+}
+
+bool same_requirement(const padding_requirement& x, const padding_requirement& y)
+{
+    return same_axis_extent(x, y) and x.fills == y.fills and x.semantics == y.semantics and
+           x.materializable == y.materializable;
+}
+
 struct padding_use
 {
     instruction_ref consumer;
@@ -90,13 +103,25 @@ struct padding_use
 
     bool same_as(const padding_use& other) const
     {
-        const auto& x = propagated.requirement;
-        const auto& y = other.propagated.requirement;
         return consumer == other.consumer and propagated.input == other.propagated.input and
-               x.axis == y.axis and sym::same_symbol(x.extent, y.extent) and x.fills == y.fills and
-               x.semantics == y.semantics and x.materializable == y.materializable;
+               same_requirement(propagated.requirement, other.propagated.requirement);
+    }
+
+    bool same_axis(const padding_use& other) const
+    {
+        return same_axis_extent(propagated.requirement, other.propagated.requirement);
+    }
+
+    bool same_input(const padding_use& other) const
+    {
+        return consumer == other.consumer and propagated.input == other.propagated.input;
     }
 };
+
+bool has_only_parameter_inputs(instruction_ref ins)
+{
+    return all_of(ins->inputs(), [](instruction_ref input) { return input->name() == "@param"; });
+}
 
 struct padding_variant_step
 {
@@ -280,8 +305,7 @@ struct block_assignment
         if(is_assigned(ins))
             return false;
         if(ins->name() == "eval_expr_from_shape")
-            return all_of(ins->inputs(),
-                          [](instruction_ref input) { return input->name() == "@param"; });
+            return has_only_parameter_inputs(ins);
         if(starts_with(ins->name(), "@") or not ins->module_inputs().empty())
             return false;
         const auto& s = ins->get_shape();
@@ -498,8 +522,7 @@ struct deduplicate_eval_expr_from_shape : match::supports_dynamic_shapes
         auto candidates  = find_all(iterator_for(m), [&](instruction_ref candidate) {
             return candidate->name() == "eval_expr_from_shape" and
                    candidate->get_operator().to_value().at("expressions") == expressions and
-                   all_of(candidate->inputs(),
-                          [](instruction_ref input) { return input->name() == "@param"; });
+                   has_only_parameter_inputs(candidate);
         });
         auto narrowest   = std::min_element(
             candidates.begin(), candidates.end(), [](instruction_ref x, instruction_ref y) {
@@ -523,34 +546,15 @@ std::optional<std::vector<std::size_t>> read_literal_indices(instruction_ref ins
 {
     if(ins->name() != "@literal" or not shape::is_integral(ins->get_shape().type()))
         return std::nullopt;
-    std::vector<std::size_t> result;
-    bool valid = true;
-    ins->get_literal().visit([&](auto values) {
-        result.reserve(values.size());
-        for(auto value : values)
-        {
-            auto index = static_cast<int64_t>(value);
-            if(index < 0)
-                index += static_cast<int64_t>(expression_count);
-            if(index < 0 or index >= static_cast<int64_t>(expression_count))
-            {
-                valid = false;
-                return;
-            }
-            result.push_back(static_cast<std::size_t>(index));
-        }
-    });
-    if(not valid)
+    const auto values = ins->get_literal().to_vector<int64_t>();
+    if(not all_of(values,
+                  [&](auto value) { return normalize_axis(value, expression_count).has_value(); }))
         return std::nullopt;
+    std::vector<std::size_t> result(values.size());
+    std::transform(values.begin(), values.end(), result.begin(), [&](auto value) {
+        return *normalize_axis(value, expression_count);
+    });
     return result;
-}
-
-std::size_t normalize_slice_bound(int64_t value, std::size_t expression_count)
-{
-    auto count = static_cast<int64_t>(expression_count);
-    if(value < 0)
-        return value < -count ? 0 : static_cast<std::size_t>(count + value);
-    return static_cast<std::size_t>(std::min(value, count));
 }
 
 struct fold_eval_expr_projection : match::supports_dynamic_shapes
@@ -586,18 +590,16 @@ struct fold_eval_expr_projection : match::supports_dynamic_shapes
         {
             if(ins->inputs().size() != 1 or ins->get_shape().ndim() != 1)
                 return;
-            auto attributes = ins->get_operator().to_value();
+            auto attributes = ins->normalized_operator().to_value();
             auto axes       = attributes.at("axes").to_vector<int64_t>();
-            auto starts     = attributes.at("starts").to_vector<int64_t>();
-            auto ends       = attributes.at("ends").to_vector<int64_t>();
+            auto starts     = attributes.at("starts").to_vector<std::size_t>();
+            auto ends       = attributes.at("ends").to_vector<std::size_t>();
             if(axes != std::vector<int64_t>{0} or starts.size() != 1 or ends.size() != 1)
                 return;
-            auto start = normalize_slice_bound(starts.front(), expressions.size());
-            auto end   = normalize_slice_bound(ends.front(), expressions.size());
-            if(end < start)
+            if(ends.front() < starts.front())
                 return;
-            indices.resize(end - start);
-            std::iota(indices.begin(), indices.end(), start);
+            indices.resize(ends.front() - starts.front());
+            std::iota(indices.begin(), indices.end(), starts.front());
         }
         if(ins->get_shape().lens() != std::vector<std::size_t>{indices.size()})
             return;
@@ -898,7 +900,7 @@ std::optional<std::set<fill_kind>> intersect_fills(const std::set<fill_kind>& x,
 std::optional<padding_requirement> meet_padding_requirements(const padding_requirement& x,
                                                              const padding_requirement& y)
 {
-    if(x.axis != y.axis or not sym::same_symbol(x.extent, y.extent))
+    if(not same_axis_extent(x, y))
         return std::nullopt;
     auto fills = intersect_fills(x.fills, y.fills);
     if(not fills.has_value())
@@ -914,10 +916,10 @@ std::optional<padding_requirement> meet_padding_requirements(const padding_requi
 }
 
 std::optional<input_padding_requirement>
-resolve_boundary_requirement(const symbolic_op_plan* consumer,
+resolve_boundary_requirement(const symbolic_op_plan& consumer,
                              const input_padding_requirement& propagated)
 {
-    const auto& info = consumer->info;
+    const auto& info = consumer.info;
     if(propagated.input >= info.operands.size() or propagated.requirement.fills.empty() or
        not propagated.requirement.materializable)
         return std::nullopt;
@@ -939,10 +941,9 @@ resolve_boundary_requirement(const symbolic_op_plan* consumer,
     return result;
 }
 
-std::optional<fill_kind> choose_fill(const std::set<fill_kind>& fills)
+fill_kind choose_fill(const std::set<fill_kind>& fills)
 {
-    if(fills.empty())
-        return std::nullopt;
+    assert(not fills.empty());
     return *fills.begin();
 }
 
@@ -954,31 +955,14 @@ struct padding_resolution
     std::unordered_map<instruction_ref, std::vector<resolved_input_padding_plan>> resolved_inputs;
     std::unordered_set<instruction_ref> included;
     std::unordered_map<instruction_ref, std::vector<padding_use>> propagated;
-    bool valid = true;
 
-    void reject() { valid = false; }
-
-    bool has_requirement(instruction_ref consumer,
-                         std::size_t input,
-                         const padding_requirement& requirement) const
-    {
-        return any_of(requirements, [&](const auto& existing) {
-            const auto& value = existing.propagated.requirement;
-            return existing.consumer == consumer and existing.propagated.input == input and
-                   value.axis == requirement.axis and
-                   sym::same_symbol(value.extent, requirement.extent) and
-                   value.fills == requirement.fills and value.semantics == requirement.semantics and
-                   value.materializable == requirement.materializable;
-        });
-    }
-
-    void collect_internal_requirements()
+    bool collect_internal_requirements()
     {
         for(const auto* plan : ops)
         {
             const auto& info   = plan->info;
             const auto& inputs = info.ins->inputs();
-            for(auto input_index : range(inputs.size()))
+            for(std::size_t input_index : range(inputs.size()))
             {
                 if(not contains(included, inputs.at(input_index)))
                     continue;
@@ -990,16 +974,17 @@ struct padding_resolution
                         return contains(operand.retained_slice_axes, requirement.axis);
                     });
                 if(matching.size() != operand.retained_slice_axes.size())
-                {
-                    reject();
-                    return;
-                }
+                    return false;
                 for(const auto& requirement : matching)
-                    if(not has_requirement(info.ins, input_index, requirement))
-                        requirements.push_back(
-                            {info.ins, {static_cast<std::size_t>(input_index), requirement}});
+                {
+                    padding_use use{info.ins, {input_index, requirement}};
+                    if(none_of(requirements,
+                               [&](const auto& existing) { return existing.same_as(use); }))
+                        requirements.push_back(std::move(use));
+                }
             }
         }
+        return true;
     }
 
     void add_propagated(padding_use use)
@@ -1009,73 +994,33 @@ struct padding_resolution
             uses.push_back(std::move(use));
     }
 
-    std::vector<const padding_use*> find_axis_group(const std::vector<padding_use>& uses,
-                                                    const padding_use& representative) const
+    // The first use of each group, in order of appearance
+    template <class Same>
+    static std::vector<const padding_use*>
+    find_representatives(const std::vector<padding_use>& uses, Same same)
     {
         std::vector<const padding_use*> result;
-        const auto& grouped = representative.propagated.requirement;
         transform_if(
             uses.begin(),
             uses.end(),
             std::back_inserter(result),
             [&](const auto& use) {
-                const auto& value = use.propagated.requirement;
-                return value.axis == grouped.axis and
-                       sym::same_symbol(value.extent, grouped.extent);
+                return none_of(result, [&](const auto* existing) { return same(*existing, use); });
             },
             [](const auto& use) { return &use; });
         return result;
     }
 
-    std::vector<const padding_use*> find_input_group(const std::vector<padding_use>& uses,
-                                                     const padding_use& representative) const
+    template <class Same>
+    static std::vector<const padding_use*>
+    find_group(const std::vector<padding_use>& uses, const padding_use& representative, Same same)
     {
         std::vector<const padding_use*> result;
         transform_if(
             uses.begin(),
             uses.end(),
             std::back_inserter(result),
-            [&](const auto& use) {
-                return use.consumer == representative.consumer and
-                       use.propagated.input == representative.propagated.input;
-            },
-            [](const auto& use) { return &use; });
-        return result;
-    }
-
-    std::vector<const padding_use*>
-    find_axis_representatives(const std::vector<padding_use>& uses) const
-    {
-        std::vector<const padding_use*> result;
-        transform_if(
-            uses.begin(),
-            uses.end(),
-            std::back_inserter(result),
-            [&](const auto& use) {
-                return none_of(result, [&](const auto* existing) {
-                    const auto& x = existing->propagated.requirement;
-                    const auto& y = use.propagated.requirement;
-                    return x.axis == y.axis and sym::same_symbol(x.extent, y.extent);
-                });
-            },
-            [](const auto& use) { return &use; });
-        return result;
-    }
-
-    std::vector<const padding_use*>
-    find_input_representatives(const std::vector<padding_use>& uses) const
-    {
-        std::vector<const padding_use*> result;
-        transform_if(
-            uses.begin(),
-            uses.end(),
-            std::back_inserter(result),
-            [&](const auto& use) {
-                return none_of(result, [&](const auto* existing) {
-                    return existing->consumer == use.consumer and
-                           existing->propagated.input == use.propagated.input;
-                });
-            },
+            [&](const auto& use) { return same(representative, use); },
             [](const auto& use) { return &use; });
         return result;
     }
@@ -1094,15 +1039,13 @@ struct padding_resolution
         return result;
     }
 
-    std::optional<resolved_padding_variant_plan> find_variant(instruction_ref source,
-                                                              const padding_use& use) const
+    std::optional<resolved_padding_variant_plan> find_variant(const padding_use& use) const
     {
-        if(use.source() != source)
-            return std::nullopt;
         resolved_padding_variant_plan result{use.propagated.requirement, {}};
-        auto current_source      = source;
+        auto current_source      = use.source();
         auto current_requirement = use.propagated.requirement;
-        while(true)
+        auto& steps              = result.plan.steps;
+        while(steps.empty() or not steps.back().boundary_pad_value.has_value())
         {
             const auto* plan = plans->find(current_source);
             if(plan == nullptr or current_requirement.semantics != padding_semantics::exact or
@@ -1121,86 +1064,60 @@ struct padding_resolution
             auto input_source = current_source->inputs().at(input.input);
             if(not contains(included, input_source))
             {
-                auto boundary = resolve_boundary_requirement(plan, input);
+                auto boundary = resolve_boundary_requirement(*plan, input);
                 if(not boundary.has_value())
                     return std::nullopt;
-                auto fill = choose_fill(boundary->requirement.fills);
-                if(not fill.has_value())
-                    return std::nullopt;
-                step.boundary_pad_value = fill_value(*fill);
-                result.plan.steps.push_back(step);
-                return result;
+                auto fill               = choose_fill(boundary->requirement.fills);
+                step.boundary_pad_value = fill_value(fill);
             }
-            result.plan.steps.push_back(step);
+            steps.push_back(step);
             current_source      = input_source;
             current_requirement = input.requirement;
         }
+        return result;
     }
 
-    void set_variant(instruction_ref source, const padding_use& use)
+    resolved_input_padding_plan& resolved_input(const padding_use& use)
     {
-        auto found = find_variant(source, use);
-        if(not found.has_value())
-        {
-            reject();
-            return;
-        }
-        auto& inputs  = resolved_inputs
-                            .try_emplace(use.consumer,
-                                         std::vector<resolved_input_padding_plan>(
-                                             use.consumer->inputs().size()))
-                            .first->second;
-        auto& variant = inputs.at(use.propagated.input).variant;
-        if(variant.has_value())
-        {
-            const auto& x = variant->requirement;
-            const auto& y = use.propagated.requirement;
-            if(x.axis != y.axis or not sym::same_symbol(x.extent, y.extent) or x.fills != y.fills or
-               x.semantics != y.semantics or x.materializable != y.materializable)
-                reject();
-            return;
-        }
-        variant = std::move(*found);
+        auto& inputs =
+            resolved_inputs.try_emplace(use.consumer, use.consumer->inputs().size()).first->second;
+        return inputs.at(use.propagated.input);
     }
 
-    void propagate_group(instruction_ref source, const std::vector<const padding_use*>& uses)
+    bool set_variant(const padding_use& use)
+    {
+        auto found = find_variant(use);
+        if(not found.has_value())
+            return false;
+        auto& variant = resolved_input(use).variant;
+        if(variant.has_value())
+            return same_requirement(variant->requirement, use.propagated.requirement);
+        variant = std::move(*found);
+        return true;
+    }
+
+    bool propagate_group(instruction_ref source, const std::vector<const padding_use*>& uses)
     {
         auto merged = meet_group(uses);
         if(not merged.has_value())
-        {
-            for(const auto* use : uses)
-            {
-                set_variant(source, *use);
-                if(not valid)
-                    return;
-            }
-            return;
-        }
+            return all_of(uses, [&](const auto* use) { return set_variant(*use); });
 
         const auto* plan = plans->find(source);
         if(plan == nullptr or not plan->info.propagate_padding)
-        {
-            reject();
-            return;
-        }
+            return false;
         auto inputs = plan->info.propagate_padding(source, *merged);
         if(not inputs.has_value())
-        {
-            reject();
-            return;
-        }
+            return false;
         for(const auto& input : *inputs)
         {
             if(input.input >= source->inputs().size())
-            {
-                reject();
-                return;
-            }
+                return false;
             add_propagated({source, input});
         }
+        return true;
     }
 
-    void propagate_internal()
+    bool propagate_internal()
     {
         std::unordered_map<instruction_ref, std::size_t> remaining_consumers;
         for(const auto* plan : ops)
@@ -1215,7 +1132,7 @@ struct padding_resolution
             return remaining_consumers.at(plan->info.ins) == 0;
         });
         std::size_t processed = 0;
-        while(not ready.empty() and valid)
+        while(not ready.empty())
         {
             auto next =
                 std::max_element(ready.begin(), ready.end(), [](const auto* x, const auto* y) {
@@ -1227,13 +1144,17 @@ struct padding_resolution
             auto found = propagated.find(plan->info.ins);
             if(found != propagated.end())
             {
-                auto representatives = find_axis_representatives(found->second);
+                // Propagating a group inserts into the map, which invalidates the iterator but
+                // not this reference.
+                const auto& uses = found->second;
+                auto representatives =
+                    find_representatives(uses, std::mem_fn(&padding_use::same_axis));
                 for(const auto* representative : representatives)
                 {
-                    propagate_group(plan->info.ins,
-                                    find_axis_group(found->second, *representative));
-                    if(not valid)
-                        return;
+                    if(not propagate_group(
+                           plan->info.ins,
+                           find_group(uses, *representative, std::mem_fn(&padding_use::same_axis))))
+                        return false;
                 }
             }
             for(auto source : plan->info.ins->inputs())
@@ -1241,85 +1162,68 @@ struct padding_resolution
                 if(not contains(included, source))
                     continue;
                 auto& count = remaining_consumers.at(source);
+                assert(count > 0);
                 count--;
                 if(count == 0)
                     ready.push_back(&plans->at(source));
             }
         }
-        if(processed != ops.size())
-            reject();
+        return processed == ops.size();
     }
 
-    void resolve_boundaries()
+    bool resolve_boundaries()
     {
         for(const auto& [source, uses] : propagated)
         {
             if(contains(included, source))
                 continue;
-            auto representatives = find_input_representatives(uses);
+            auto representatives =
+                find_representatives(uses, std::mem_fn(&padding_use::same_input));
             for(const auto* representative : representatives)
             {
-                auto group = find_input_group(uses, *representative);
+                auto group =
+                    find_group(uses, *representative, std::mem_fn(&padding_use::same_input));
                 std::optional<std::set<fill_kind>> fills;
                 std::vector<std::size_t> repad_axes;
                 for(const auto* use : group)
                 {
                     const auto* consumer = plans->find(use->consumer);
                     if(consumer == nullptr)
-                    {
-                        reject();
-                        return;
-                    }
-                    auto boundary = resolve_boundary_requirement(consumer, use->propagated);
+                        return false;
+                    auto boundary = resolve_boundary_requirement(*consumer, use->propagated);
                     if(not boundary.has_value())
-                    {
-                        reject();
-                        return;
-                    }
+                        return false;
                     fills = fills.has_value()
                                 ? intersect_fills(*fills, boundary->requirement.fills)
                                 : std::optional<std::set<fill_kind>>{boundary->requirement.fills};
                     if(not fills.has_value())
-                    {
-                        reject();
-                        return;
-                    }
+                        return false;
                     if(not contains(repad_axes, boundary->requirement.axis))
                         repad_axes.push_back(boundary->requirement.axis);
                 }
-                auto fill = choose_fill(*fills);
-                if(not fill.has_value())
-                {
-                    reject();
-                    return;
-                }
-                auto& resolved = resolved_inputs
-                                     .try_emplace(representative->consumer,
-                                                  std::vector<resolved_input_padding_plan>(
-                                                      representative->consumer->inputs().size()))
-                                     .first->second.at(representative->propagated.input);
-                resolved.fill  = fill;
+                assert(fills.has_value());
+                auto& resolved      = resolved_input(*representative);
+                resolved.fill       = choose_fill(*fills);
                 resolved.repad_axes = std::move(repad_axes);
             }
         }
+        return true;
     }
 
-    void resolve()
+    bool resolve()
     {
+        assert(plans != nullptr);
         std::transform(ops.begin(),
                        ops.end(),
                        std::inserter(included, included.end()),
                        [](const auto* plan) { return plan->info.ins; });
-        collect_internal_requirements();
-        if(not valid)
-            return;
+        if(not collect_internal_requirements())
+            return false;
         resolved_inputs.clear();
         propagated.clear();
         for(const auto& requirement : requirements)
             add_propagated(requirement);
-        propagate_internal();
-        if(valid)
-            resolve_boundaries();
+        return propagate_internal() and resolve_boundaries();
     }
 };
 
@@ -1386,9 +1290,8 @@ struct block_plan
                 const auto& operand = info.operands.at(index);
                 if(contains(included, source))
                 {
-                    // Unpadded internal edges from symbolic producers would retain a logical
-                    // slice inside the clone. Contracted/static producer outputs have no such
-                    // slice and can be consumed directly.
+                    // An unpadded edge from a producer with symbolic output axes would need a
+                    // slice to its runtime extent inside the clone, so the block is rejected.
                     const auto& source_info  = plans.at(source).info;
                     bool keeps_logical_slice = source->get_shape().type() != shape::tuple_type and
                                                not source_info.output_symbolic_axes.empty() and
@@ -1427,8 +1330,7 @@ struct block_plan
             return std::nullopt;
         padding_resolution resolution{
             .plans = &plans, .ops = ops, .requirements = padding_requirements};
-        resolution.resolve();
-        if(not resolution.valid)
+        if(not resolution.resolve())
             return std::nullopt;
         auto result                 = *this;
         result.padding_requirements = std::move(resolution.requirements);
@@ -1452,10 +1354,14 @@ struct block_plan
         result.ops.insert(result.ops.end(), source.ops.begin(), source.ops.end());
         result.roots                = std::move(*merged_roots);
         result.padding_requirements = padding_requirements;
-        for(const auto& requirement : source.padding_requirements)
-            if(none_of(result.padding_requirements,
-                       [&](const auto& existing) { return existing.same_as(requirement); }))
-                result.padding_requirements.push_back(requirement);
+        std::copy_if(source.padding_requirements.begin(),
+                     source.padding_requirements.end(),
+                     std::back_inserter(result.padding_requirements),
+                     [&](const auto& requirement) {
+                         return none_of(result.padding_requirements, [&](const auto& existing) {
+                             return existing.same_as(requirement);
+                         });
+                     });
         return result.resolved(plans, assignment);
     }
 
@@ -2482,8 +2388,8 @@ struct clone_context
             clone = freezer(*clone_module,
                             source,
                             args,
-                            freezer_context{.values                 = freeze,
-                                            .runtime_extent_sources = runtime_extent_sources});
+                            freezer_context{.values                 = *freeze,
+                                            .runtime_extent_sources = *runtime_extent_sources});
         else
         {
             clone = clone_module->add_instruction(
@@ -2573,6 +2479,15 @@ struct block_frame
         return static_cast<std::size_t>(std::distance(inputs.begin(), found));
     }
 
+    void add_extent_source(instruction_ref source)
+    {
+        sliced_value input{{}, source, {}};
+        add_input(input);
+        auto index = input_index(input);
+        if(not contains(extent_sources, index))
+            extent_sources.push_back(index);
+    }
+
     void add_required_output(const symbolic_op_plans& plans, sliced_value output)
     {
         if(output.slice_axes.empty())
@@ -2617,11 +2532,7 @@ struct block_frame
         {
             if(not contains(root_sources, root->root))
                 MIGRAPHX_THROW("SPLIT_SYM_DIM: no parameter resolves block root " + root->name);
-            sliced_value input{{}, root_sources.at(root->root), {}};
-            add_input(input);
-            auto index = input_index(input);
-            if(not contains(extent_sources, index))
-                extent_sources.push_back(index);
+            add_extent_source(root_sources.at(root->root));
         }
     }
 
@@ -2653,11 +2564,7 @@ struct block_frame
             if(not contains(root_sources, root))
                 MIGRAPHX_THROW("SPLIT_SYM_DIM: no parameter resolves freezer extent root " +
                                root.to_string());
-            sliced_value input{{}, root_sources.at(root), {}};
-            add_input(input);
-            auto index = input_index(input);
-            if(not contains(extent_sources, index))
-                extent_sources.push_back(index);
+            add_extent_source(root_sources.at(root));
         }
     }
 

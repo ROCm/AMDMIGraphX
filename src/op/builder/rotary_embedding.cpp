@@ -29,6 +29,7 @@
 #include <migraphx/op/builder/insert.hpp>
 #include <migraphx/runtime_shape.hpp>
 
+#include <cassert>
 #include <numeric>
 
 namespace migraphx {
@@ -63,6 +64,19 @@ struct rotary_embedding : op_builder<rotary_embedding>
         return pack(f(self.interleaved, "interleaved"));
     }
 
+    static void validate_cache(instruction_ref cache,
+                               bool symbolic,
+                               std::size_t half_head,
+                               const std::string& name)
+    {
+        const auto& cache_shape = cache->get_shape();
+        if(cache_shape.ndim() == 0 or (symbolic and cache_shape.ndim() != 2) or
+           fixed_dimension(
+               cache_shape, cache_shape.ndim() - 1, "rotary_embedding", name + " width") !=
+               half_head)
+            MIGRAPHX_THROW("rotary_embedding: " + name + " last dimension must equal head_size/2");
+    }
+
     // {input, pos_ids, cos_cache, sin_cache} — raw caches, builder gathers internally
     std::vector<instruction_ref>
     insert(module& m, instruction_ref ins, const std::vector<instruction_ref>& args) const
@@ -91,17 +105,8 @@ struct rotary_embedding : op_builder<rotary_embedding>
         if(head_size % 2 != 0)
             MIGRAPHX_THROW("rotary_embedding: head_size must be even");
         const auto half_head = head_size / 2;
-        auto validate_cache  = [&](instruction_ref cache, const std::string& name) {
-            const auto& cache_shape = cache->get_shape();
-            if(cache_shape.ndim() == 0 or (symbolic and cache_shape.ndim() != 2) or
-               fixed_dimension(
-                   cache_shape, cache_shape.ndim() - 1, "rotary_embedding", name + " width") !=
-                   half_head)
-                MIGRAPHX_THROW("rotary_embedding: " + name +
-                               " last dimension must equal head_size/2");
-        };
-        validate_cache(cos_cache, "cos_cache");
-        validate_cache(sin_cache, "sin_cache");
+        validate_cache(cos_cache, symbolic, half_head, "cos_cache");
+        validate_cache(sin_cache, symbolic, half_head, "sin_cache");
 
         gather_context result;
         result.symbolic   = symbolic;
@@ -159,6 +164,17 @@ struct rotary_embedding : op_builder<rotary_embedding>
         return insert_symbolic_reshape(m, ins, input, dims, shape_sources);
     }
 
+    static instruction_ref insert_doubled_values(module& m,
+                                                 instruction_ref ins,
+                                                 instruction_ref values,
+                                                 const std::vector<shape::dynamic_dimension>& dims,
+                                                 instruction_ref shape_source)
+    {
+        values = m.insert_instruction(ins, make_op("unsqueeze", {{"axes", {3}}}), values);
+        values = m.insert_instruction(ins, make_op("concat", {{"axis", 3}}), values, values);
+        return insert_symbolic_reshape(m, ins, values, dims, {shape_source});
+    }
+
     static instruction_ref build_gather_indices(module& m,
                                                 instruction_ref ins,
                                                 instruction_ref pos_ids,
@@ -178,6 +194,7 @@ struct rotary_embedding : op_builder<rotary_embedding>
                                   {pos_ids});
         }
 
+        assert(not context.symbolic);
         instruction_ref pos;
         if(pos_ids->get_shape().elements() == 1 and context.batch > 1)
         {
@@ -229,14 +246,8 @@ struct rotary_embedding : op_builder<rotary_embedding>
                 context.input_dims.at(0),
                 context.input_dims.at(2),
                 shape::dynamic_dimension{sym::lit(context.head_size)}};
-            auto double_values = [&](instruction_ref values) {
-                values = m.insert_instruction(ins, make_op("unsqueeze", {{"axes", {3}}}), values);
-                values =
-                    m.insert_instruction(ins, make_op("concat", {{"axis", 3}}), values, values);
-                return insert_symbolic_reshape(m, ins, values, doubled_dims, {in});
-            };
-            cos = double_values(cos);
-            sin = double_values(sin);
+            cos = insert_doubled_values(m, ins, cos, doubled_dims, in);
+            sin = insert_doubled_values(m, ins, sin, doubled_dims, in);
         }
         else
         {

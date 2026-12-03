@@ -55,6 +55,7 @@ bool is_symbolic_broadcast(const operation& op, std::size_t ninputs)
 std::optional<std::vector<input_padding_requirement>>
 propagate_padding(instruction_ref ins, const padding_requirement& requirement)
 {
+    assert(not ins->inputs().empty());
     const auto& input_shape  = ins->inputs().front()->get_shape();
     const auto& output_shape = ins->get_shape();
     if(input_shape.ndim() > output_shape.ndim())
@@ -105,7 +106,7 @@ struct analyze_broadcast : analyzer<analyze_broadcast>
         auto output_dims = symbolic_broadcast_dims(op);
         std::vector<std::size_t> lens(output_dims.size());
         std::transform(output_dims.begin(), output_dims.end(), lens.begin(), [&](const auto& d) {
-            return d.sym_expr.eval_uint(*context.values);
+            return d.sym_expr.eval_uint(context.values);
         });
         if(op.name() == "broadcast")
         {

@@ -51,7 +51,7 @@ struct analyze_get_tuple_elem : analyzer<analyze_get_tuple_elem>
         const auto& s = source->get_shape();
         if(s.symbolic())
             instruction::replace(
-                result, result->get_operator(), s.to_static(*context.values), result->inputs());
+                result, result->get_operator(), s.to_static(context.values), result->inputs());
         return result;
     }
 };

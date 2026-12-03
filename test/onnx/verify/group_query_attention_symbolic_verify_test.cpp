@@ -33,7 +33,8 @@ namespace {
 std::vector<std::vector<float>> run_gqa(const std::string& model,
                                         const migraphx::shape& qkv_shape,
                                         std::vector<float> qkv_data,
-                                        bool symbolic)
+                                        bool symbolic,
+                                        int seqlens_k = 8)
 {
     migraphx::program p;
     if(symbolic)
@@ -47,7 +48,9 @@ std::vector<std::vector<float>> run_gqa(const std::string& model,
     }
     else
     {
-        p = read_onnx(model);
+        migraphx::onnx_options options;
+        options.map_input_dims["qkv"] = qkv_shape.lens();
+        p                             = read_onnx(model, options);
     }
     p.compile(migraphx::make_target("ref"));
 
@@ -60,7 +63,7 @@ std::vector<std::vector<float>> run_gqa(const std::string& model,
     });
     auto value_cache_data = key_cache_data;
     migraphx::shape seqlens_shape{migraphx::shape::int32_type, {1, 1}};
-    std::vector<int> seqlens_data = {8};
+    std::vector<int> seqlens_data = {seqlens_k};
 
     migraphx::literal qkv{qkv_shape, qkv_data};
     migraphx::literal key_cache{cache_shape, key_cache_data};
@@ -75,11 +78,7 @@ std::vector<std::vector<float>> run_gqa(const std::string& model,
 
     std::vector<std::vector<float>> result;
     for(const auto& output : p.eval(parameters))
-    {
-        std::vector<float> values;
-        output.visit([&](auto data) { values.assign(data.begin(), data.end()); });
-        result.push_back(std::move(values));
-    }
+        result.push_back(output.to_vector<float>());
     return result;
 }
 
@@ -110,4 +109,23 @@ TEST_CASE(group_query_attention_symbolic_rotary_local_window_verify)
                         migraphx::shape{migraphx::shape::half_type, {1, 1, 96}});
     verify_symbolic_gqa("group_query_attention_prefill_local_test.onnx",
                         migraphx::shape{migraphx::shape::half_type, {1, 8, 96}});
+}
+
+TEST_CASE(group_query_attention_symbolic_interior_prompt_verify)
+{
+    migraphx::shape qkv_shape{migraphx::shape::half_type, {1, 3, 96}};
+    std::vector<float> qkv_data(qkv_shape.elements());
+    std::generate(qkv_data.begin(), qkv_data.end(), [i = 0]() mutable {
+        return static_cast<float>((i++ % 23) - 11) / 8.0f;
+    });
+    auto static_results =
+        run_gqa("group_query_attention_prefill_local_test.onnx", qkv_shape, qkv_data, false, 2);
+    auto symbolic_results =
+        run_gqa("group_query_attention_prefill_local_test.onnx", qkv_shape, qkv_data, true, 2);
+    EXPECT(not static_results.empty());
+    EXPECT(not symbolic_results.empty());
+    if(static_results.empty() or symbolic_results.empty())
+        return;
+    // Specialization may write masked cache-tail rows, so compare the active attention output.
+    EXPECT(migraphx::verify::verify_rms_range(static_results.front(), symbolic_results.front()));
 }

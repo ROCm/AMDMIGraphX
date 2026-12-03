@@ -421,14 +421,15 @@ static shape::dynamic_dimension dim_param_bounds(const onnx_parser& parser,
 // constraint is inherited by unspecified occurrences; any other explicit constraint must match it
 // exactly. If none is supplied, all occurrences use the default.
 static std::unordered_map<std::string, shape::dynamic_dimension>
-resolve_repeated_dim_params(const onnx_parser& parser, const onnx::GraphProto& graph)
+resolve_repeated_dim_params(const onnx_parser& parser,
+                            const onnx::GraphProto& graph,
+                            const std::unordered_map<std::string, instruction_ref>& initializers)
 {
     std::unordered_map<std::string, std::size_t> occurrences;
     std::unordered_map<std::string, shape::dynamic_dimension> constraints;
     for(const auto& input : graph.input())
     {
-        if(any_of(graph.initializer(),
-                  [&](const auto& initializer) { return initializer.name() == input.name(); }))
+        if(contains(initializers, input.name()))
             continue;
         const auto& model_dims = input.type().tensor_type().shape().dim();
         for(std::size_t axis = 0; axis < model_dims.size(); ++axis)
@@ -488,7 +489,7 @@ parse_inputs(onnx_parser& parser,
              std::unordered_map<std::string, instruction_ref> mod_insts)
 {
     const auto resolved_dim_params =
-        parser.use_symbolic_shapes ? resolve_repeated_dim_params(parser, graph)
+        parser.use_symbolic_shapes ? resolve_repeated_dim_params(parser, graph, mod_insts)
                                    : std::unordered_map<std::string, shape::dynamic_dimension>{};
     for(auto&& input : graph.input())
     {
@@ -1183,20 +1184,8 @@ map_dyn_dim(onnx_parser& parser,
     return resolve_default_dim(parser, name, axis);
 }
 
-shape onnx_parser::parse_param_shape(const onnx::TypeProto& t, const std::string& name)
-{
-    return parse_param_shape(t, name, {}, {});
-}
-
 // Resolve an input's dims; a map_dyn_input_dims override (if any) supplies bounds while
 // the model supplies the symbol name.
-shape onnx_parser::parse_param_shape(const onnx::TypeProto& t,
-                                     const std::string& name,
-                                     const std::vector<shape::dynamic_dimension>& override_dims)
-{
-    return parse_param_shape(t, name, override_dims, {});
-}
-
 shape onnx_parser::parse_param_shape(
     const onnx::TypeProto& t,
     const std::string& name,

@@ -24,6 +24,7 @@
 #include <migraphx/onnx/op_parser.hpp>
 #include <migraphx/onnx/reshape_helpers.hpp>
 #include <migraphx/ranges.hpp>
+#include <migraphx/runtime_shape.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/op/builder/insert.hpp>

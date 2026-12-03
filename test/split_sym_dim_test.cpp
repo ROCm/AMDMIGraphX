@@ -67,6 +67,22 @@ bool matches_expected(migraphx::program& actual, migraphx::program expected)
     return actual.sort() == expected.sort();
 }
 
+migraphx::program make_concat_past_present_program(const dd& sequence,
+                                                   const migraphx::shape& cache_shape)
+{
+    migraphx::program p;
+    auto& m      = *p.get_main_module();
+    auto present = m.add_parameter("present",
+                                   migraphx::shape{migraphx::shape::float_type,
+                                                   {dd{lit(1)}, dd{lit(2)}, sequence, dd{lit(4)}}});
+    auto seqlens = m.add_parameter("seqlens", {migraphx::shape::int32_type, {1}});
+    auto past    = m.add_parameter("past", cache_shape);
+    auto output  = m.add_instruction(
+        migraphx::make_op("concat_past_present", {{"kv_num_heads", 2}}), present, seqlens, past);
+    m.add_return({output});
+    return p;
+}
+
 migraphx::instruction_ref add_expected_clone_extent(migraphx::module& m,
                                                     const se& expression,
                                                     const se& root,
@@ -3246,7 +3262,7 @@ TEST_CASE(split_sym_dim_concat_past_present_is_noop)
     EXPECT(matches_expected(p, expected));
 }
 
-TEST_CASE(split_sym_dim_concat_past_present_static_cache_is_noop)
+TEST_CASE(split_sym_dim_concat_past_present_static_cache)
 {
     auto n = var("n", {1, 4}, {2});
     migraphx::program p;
@@ -3260,7 +3276,80 @@ TEST_CASE(split_sym_dim_concat_past_present_static_cache_is_noop)
         migraphx::make_op("concat_past_present", {{"kv_num_heads", 2}}), present, seqlens, past);
     m.add_return({output});
 
+    run_pass(p);
+
+    migraphx::program expected;
+    std::vector<clone_spec> clones = {{1, 1}, {2, 2}, {3, 4}};
+    auto modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+        auto clone_n = var("n", {clone.min, clone.max});
+        auto present =
+            sm.add_parameter("present",
+                             migraphx::shape{migraphx::shape::float_type,
+                                             {dd{lit(1)}, dd{lit(2)}, dd{clone_n}, dd{lit(4)}}});
+        auto seqlens = sm.add_parameter("seqlens", {migraphx::shape::int32_type, {1}});
+        auto past    = sm.add_parameter("past", {migraphx::shape::float_type, {1, 2, 4, 4}});
+        present = sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), present);
+        auto output =
+            sm.add_instruction(migraphx::make_op("concat_past_present", {{"kv_num_heads", 2}}),
+                               present,
+                               seqlens,
+                               past);
+        sm.add_return({output});
+    });
+
+    auto& expected_main   = *expected.get_main_module();
+    auto expected_present = expected_main.add_parameter(
+        "present",
+        migraphx::shape{migraphx::shape::float_type, {dd{lit(1)}, dd{lit(2)}, dd{n}, dd{lit(4)}}});
+    auto expected_seqlens =
+        expected_main.add_parameter("seqlens", {migraphx::shape::int32_type, {1}});
+    auto expected_past =
+        expected_main.add_parameter("past", {migraphx::shape::float_type, {1, 2, 4, 4}});
+    auto select = expected_main.add_instruction(
+        migraphx::make_op("select_module",
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                                migraphx::shape{migraphx::shape::float_type, {1, 2, 4, 4}}}})}}),
+        std::vector<migraphx::instruction_ref>{expected_past, expected_present, expected_seqlens},
+        modules);
+    auto expected_output =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
+    expected_main.add_return({expected_output});
+
+    EXPECT(matches_expected(p, expected));
+}
+
+TEST_CASE(split_sym_dim_concat_past_present_rejects_compound_sequence)
+{
+    auto n = var("n", {0, 3}, {1});
+    auto p = make_concat_past_present_program(
+        dd{n + lit(1)}, migraphx::shape{migraphx::shape::float_type, {1, 2, 4, 4}});
     auto expected = p;
+
+    run_pass(p);
+
+    EXPECT(matches_expected(p, expected));
+}
+
+TEST_CASE(split_sym_dim_concat_past_present_rejects_zero_sequence)
+{
+    auto n = var("n", {0, 4}, {2});
+    auto p = make_concat_past_present_program(
+        dd{n}, migraphx::shape{migraphx::shape::float_type, {1, 2, 4, 4}});
+    auto expected = p;
+
+    run_pass(p);
+
+    EXPECT(matches_expected(p, expected));
+}
+
+TEST_CASE(split_sym_dim_concat_past_present_rejects_insufficient_cache)
+{
+    auto n = var("n", {1, 8}, {4});
+    auto p = make_concat_past_present_program(
+        dd{n}, migraphx::shape{migraphx::shape::float_type, {1, 2, 4, 4}});
+    auto expected = p;
+
     run_pass(p);
 
     EXPECT(matches_expected(p, expected));

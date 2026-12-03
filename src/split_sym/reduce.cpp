@@ -92,11 +92,9 @@ struct analyze_reduce : analyzer<analyze_reduce>
     static std::optional<std::vector<input_padding_requirement>>
     propagate_padding(instruction_ref ins, const padding_requirement& requirement)
     {
-        if(ins->inputs().size() != 1)
-            return std::nullopt;
+        assert(ins->inputs().size() == 1);
         auto identity = reduce_identity(ins->name());
-        if(not identity.has_value())
-            return std::nullopt;
+        assert(identity.has_value());
         const bool preserves_requirement =
             (requirement.semantics == padding_semantics::exact and
              contains(requirement.fills, *identity)) or

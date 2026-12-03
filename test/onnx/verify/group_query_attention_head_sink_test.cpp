@@ -75,12 +75,7 @@ TEST_CASE(group_query_attention_head_sink_decode_test)
     pp["past_key_values_value"] = past_key_values_value.get_argument();
     pp["seqlens_k"]             = seqlens_k.get_argument();
 
-    auto evaluate = [&](migraphx::program& p) {
-        auto result = p.eval(pp).front();
-        std::vector<float> output;
-        result.visit([&](auto values) { output.assign(values.begin(), values.end()); });
-        return output;
-    };
+    auto evaluate = [&](migraphx::program& p) { return p.eval(pp).front().to_vector<float>(); };
     auto result_vector          = evaluate(static_program);
     auto symbolic_result_vector = evaluate(symbolic_program);
 

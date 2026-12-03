@@ -24,6 +24,7 @@
 #include <migraphx/onnx/op_parser.hpp>
 #include <migraphx/onnx/reshape_helpers.hpp>
 #include <migraphx/ranges.hpp>
+#include <migraphx/runtime_shape.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/float_equal.hpp>
@@ -42,25 +43,10 @@ struct parse_group_query_attention : op_parser<parse_group_query_attention>
 {
     std::vector<op_desc> operators() const { return {{"GroupQueryAttention"}}; }
 
-    static void append_shape_source(std::vector<instruction_ref>& sources, instruction_ref source)
-    {
-        if(std::find(sources.begin(), sources.end(), source) == sources.end())
-            sources.push_back(source);
-    }
-
     static std::optional<std::vector<std::size_t>>
     fixed_lens(const std::vector<shape::dynamic_dimension>& dims)
     {
-        std::vector<std::size_t> result;
-        result.reserve(dims.size());
-        for(const auto& dim : dims)
-        {
-            auto value = sym::fixed_value(dim.sym_expr);
-            if(not value.has_value())
-                return std::nullopt;
-            result.push_back(sym::to<std::size_t>(*value));
-        }
-        return result;
+        return sym::fixed_values<std::size_t>(shape{shape::int64_type, dims}.sym_dims());
     }
 
     static instruction_ref add_reshape(const onnx_parser::node_info& info,
@@ -84,15 +70,7 @@ struct parse_group_query_attention : op_parser<parse_group_query_attention>
         if(lens.has_value() and not input->get_shape().dynamic())
             return info.add_instruction(make_op("multibroadcast", {{"out_lens", *lens}}), input);
 
-        std::vector<instruction_ref> preferred_sources = {input};
-        for(auto source : extra_shape_sources)
-            append_shape_source(preferred_sources, source);
-        std::vector<sym::expr> expressions;
-        std::transform(dims.begin(),
-                       dims.end(),
-                       std::back_inserter(expressions),
-                       [](const auto& dim) { return dim.sym_expr; });
-        auto shape_sources = find_expression_sources(*info.mod, preferred_sources, expressions);
+        auto shape_sources = find_runtime_shape_sources(info, input, dims, extra_shape_sources);
         std::optional<instruction_ref> output;
         if(shape_sources.has_value())
             output = migraphx::try_add_runtime_allocation(
@@ -106,6 +84,14 @@ struct parse_group_query_attention : op_parser<parse_group_query_attention>
     static bool has_input(const std::vector<instruction_ref>& args, std::size_t index)
     {
         return args.size() > index and not args.at(index)->is_undefined();
+    }
+
+    static instruction_ref
+    add_greater_mask(const onnx_parser::node_info& info, instruction_ref x, instruction_ref y)
+    {
+        auto result = info.add_instruction(make_op("greater"), x, y);
+        return info.add_instruction(make_op("convert", {{"target_type", shape::bool_type}}),
+                                    result);
     }
 
     static instruction_ref insert_rotary(module& m,
@@ -152,10 +138,8 @@ struct parse_group_query_attention : op_parser<parse_group_query_attention>
         past_length = add_reshape(info, past_length, past_length_dims, {q});
         past_length = add_multibroadcast(info, past_length, position_dims, {q});
 
-        auto is_prompt = info.add_instruction(make_op("greater"), sequence_length, one);
-        is_prompt = info.add_instruction(make_op("convert", {{"target_type", shape::bool_type}}),
-                                         is_prompt);
-        is_prompt = add_multibroadcast(info, is_prompt, position_dims, {q});
+        auto is_prompt = add_greater_mask(info, sequence_length, one);
+        is_prompt      = add_multibroadcast(info, is_prompt, position_dims, {q});
         return info.add_instruction(make_op("where"), is_prompt, sequence_range, past_length);
     }
 
@@ -237,9 +221,7 @@ struct parse_group_query_attention : op_parser<parse_group_query_attention>
             mask_comp = add_reshape(info, past_length, past_length_dims);
             mask_comp = add_multibroadcast(info, mask_comp, attention_dims, {logits});
 
-            auto is_prompt = info.add_instruction(make_op("greater"), sequence_length, one);
-            is_prompt      = info.add_instruction(
-                make_op("convert", {{"target_type", shape::bool_type}}), is_prompt);
+            auto is_prompt = add_greater_mask(info, sequence_length, one);
             instruction_ref positions;
             if(query_positions.has_value())
             {
@@ -257,10 +239,8 @@ struct parse_group_query_attention : op_parser<parse_group_query_attention>
                 positions =
                     info.add_instruction(make_op("where"), is_prompt_b, sequence_range, mask_comp);
             }
-            auto causal_mask = info.add_instruction(make_op("greater"), range, positions);
-            causal_mask      = info.add_instruction(
-                make_op("convert", {{"target_type", shape::bool_type}}), causal_mask);
-            logits = info.add_instruction(make_op("where"), causal_mask, ninf, logits);
+            auto causal_mask = add_greater_mask(info, range, positions);
+            logits           = info.add_instruction(make_op("where"), causal_mask, ninf, logits);
 
             if(local_window_size > 0)
             {
@@ -272,9 +252,7 @@ struct parse_group_query_attention : op_parser<parse_group_query_attention>
                     info.add_instruction(make_op("where"), is_prompt, prompt_offset, decode_offset);
                 window_offset = add_multibroadcast(info, window_offset, attention_dims, {logits});
                 auto window_comp = info.add_instruction(make_op("add"), positions, window_offset);
-                auto window_mask = info.add_instruction(make_op("greater"), window_comp, range);
-                window_mask      = info.add_instruction(
-                    make_op("convert", {{"target_type", shape::bool_type}}), window_mask);
+                auto window_mask = add_greater_mask(info, window_comp, range);
                 logits = info.add_instruction(make_op("where"), window_mask, ninf, logits);
             }
         }
@@ -292,9 +270,7 @@ struct parse_group_query_attention : op_parser<parse_group_query_attention>
                     shape::dynamic_dimension{sym::lit(1)}};
                 sequence_range = add_reshape(info, sequence_range, sequence_range_dims);
                 sequence_range = add_multibroadcast(info, sequence_range, attention_dims, {logits});
-                auto causal_mask = info.add_instruction(make_op("greater"), range, sequence_range);
-                causal_mask      = info.add_instruction(
-                    make_op("convert", {{"target_type", shape::bool_type}}), causal_mask);
+                auto causal_mask = add_greater_mask(info, range, sequence_range);
                 logits = info.add_instruction(make_op("where"), causal_mask, ninf, logits);
             }
 
@@ -315,16 +291,12 @@ struct parse_group_query_attention : op_parser<parse_group_query_attention>
                 window_offset    = add_multibroadcast(info, window_offset, attention_dims);
                 auto window_comp = info.add_instruction(
                     make_op("add"), is_prompt ? sequence_range : mask_comp, window_offset);
-                auto window_mask = info.add_instruction(make_op("greater"), window_comp, range);
-                window_mask      = info.add_instruction(
-                    make_op("convert", {{"target_type", shape::bool_type}}), window_mask);
+                auto window_mask = add_greater_mask(info, window_comp, range);
                 logits = info.add_instruction(make_op("where"), window_mask, ninf, logits);
             }
         }
 
-        auto length_mask = info.add_instruction(make_op("greater"), range, mask_comp);
-        length_mask = info.add_instruction(make_op("convert", {{"target_type", shape::bool_type}}),
-                                           length_mask);
+        auto length_mask = add_greater_mask(info, range, mask_comp);
         return info.add_instruction(make_op("where"), length_mask, ninf, logits);
     }
 
@@ -542,22 +514,10 @@ struct parse_group_query_attention : op_parser<parse_group_query_attention>
         auto slk = args.at(5);
         if(slk->get_shape().ndim() == 1)
             slk = info.add_instruction(make_op("unsqueeze", {{"axes", {1}}}), slk);
-        std::vector<instruction_ref> concat_k_inputs{cur_k, slk, k};
-        std::vector<instruction_ref> concat_v_inputs{cur_v, slk, v};
-        if(symbolic)
-        {
-            auto sequence_length =
-                info.add_instruction(make_op("dimensions_of", {{"start", 2}, {"end", 3}}), cur_k);
-            cur_k           = info.add_instruction(make_op("contiguous"), cur_k);
-            cur_v           = info.add_instruction(make_op("contiguous"), cur_v);
-            concat_k_inputs = {cur_k, slk, sequence_length, k};
-            concat_v_inputs = {cur_v, slk, sequence_length, v};
-        }
-
-        k = info.add_instruction(make_op("concat_past_present", {{"kv_num_heads", kv_num_heads}}),
-                                 concat_k_inputs);
-        v = info.add_instruction(make_op("concat_past_present", {{"kv_num_heads", kv_num_heads}}),
-                                 concat_v_inputs);
+        k = info.add_instruction(
+            make_op("concat_past_present", {{"kv_num_heads", kv_num_heads}}), cur_k, slk, k);
+        v = info.add_instruction(
+            make_op("concat_past_present", {{"kv_num_heads", kv_num_heads}}), cur_v, slk, v);
 
         auto k_out = k;
         auto v_out = v;

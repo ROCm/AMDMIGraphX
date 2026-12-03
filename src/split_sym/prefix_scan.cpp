@@ -34,6 +34,7 @@ struct analyze_prefix_scan : analyzer<analyze_prefix_scan>
 
     symbolic_op_info analyze(instruction_ref ins) const
     {
+        assert(ins->inputs().size() == 1);
         const auto& input = ins->inputs().front()->get_shape();
         auto attributes   = ins->get_operator().to_value();
         auto axis         = normalize_axis(attributes.at("axis").to<int64_t>(), input.ndim());

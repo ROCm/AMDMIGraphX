@@ -48,9 +48,8 @@ struct analyze_concat : analyzer<analyze_concat>
             const auto input = inputs.at(index).to_symbolic();
             return is_variable_axis(input.dyn_dims().at(*axis));
         });
-        // Padding a concat input extends it in place. That preserves the unpadded prefix only when
-        // a single variable-length input is last; otherwise padding would separate later inputs
-        // from the data that precedes them.
+        // Padding appends to the end of an input, so the output keeps its unpadded prefix only
+        // when the single variable-length input is last.
         if(variable_input_indices.size() > 1 or
            (variable_input_indices.size() == 1 and
             variable_input_indices.front() + 1 != inputs.size()))

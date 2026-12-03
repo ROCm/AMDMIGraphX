@@ -853,10 +853,7 @@ TEST_CASE(group_query_attention_batched_seqlens_verify_test)
         parameters["seqlens_k"]             = seqlens_k.get_argument();
         std::vector<std::vector<float>> outputs;
         for(const auto& result : p.eval(parameters))
-        {
-            outputs.emplace_back();
-            result.visit([&](auto values) { outputs.back().assign(values.begin(), values.end()); });
-        }
+            outputs.push_back(result.to_vector<float>());
         return outputs;
     };
 
@@ -923,16 +920,13 @@ TEST_CASE(group_query_attention_right_padded_prompt_symbolic_test)
         parameters["qkv"]                   = qkv.get_argument();
         parameters["past_key_values_key"]   = past_key_values_key.get_argument();
         parameters["past_key_values_value"] = past_key_values_value.get_argument();
-        auto result                         = p.eval(parameters).front();
-        std::vector<float> output;
-        result.visit([&](auto values) { output.assign(values.begin(), values.end()); });
-        return output;
+        return p.eval(parameters).front().to_vector<float>();
     };
     auto result_vector        = evaluate(symbolic_program);
     auto static_result_vector = evaluate(static_program);
 
-    // GroupQueryAttention output from ONNX Runtime CPU EP. This is a first prompt with
-    // sequence length 8 and seqlens_k = 4, representing a right-padded four-token prompt.
+    // Gold from the ONNX Runtime CPU EP for a first prompt of sequence length 8 with
+    // seqlens_k = 4: positions 0-4 are valid and 5-7 are right padding.
     std::vector<float> gold = {
         -2.400390625,  -2.30078125,   -2.19921875,   -2.099609375,  -2.0,        -1.900390625,
         -1.80078125,   -1.69921875,   -2.400390625,  -2.30078125,   -2.19921875, -2.099609375,

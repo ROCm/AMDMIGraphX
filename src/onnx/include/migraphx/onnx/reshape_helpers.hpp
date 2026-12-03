@@ -25,12 +25,8 @@
 #define MIGRAPHX_GUARD_ONNX_RESHAPE_HELPERS_HPP
 
 #include <migraphx/onnx/onnx_parser.hpp>
-#include <migraphx/dim_like.hpp>
 #include <migraphx/instruction.hpp>
-#include <migraphx/runtime_shape.hpp>
-#include <migraphx/symbolic_shape_helpers.hpp>
 
-#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -38,45 +34,16 @@ namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
 namespace onnx {
 
-template <class T>
-std::optional<instruction_ref>
-try_add_runtime_reshape(const onnx_parser::node_info& info,
-                        instruction_ref input,
-                        const std::vector<T>& reshape_dims,
-                        const std::vector<instruction_ref>& shape_sources)
-{
-    return migraphx::try_add_runtime_reshape(*info.mod, input, reshape_dims, shape_sources);
-}
+std::optional<std::vector<instruction_ref>>
+find_runtime_shape_sources(const onnx_parser::node_info& info,
+                           instruction_ref input,
+                           const std::vector<shape::dynamic_dimension>& dims,
+                           const std::vector<instruction_ref>& extra_shape_sources = {});
 
-inline instruction_ref
-add_symbolic_reshape(const onnx_parser::node_info& info,
-                     instruction_ref input,
-                     const std::vector<shape::dynamic_dimension>& dims,
-                     const std::vector<instruction_ref>& extra_shape_sources = {})
-{
-    std::vector<instruction_ref> preferred_sources;
-    auto append_source = [&](instruction_ref source) {
-        if(std::find(preferred_sources.begin(), preferred_sources.end(), source) ==
-           preferred_sources.end())
-            preferred_sources.push_back(source);
-    };
-    append_source(input);
-    for(auto source : extra_shape_sources)
-        append_source(source);
-
-    std::vector<sym::expr> expressions;
-    std::transform(dims.begin(), dims.end(), std::back_inserter(expressions), [](const auto& dim) {
-        return dim.sym_expr;
-    });
-    auto shape_sources = find_expression_sources(*info.mod, preferred_sources, expressions);
-    if(not shape_sources.has_value())
-        MIGRAPHX_THROW("Reshape: symbolic dimensions require direct runtime shape sources");
-
-    auto result = migraphx::try_add_runtime_reshape(*info.mod, input, dims, *shape_sources);
-    if(not result.has_value())
-        MIGRAPHX_THROW("Reshape: symbolic dimensions require direct runtime shape sources");
-    return *result;
-}
+instruction_ref add_symbolic_reshape(const onnx_parser::node_info& info,
+                                     instruction_ref input,
+                                     const std::vector<shape::dynamic_dimension>& dims,
+                                     const std::vector<instruction_ref>& extra_shape_sources = {});
 
 } // namespace onnx
 } // namespace MIGRAPHX_INLINE_NS

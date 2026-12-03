@@ -33,10 +33,11 @@ inline namespace MIGRAPHX_INLINE_NS {
 namespace split_sym {
 namespace {
 
-std::optional<std::vector<sym::expr>>
-find_slice_expressions(instruction_ref ins, std::size_t input_index, const std::string& name)
+std::optional<std::vector<sym::expr>> find_slice_expressions(instruction_ref ins,
+                                                             const value& attributes,
+                                                             std::size_t input_index,
+                                                             const std::string& name)
 {
-    auto attributes = ins->get_operator().to_value();
     if(attributes.contains(name))
         return from_value<std::vector<sym::expr>>(attributes.at(name));
     auto value = ins->inputs().at(input_index)->sym_eval();
@@ -52,16 +53,16 @@ struct dyn_slice_bounds
 };
 
 // Prefix bounds remain valid when inputs are padded to a larger specialization target.
-std::optional<dyn_slice_bounds> prefix_stable_dyn_slice_bounds(instruction_ref ins)
+std::optional<dyn_slice_bounds> prefix_stable_dyn_slice_bounds(instruction_ref ins,
+                                                               const value& attributes)
 {
     const auto& inputs = ins->inputs();
     if(inputs.size() != 3)
         return std::nullopt;
-    auto attributes = ins->get_operator().to_value();
     if(not attributes.contains("axes"))
         return std::nullopt;
-    auto starts = find_slice_expressions(ins, 1, "starts");
-    auto ends   = find_slice_expressions(ins, 2, "ends");
+    auto starts = find_slice_expressions(ins, attributes, 1, "starts");
+    auto ends   = find_slice_expressions(ins, attributes, 2, "ends");
     if(not starts.has_value() or not ends.has_value())
         return std::nullopt;
     auto axes = attributes.at("axes").to_vector<int64_t>();
@@ -131,25 +132,25 @@ struct analyze_slice : analyzer<analyze_slice>
             return result;
         }
 
-        auto bounds = prefix_stable_dyn_slice_bounds(ins);
+        auto attributes = op.to_value();
+        auto bounds     = prefix_stable_dyn_slice_bounds(ins, attributes);
         if(not bounds.has_value())
             return symbolic_op_info{ins};
-        auto attributes = op.to_value();
-        auto result     = attributes.contains("starts") and attributes.contains("ends")
-                              ? analyze_axes(ins, {1, 2})
-                              : analyze_axes(ins);
+        auto result = attributes.contains("starts") and attributes.contains("ends")
+                          ? analyze_axes(ins, {1, 2})
+                          : analyze_axes(ins);
         result.force_static_parameters = true;
-        result.freezer = [bounds = std::move(*bounds)](module& m,
-                                                       instruction_ref source,
-                                                       const std::vector<instruction_ref>& args,
-                                                       const freezer_context& context) {
+        result.freezer = [bounds = std::move(*bounds), attributes = std::move(attributes)](
+                             module& m,
+                             instruction_ref /* source */,
+                             const std::vector<instruction_ref>& args,
+                             const freezer_context& context) {
             assert(args.size() == 1 or args.size() == 3);
-            auto attributes = source->get_operator().to_value();
             return m.add_instruction(
                 make_op("slice",
                         {{"axes", attributes.at("axes")},
-                         {"starts", evaluate_slice_expressions(bounds.starts, *context.values)},
-                         {"ends", evaluate_slice_expressions(bounds.ends, *context.values)}}),
+                         {"starts", evaluate_slice_expressions(bounds.starts, context.values)},
+                         {"ends", evaluate_slice_expressions(bounds.ends, context.values)}}),
                 args.front());
         };
         return result;

@@ -190,6 +190,32 @@ TEST_CASE(allocate_with_out_return)
     }));
 }
 
+TEST_CASE(allocate_out_main_many_outputs_names)
+{
+    migraphx::shape s{migraphx::shape::float_type, {5}};
+    migraphx::module m1{"main"};
+    {
+        std::vector<migraphx::instruction_ref> outputs(11);
+        std::generate(outputs.begin(), outputs.end(), [&] {
+            return m1.add_instruction(
+                migraphx::make_op("allocate", {{"shape", migraphx::to_value(s)}}));
+        });
+        m1.add_return(outputs);
+    }
+    run_pass(m1, allocation_with_out_model{});
+
+    migraphx::module m2{"main"};
+    {
+        std::vector<migraphx::instruction_ref> outputs(11);
+        std::size_t i = 0;
+        std::generate(outputs.begin(), outputs.end(), [&] {
+            return m2.add_parameter("main:#output_" + std::to_string(i++), s);
+        });
+        m2.add_return(outputs);
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
 TEST_CASE(allocate_with_out_no_params)
 {
     migraphx::module m;
@@ -512,6 +538,31 @@ TEST_CASE(allocate_out_select_module_dynamic_tuple_views)
     auto p2 = make_program(true);
 
     EXPECT(p1.sort() == p2.sort());
+}
+
+TEST_CASE(allocate_empty_copy_with_out)
+{
+    migraphx::shape empty_shape{migraphx::shape::float_type, {0, 4}};
+    migraphx::shape nonempty_shape{migraphx::shape::float_type, {2, 4}};
+    migraphx::module m;
+    auto empty_input    = m.add_parameter("empty", empty_shape);
+    auto nonempty_input = m.add_parameter("nonempty", nonempty_shape);
+    auto tuple          = m.add_instruction(tuple_op{}, empty_input, nonempty_input);
+    auto empty    = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), tuple);
+    auto nonempty = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), tuple);
+    m.add_return({empty, nonempty});
+
+    run_pass(m, allocation_with_out_model{});
+
+    auto outputs = m.get_returns();
+    EXPECT(outputs.size() == 2);
+    EXPECT(outputs.at(0)->name() == "@param");
+    EXPECT(outputs.at(0)->get_shape() == empty_shape);
+    EXPECT(outputs.at(1)->name() == "test_copy");
+    EXPECT(outputs.at(1)->get_shape() == nonempty_shape);
+    EXPECT(std::none_of(m.begin(), m.end(), [](const auto& ins) {
+        return ins.name() == "test_copy" and ins.get_shape().elements() == 0;
+    }));
 }
 
 TEST_CASE(allocate_out_squeeze)

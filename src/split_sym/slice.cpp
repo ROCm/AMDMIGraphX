@@ -38,6 +38,16 @@ struct dyn_slice_bounds
     std::vector<sym::expr> ends;
 };
 
+// The bound input carries the run-time values of the starts or ends attribute; when it cannot be
+// evaluated symbolically, as for the length output of dyn_concat, the attribute still gives them
+std::vector<sym::expr> slice_bounds(instruction_ref input, const value& attribute)
+{
+    auto bounds = input->sym_eval();
+    if(bounds.empty())
+        return from_value<std::vector<sym::expr>>(attribute);
+    return bounds.get().to_vector();
+}
+
 // Prefix bounds remain valid when inputs are padded to a larger specialization target.
 std::optional<dyn_slice_bounds> prefix_stable_dyn_slice_bounds(instruction_ref ins)
 {
@@ -48,17 +58,8 @@ std::optional<dyn_slice_bounds> prefix_stable_dyn_slice_bounds(instruction_ref i
     if(not attributes.contains("axes"))
         return std::nullopt;
     auto axes = attributes.at("axes").to_vector<int64_t>();
-    // The bound inputs carry the run-time values of the starts and ends attributes; when they
-    // cannot be evaluated symbolically, as for the length output of dyn_concat, the attributes
-    // still give them
-    auto bounds = [&](std::size_t index, const std::string& name) {
-        auto value = inputs.at(index)->sym_eval();
-        if(value.empty())
-            return from_value<std::vector<sym::expr>>(attributes.at(name));
-        return value.get().to_vector();
-    };
-    auto starts = bounds(1, "starts");
-    auto ends   = bounds(2, "ends");
+    auto starts = slice_bounds(inputs.at(1), attributes.at("starts"));
+    auto ends   = slice_bounds(inputs.at(2), attributes.at("ends"));
     if(axes.size() != starts.size() or axes.size() != ends.size())
         return std::nullopt;
 

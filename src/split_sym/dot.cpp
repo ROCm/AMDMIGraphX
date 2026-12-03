@@ -23,6 +23,8 @@
  */
 #include <migraphx/split_sym/analyzer.hpp>
 #include <migraphx/make_op.hpp>
+#include <algorithm>
+#include <iterator>
 #include <string>
 
 namespace migraphx {
@@ -61,10 +63,12 @@ struct analyze_dot : analyzer<analyze_dot>
                                   const std::vector<instruction_ref>& args,
                                   const std::unordered_map<sym::expr, std::size_t>&)
     {
-        auto padded_args = args;
-        for(auto& arg : padded_args)
-            if(arg->get_shape().dynamic())
-                arg = m.add_instruction(make_op("fixed_pad", {{"value", 0.0f}}), arg);
+        std::vector<instruction_ref> padded_args;
+        std::transform(args.begin(), args.end(), std::back_inserter(padded_args), [&](auto arg) {
+            if(not arg->get_shape().dynamic())
+                return arg;
+            return m.add_instruction(make_op("fixed_pad", {{"value", 0.0f}}), arg);
+        });
         return m.add_instruction(source->get_operator(), padded_args);
     }
 };

@@ -1277,6 +1277,15 @@ TEST_CASE(eval_interval_repeated_call)
     EXPECT(e.eval_interval() == interval{0, 120});
 }
 
+TEST_CASE(eval_interval_equal_literals_keep_their_scalar_type)
+{
+    // lit(1) and lit(1.0) compare equal, but their intervals have different scalar types
+    EXPECT(lit(1.0).eval_interval() == interval{1.0, 1.0});
+    EXPECT(lit(1).eval_interval() == interval{1, 1});
+    auto n = var("n", {1, 8});
+    EXPECT((n + 1).eval_interval() == interval{2, 9});
+}
+
 TEST_CASE(eval_interval_pinned_variable_is_not_cached)
 {
     auto n = var("n", {1, 8});

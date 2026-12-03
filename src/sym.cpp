@@ -42,7 +42,6 @@
 #include <iterator>
 #include <functional>
 #include <limits>
-#include <mutex>
 #include <numeric>
 #include <optional>
 #include <unordered_set>
@@ -411,20 +410,12 @@ static std::size_t hash_node(const node_variant& nv)
     return std::visit([](const auto& x) { return hash_value(x); }, nv);
 }
 
-struct interval_cache
-{
-    std::once_flag once;
-    interval value;
-};
-
 struct expr::impl
 {
     node_variant node;
     std::vector<expr> children;
     bool raw_flag           = false;
     std::size_t cached_hash = 0;
-    // The interval with every variable at its own bounds, computed on first use
-    std::shared_ptr<interval_cache> bounds = std::make_shared<interval_cache>();
 };
 
 const expr::impl* expr::get_pimpl() const { return pimpl.get(); }
@@ -1613,24 +1604,35 @@ collect_free_vars(const expr& e, const std::function<std::optional<interval>(con
     return result;
 }
 
+// Cache keyed on the expression node itself rather than on structural equality: two expressions
+// that compare equal can still differ in scalar type (lit(1) == lit(1.0)), and so can their
+// intervals. The key keeps the node alive, so its address cannot be reused while the entry exists.
+struct node_hash
+{
+    std::size_t operator()(const expr& e) const { return std::hash<const void*>{}(e.get_pimpl()); }
+};
+struct node_equal
+{
+    bool operator()(const expr& a, const expr& b) const { return a.get_pimpl() == b.get_pimpl(); }
+};
+using node_interval_cache = std::unordered_map<expr, interval, node_hash, node_equal>;
+
 // `lookup` resolves a (variable) subexpression to its interval, or nullopt to
 // fall back to the node's own constraint / structural recursion. The cache is a
 // per-call memo of interval results, so a subexpression reached through multiple
 // parents (including via the monotone-path reentry) is only computed once within
 // a single evaluation.
-static interval
-eval_interval_impl(const expr& e,
-                   const std::function<std::optional<interval>(const expr&)>& lookup,
-                   std::unordered_map<expr, interval>& cache);
+template <class Cache>
+static interval eval_interval_impl(
+    const expr& e, const std::function<std::optional<interval>(const expr&)>& lookup, Cache& cache);
 
 // For each free variable v, compute d(e)/dv and check its sign over v's range;
 // if every variable has a definite direction the expression is monotone in
 // each one and the extrema are at corners, so two evals give the exact range.
 // Derivative intervals go through eval_interval_impl so they hit the cache too.
-static std::optional<interval>
-try_monotone_interval(const expr& e,
-                      const std::function<std::optional<interval>(const expr&)>& lookup,
-                      std::unordered_map<expr, interval>& cache)
+template <class Cache>
+static std::optional<interval> try_monotone_interval(
+    const expr& e, const std::function<std::optional<interval>(const expr&)>& lookup, Cache& cache)
 {
     if(e.empty())
         return std::nullopt;
@@ -1687,10 +1689,9 @@ try_monotone_interval(const expr& e,
 // The actual cached evaluator. Cache is keyed on the full subexpression and
 // stores the tightened (structural ∩ monotone) interval; the lookup in the
 // replace lambda short-circuits the whole subtree walk for nodes already seen.
-static interval
-eval_interval_impl(const expr& e,
-                   const std::function<std::optional<interval>(const expr&)>& lookup,
-                   std::unordered_map<expr, interval>& cache)
+template <class Cache>
+static interval eval_interval_impl(
+    const expr& e, const std::function<std::optional<interval>(const expr&)>& lookup, Cache& cache)
 {
     return generic_eval<interval>(
         e,
@@ -2009,15 +2010,18 @@ interval expr::eval_interval(const std::unordered_map<expr, interval>& vars) con
             return *v;
         return std::nullopt;
     };
-    auto compute = [&] {
+    if(not vars.empty() or empty())
+    {
         std::unordered_map<expr, interval> cache;
         return eval_interval_impl(*this, lookup, cache);
-    };
-    if(not vars.empty() or pimpl == nullptr)
-        return compute();
-    auto& bounds = *pimpl->bounds;
-    std::call_once(bounds.once, [&] { bounds.value = compute(); });
-    return bounds.value;
+    }
+    // With no pinned variables every entry depends only on its expression, so the cache is reused
+    // across calls. It is dropped when it grows too large.
+    thread_local node_interval_cache bounds;
+    constexpr std::size_t max_cached_intervals = 1 << 16;
+    if(bounds.size() > max_cached_intervals)
+        bounds.clear();
+    return eval_interval_impl(*this, lookup, bounds);
 }
 
 interval expr::eval_interval_default(interval default_bounds) const

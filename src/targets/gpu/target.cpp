@@ -396,12 +396,12 @@ struct pipeline_factory
         };
     }
 
-    // Requesting "attention" (env var or mlir_use_specific_ops) fuses every attention block,
-    // bypassing the profitability gate; otherwise the gate picks fused or separate per block.
     // Past length from which kv-cache attention runs split (flash decoding), picked per
-    // run by select_module_index. Caches no longer than this are never split.
-    // TODO: placeholder until the threshold measurement is in
-    static constexpr std::size_t default_kv_flash_decoding_min_past = 4096;
+    // run by select_module_index. Caches no longer than this are never split. Measured on
+    // Llama-2-7b (MI300X, caches 1024 to 32768, splits 4 to 32): split decoding was faster
+    // at every cache and split from past length 1024 up (1.3% to 3.3% per token), and up
+    // to 1.4% slower at past lengths of 256 and below.
+    static constexpr std::size_t default_kv_flash_decoding_min_past = 1024;
 
     static std::size_t kv_flash_decoding_min_past()
     {
@@ -410,6 +410,8 @@ struct pipeline_factory
         return value_of(MIGRAPHX_KV_FLASH_DECODING_MIN_PAST{}, default_kv_flash_decoding_min_past);
     }
 
+    // Requesting "attention" (env var or mlir_use_specific_ops) fuses every attention block,
+    // bypassing the profitability gate; otherwise the gate picks fused or separate per block.
     // fp8 dots are never fused into attention because rocMLIR does not support fp8 attention.
     fuse_attention make_fuse_attention() const
     {

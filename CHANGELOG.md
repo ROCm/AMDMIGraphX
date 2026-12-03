@@ -42,6 +42,10 @@ Full documentation for MIGraphX is available at
 * Fixed `eliminate_convert` removing nested converts that change the values, a round trip through bool or a truncation from a floating point to an integer type (for example `float -> bool -> float` returned the input instead of 0 or 1) (#5534).
 * Fixed GPU MLIR fusion of a dot or convolution in a branch of an `if` that reads values of the enclosing module, which failed with `gpu::mlir_op: Mismatched dims` because those inputs were dropped (#5547).
 
+### Optimized
+
+* `simplify_qdq` no longer builds a weight-sized copy of every block-quantized scale and zero point just to check them for all zeros. On an 8B INT4 model this removes about 57 s per compile (115 s for a first launch, which compiles twice). INT4 models with asymmetric zero points, such as Phi-3.5-mini, also lose the same cost in `remove_zero_point` (104 s measured on a dev machine).
+
 ## MIGraphX 2.19 for ROCm 10.2.0
 
 ### Added

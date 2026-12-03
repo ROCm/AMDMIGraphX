@@ -88,6 +88,63 @@ TEST_CASE(single_dyn)
     EXPECT(p1 == p2);
 }
 
+TEST_CASE(symbolic_reduce_concrete_output)
+{
+    using migraphx::shape;
+    using dim = shape::dynamic_dimension;
+    const shape symbolic{
+        shape::float_type,
+        {dim{migraphx::sym::var("batch", {1, 3})}, dim{migraphx::sym::var("length", {4, 8})}}};
+    migraphx::program p;
+    auto* rm   = p.create_module("reduce");
+    auto param = rm->add_parameter("x", symbolic);
+    auto sum   = rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), param);
+    rm->add_return({sum});
+    rm->set_bypass();
+
+    auto op = migraphx::make_op("fused_reduce", {{"axes", {1}}});
+    EXPECT(op.compute_shape({symbolic}, {rm}) == sum->get_shape());
+    const shape expected{shape::float_type, {2, 1}};
+    EXPECT(op.compute_shape({shape{shape::float_type, {2, 6}}}, {rm}) == expected);
+    EXPECT(test::throws([&] { (void)op.compute_shape({shape{shape::float_type, {2, 9}}}, {rm}); }));
+}
+
+TEST_CASE(mixed_reduce_outputs)
+{
+    using migraphx::shape;
+    using dim = shape::dynamic_dimension;
+    const shape fixed{shape::float_type, {2, 6}};
+    const shape symbolic{
+        shape::float_type,
+        {dim{migraphx::sym::var("batch", {1, 3})}, dim{migraphx::sym::var("length", {4, 8})}}};
+    const shape fixed_output{shape::float_type, {2, 1}};
+    const shape concrete_input{shape::float_type, {3, 5}};
+    const shape concrete_output{shape::float_type, {3, 1}};
+    const auto op  = migraphx::make_op("fused_reduce", {{"axes", {1}}});
+    const auto sum = migraphx::make_op("reduce_sum", {{"axes", {1}}});
+    for(bool reverse : {false, true})
+    {
+        migraphx::program p;
+        auto* rm       = p.create_module("reduce");
+        auto dynamic_x = rm->add_parameter("y", symbolic);
+        auto fixed_x   = rm->add_parameter("x", fixed);
+        auto fixed_sum = rm->add_instruction(sum, fixed_x);
+        auto dyn_sum   = rm->add_instruction(sum, dynamic_x);
+        if(reverse)
+            rm->add_return({dyn_sum, fixed_sum});
+        else
+            rm->add_return({fixed_sum, dyn_sum});
+        rm->set_bypass();
+
+        const shape expected{reverse ? std::vector<shape>{concrete_output, fixed_output}
+                                     : std::vector<shape>{fixed_output, concrete_output}};
+        const shape original{rm->get_output_shapes()};
+        EXPECT(op.compute_shape({fixed, symbolic}, {rm}) == original);
+        EXPECT(op.compute_shape({fixed, concrete_input}, {rm}) == expected);
+        EXPECT(op.compute_shape({fixed, symbolic}, {rm}) == original);
+    }
+}
+
 TEST_CASE(pointwise_reduce)
 {
     migraphx::shape s{migraphx::shape::float_type, {2, 3}};

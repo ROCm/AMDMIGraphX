@@ -119,16 +119,27 @@ struct fused_reduce
         // Check dimension matches for each input
         if(not equal(names, inputs, [&](const auto& name, const auto& input) {
                auto s = shapes.at(name);
+               // A dynamic reduce keeps a symbolic submodule. At runtime the
+               // tensor is a concrete length inside that range.
+               if(s.dynamic())
+                   return shape::is_compatible_lens(input, s);
                return shape::same_lens(input, s);
            }))
             MIGRAPHX_THROW("Input dimension does not match the submodule.");
+        // A symbolic submodule describes the range. A concrete input selects one
+        // length inside that range, so the output is that static shape.
+        const auto is_dynamic = [](const shape& s) { return s.dynamic(); };
+        if(std::any_of(outputs.begin(), outputs.end(), is_dynamic) and
+           std::none_of(inputs.begin(), inputs.end(), is_dynamic))
+            outputs = sm->compute_shapes(inputs);
         // The indices of a gather in the submodule are not inputs of the
         // reduction, so they dont take part in the dimensions and the layout
         auto tensors = reduce_tensor_args(*sm, inputs);
         check_shapes{tensors, *this, true}.same_ndims();
 
-        // The output layout follows the inputs
-        if(not outputs.front().dynamic())
+        // A mixed tuple still has symbolic outputs with no concrete lengths.
+        // Once all outputs are concrete, their layout follows the inputs.
+        if(std::none_of(outputs.begin(), outputs.end(), is_dynamic))
         {
             auto perm = find_permutation(tensors);
             std::transform(outputs.begin(), outputs.end(), outputs.begin(), [&](const shape& s) {

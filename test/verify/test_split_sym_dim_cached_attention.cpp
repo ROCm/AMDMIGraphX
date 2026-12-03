@@ -99,11 +99,11 @@ struct test_split_sym_dim_cached_attention : verify_program<test_split_sym_dim_c
                                     {dd{lit(1)}, dd{lit(1)}, dd{lit(4)}}};
         migraphx::shape past_shape{migraphx::shape::float_type, {dd{lit(1)}, dd{n}, dd{lit(4)}}};
         migraphx::program p;
-        auto* mm = p.get_main_module();
-        auto h   = mm->add_parameter("h", fixed_shape);
+        auto* mm   = p.get_main_module();
+        auto h     = mm->add_parameter("h", fixed_shape);
         auto first = layer(*mm, h, past_shape, n, 0);
         auto out   = layer(*mm, first, past_shape, n, 1);
-        auto w   = mm->add_literal(
+        auto w     = mm->add_literal(
             migraphx::generate_literal(migraphx::shape{migraphx::shape::float_type, {4, 4}}, 9));
         auto wb =
             mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {1, 4, 4}}}), w);

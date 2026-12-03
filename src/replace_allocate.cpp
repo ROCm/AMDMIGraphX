@@ -81,6 +81,13 @@ std::unordered_map<instruction_ref, std::string> create_output_names(const modul
         }
     }
     // Preserve main module output buffer naming across migraphx versions
+    else if(mod.name() == "main")
+    {
+        for(auto ins : alloc_aliases)
+        {
+            mod_output_names[ins] = mod.name() + ":#output_" + std::to_string(index++);
+        }
+    }
     else
     {
         for(auto ins : alloc_aliases)
@@ -275,6 +282,14 @@ void insert_copy(module& m,
             continue;
         if(ins->get_shape().any_of_dynamic())
             continue;
+        if(ins->get_shape().type() != shape::tuple_type and ins->get_shape().elements() == 0)
+        {
+            auto alloc = m.insert_instruction(
+                std::next(ins),
+                make_op("allocate", migraphx::value{{"shape", to_value(ins->get_shape())}}));
+            m.replace_instruction(ins, alloc);
+            continue;
+        }
         auto aliases = instruction::get_output_alias(ins);
         if(std::any_of(aliases.begin(), aliases.end(), [&](instruction_ref alias) {
                return alias->get_shape() == ins->get_shape();

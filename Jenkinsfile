@@ -437,7 +437,9 @@ pipeline {
                     steps {
                         script {
                             rocmtest(skip_also_requires: ['ONNX Runtime Tests']) {
-                                cmake_build(flags: "-DCMAKE_BUILD_TYPE=release -DGPU_TARGETS='${getgputargets()}'")
+                                // The ONNX Runtime image that installs this package has no libtriton_amd_codegen.so,
+                                // so the package must carry the one rocMLIR dlopens.
+                                cmake_build(flags: "-DCMAKE_BUILD_TYPE=release -DGPU_TARGETS='${getgputargets()}' -DMIGRAPHX_BUNDLE_TRITON_AMD_CODEGEN=ON")
                                 stash includes: 'build/*.deb', name: 'migraphx-package'
                             }
                         }

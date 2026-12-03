@@ -126,27 +126,28 @@ TEST_CASE(test_compute_factor_can_exceed_max_size)
     EXPECT(compute_factor(6, 4) == 6);
 }
 
-// The pointwise of efficientnet-lite4 int8: a transposed int32 input is tiled while the
-// first input is uint8, so the tile must be sized for int32
-static std::vector<migraphx::shape> tile_inputs(migraphx::shape::type_t tiled_type)
-{
-    return {migraphx::shape{migraphx::shape::uint8_type, {196, 112}},
-            migraphx::shape{tiled_type, {196, 112}, {1, 196}},
-            migraphx::shape{migraphx::shape::int8_type, {196, 112}}};
-}
-
 TEST_CASE(test_tile_fits_lds)
 {
     using migraphx::gpu::gen::tile;
-    auto t = tile::elements(tile_inputs(migraphx::shape::uint8_type), 1);
+    std::vector<migraphx::shape> inputs = {
+        migraphx::shape{migraphx::shape::uint8_type, {196, 112}},
+        migraphx::shape{migraphx::shape::uint8_type, {196, 112}, {1, 196}},
+        migraphx::shape{migraphx::shape::int8_type, {196, 112}}};
+    auto t = tile::elements(inputs, 1);
     EXPECT(t.ntiles == 1);
     EXPECT(t.args == std::vector<tile::mode>{tile::none, tile::load, tile::none});
 }
 
+// The pointwise of efficientnet-lite4 int8: a transposed int32 input is tiled while the
+// first input is uint8, so the tile must be sized for int32
 TEST_CASE(test_tile_sized_by_tiled_type)
 {
     using migraphx::gpu::gen::tile;
-    EXPECT(tile::elements(tile_inputs(migraphx::shape::int32_type), 1).ntiles == 0);
+    std::vector<migraphx::shape> inputs = {
+        migraphx::shape{migraphx::shape::uint8_type, {196, 112}},
+        migraphx::shape{migraphx::shape::int32_type, {196, 112}, {1, 196}},
+        migraphx::shape{migraphx::shape::int8_type, {196, 112}}};
+    EXPECT(tile::elements(inputs, 1).ntiles == 0);
 }
 
 static std::pair<std::vector<migraphx::shape>, std::size_t>

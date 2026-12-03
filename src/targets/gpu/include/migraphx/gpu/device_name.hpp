@@ -28,8 +28,6 @@
 #include <cstddef>
 #include <string>
 
-struct hipDeviceProp_t;
-
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
 namespace gpu {

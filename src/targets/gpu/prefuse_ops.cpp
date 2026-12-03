@@ -871,7 +871,10 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
     // compute_shape.
     const bool supports_winograd = device_name == "gfx1151" or starts_with(device_name, "gfx12");
     match::find_matches(mpm, find_gemm_softmax_gemm{enable_attention});
-    if(is_navi)
+    // On gfx9 the depthwise convolutions would otherwise run on MLIR, which is several times slower
+    // for channels-last
+    const bool supports_channelwise = is_navi or starts_with(device_name, "gfx9");
+    if(supports_channelwise)
         match::find_matches(
             mpm.get_module(),
             find_channelwise_convolution{

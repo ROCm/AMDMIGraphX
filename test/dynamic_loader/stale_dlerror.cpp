@@ -28,6 +28,10 @@ namespace {
 // Mimics rocprofiler-register, which is pulled in when a HIP library is loaded: it looks up the
 // optional rocprofiler_configure symbol with dlsym(), and the failed lookup leaves an error
 // message pending in dlerror() even though the dlopen() of this library succeeds.
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wglobal-constructors"
+#endif
 __attribute__((constructor)) void lookup_missing_symbol()
 {
     // Keep the result so dlsym() is not a tail call, glibc uses the return address to find the
@@ -35,6 +39,9 @@ __attribute__((constructor)) void lookup_missing_symbol()
     void* const symbol = dlsym(RTLD_DEFAULT, "migraphx_symbol_that_does_not_exist");
     asm volatile("" : : "r"(symbol) : "memory");
 }
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
 
 } // namespace
 

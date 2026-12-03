@@ -51,7 +51,9 @@
 #include <migraphx/convert_to_json.hpp>
 #include <migraphx/load_save.hpp>
 #include <migraphx/external_data.hpp>
+#include <migraphx/instruction.hpp>
 #include <migraphx/json.hpp>
+#include <migraphx/serialize.hpp>
 #include <migraphx/version.h>
 #include <migraphx/env.hpp>
 #include <migraphx/logger.hpp>
@@ -703,16 +705,24 @@ struct loader
         os.write(buffer.data(), buffer.size());
     }
 
+    std::string get_output_type() const
+    {
+        if(not output_type.empty())
+            return output_type;
+        return output.empty() ? "text" : "binary";
+    }
+
+    // Whether save() writes a program file that can be loaded back, the only output that can
+    // keep weights in external files
+    bool writes_program_file() const
+    {
+        auto type = get_output_type();
+        return not output.empty() and (type == "binary" or type == "json");
+    }
+
     void save(const program& p) const
     {
-        std::string type = output_type;
-        if(type.empty())
-        {
-            if(output.empty())
-                type = "text";
-            else
-                type = "binary";
-        }
+        std::string type = get_output_type();
 
         if(output.empty() and type == "text" and not external_weights.has_value())
         {
@@ -720,7 +730,7 @@ struct loader
             return;
         }
 
-        bool file_format = not output.empty() and (type == "binary" or type == "json");
+        bool file_format = writes_program_file();
         if(external_weights.has_value() and not file_format)
             MIGRAPHX_THROW("--external-weights requires binary or json output to a file (-o)");
         if(external_weights.has_value() or (reuse_external_data and file_format))
@@ -1008,7 +1018,8 @@ struct compiler
         ap(co.recompilable,
            {"--recompilable"},
            ap.help("Keep each kernel's compile recipe, so the recompile command can recompile "
-                   "the program for another GPU, of a newer or an older generation"),
+                   "the program for another GPU, of a newer or an older generation. Fails if "
+                   "an instruction uses an external library such as MIOpen or rocBLAS"),
            ap.set_value(true));
         ap(co.compile_mode,
            {"--compile-mode"},
@@ -1120,6 +1131,30 @@ struct read : command<read>
     }
 };
 
+MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_RECOMPILE_INLINE_MXR)
+
+// Whether a literal of p keeps its data in an external file, including the literals that
+// lowering moved into operators such as gpu::literal
+static bool has_external_literals(const program& p)
+{
+    // Serializing an operator hands each literal it holds to the writer, which records whether
+    // any of them has a reference it could reuse
+    external_data_save_options options;
+    options.reuse_external_data = true;
+    external_data_writer writer{options};
+    serialize_context sctx;
+    sctx.writer = &writer;
+    auto mods   = p.get_modules();
+    return std::any_of(mods.begin(), mods.end(), [&](const module* m) {
+        return std::any_of(m->begin(), m->end(), [&](const instruction& ins) {
+            if(ins.name() == "@literal")
+                return ins.get_literal().is_external();
+            ins.get_operator().to_value(sctx);
+            return writer.has_references();
+        });
+    });
+}
+
 struct recompile_cmd : command<recompile_cmd>
 {
     loader l;
@@ -1151,11 +1186,22 @@ struct recompile_cmd : command<recompile_cmd>
         auto p     = l.load();
         if(not p.is_compiled())
             MIGRAPHX_THROW("recompile: " + l.file + " is not a compiled program");
+        bool has_external_data = has_external_literals(p);
         apply_backend_options(co, backend_options);
         log::info() << "Recompiling ...";
         timer t{};
         p.recompile(ct.get_target(), co);
         log::info() << "Recompile time: " << t.record<std::chrono::milliseconds>() << "ms";
+        // Rather than copy every weight into the output, keep referencing the weights files of
+        // the input and put other large weights in a weights file beside the output
+        if(has_external_data and l.writes_program_file() and
+           not enabled(MIGRAPHX_RECOMPILE_INLINE_MXR{}))
+        {
+            log::info() << "recompile: keeping the external weights of " << l.file;
+            if(not l.external_weights.has_value())
+                l.external_weights = default_external_data_threshold;
+            l.reuse_external_data = true;
+        }
         l.save(p);
     }
 };

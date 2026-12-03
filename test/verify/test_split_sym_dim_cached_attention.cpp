@@ -30,7 +30,8 @@
 
 // Two attention layers over a key/value cache of length n, as in a decoder: the new key and
 // value are appended with dyn_concat, and dyn_slice keeps the n + 1 valid rows. After the layers,
-// a projection adds a parameter of fixed symbolic shape.
+// a projection adds a parameter of fixed symbolic shape and the output of the first layer, which
+// also feeds the second layer.
 struct test_split_sym_dim_cached_attention : verify_program<test_split_sym_dim_cached_attention>
 {
     using dd = migraphx::shape::dynamic_dimension;
@@ -100,7 +101,8 @@ struct test_split_sym_dim_cached_attention : verify_program<test_split_sym_dim_c
         migraphx::program p;
         auto* mm = p.get_main_module();
         auto h   = mm->add_parameter("h", fixed_shape);
-        auto out = layer(*mm, layer(*mm, h, past_shape, n, 0), past_shape, n, 1);
+        auto first = layer(*mm, h, past_shape, n, 0);
+        auto out   = layer(*mm, first, past_shape, n, 1);
         auto w   = mm->add_literal(
             migraphx::generate_literal(migraphx::shape{migraphx::shape::float_type, {4, 4}}, 9));
         auto wb =
@@ -109,7 +111,8 @@ struct test_split_sym_dim_cached_attention : verify_program<test_split_sym_dim_c
             mm->add_instruction(migraphx::make_op("transpose", {{"permutation", {0, 2, 1}}}), wb);
         auto proj = mm->add_instruction(migraphx::make_op("dot"), out, wt);
         auto b    = mm->add_parameter("b", fixed_shape);
-        mm->add_return({mm->add_instruction(migraphx::make_op("add"), proj, b)});
+        auto sum  = mm->add_instruction(migraphx::make_op("add"), proj, b);
+        mm->add_return({mm->add_instruction(migraphx::make_op("add"), sum, first)});
         return p;
     }
 

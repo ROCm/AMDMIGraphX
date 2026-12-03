@@ -31,7 +31,7 @@
 #include <vector>
 
 // Ungrouped kv-cache attention with a cache longer than the gpu target's default
-// kv_flash_decoding_min_past (4096), so the gpu compiles the unsplit and the split
+// kv_flash_decoding_min_past (1024), so the gpu compiles the unsplit and the split
 // attention behind select_module_index. The fixed past length picks one per run:
 // 100 runs the unsplit attention, 6000 the split one. The reference target does not
 // fuse attention.

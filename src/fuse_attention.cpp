@@ -37,6 +37,8 @@
 #include <migraphx/split_factor.hpp>
 #include <migraphx/tensor_view.hpp>
 #include <migraphx/literal.hpp>
+#include <migraphx/param_utils.hpp>
+#include <migraphx/iterator_for.hpp>
 #include <algorithm>
 #include <iterator>
 #include <numeric>
@@ -1272,8 +1274,8 @@ struct find_kv_cache_attention
 
         auto keys = match::opaque(
             match::skip(match::name(skip_set))(match::name("concat_past_present")).bind("pres_k"));
-        auto keys_transpose  = match::opaque(match::name("transpose")(match::arg(0)(keys)));
-        auto k_transpose     = match::opaque(match::skip(match::name(skip_set))(keys_transpose));
+        auto keys_transpose = match::opaque(match::name("transpose")(match::arg(0)(keys)));
+        auto k_transpose    = match::opaque(match::skip(match::name(skip_set))(keys_transpose));
         auto gemm1 = match::opaque(match::name("dot")(match::arg(1)(k_transpose)).bind("gemm1"));
         auto gemm1_maybe_cvt = match::opaque(match::skip(match::name("convert"))(gemm1));
         auto scale    = match::opaque(match::name("mul")(match::any_arg(0, 1)(gemm1_maybe_cvt)));
@@ -1657,9 +1659,156 @@ struct kv_cache_flash_module
     }
 };
 
+// The group input that feeds a submodule parameter. Group inputs follow the
+// parameters in sorted order.
+instruction_ref group_input_of(instruction_ref group, instruction_ref param)
+{
+    auto params = group->module_inputs().front()->get_parameters();
+    sort_params(params);
+    const auto it = std::find(params.begin(), params.end(), param);
+    assert(it != params.end());
+    return group->inputs().at(std::distance(params.begin(), it));
+}
+
+// The first instruction above ins that is not a view or a convert
+instruction_ref view_source(instruction_ref ins)
+{
+    static const std::unordered_set<std::string> views = {
+        "reshape", "squeeze", "unsqueeze", "transpose", "multibroadcast", "broadcast", "convert"};
+    auto input_path = get_input_path(ins);
+    const std::vector<instruction_ref> path(input_path.begin(), input_path.end());
+    auto it = std::find_if_not(
+        path.begin(), path.end(), [&](instruction_ref x) { return contains(views, x->name()); });
+    return it == path.end() ? path.back() : *it;
+}
+
+// A multibroadcast on the view path above ins that adds elements, ie a head repeat
+// of a grouped-query cache. The path is followed out of the group through the
+// group input of the parameter it ends at.
+bool repeats_heads(instruction_ref group, instruction_ref ins)
+{
+    auto grows = [](instruction_ref x) {
+        return x->name() == "multibroadcast" and
+               x->inputs().front()->get_shape().elements() < x->get_shape().elements();
+    };
+    auto input_path = get_input_path(ins);
+    const std::vector<instruction_ref> path(input_path.begin(), input_path.end());
+    if(std::any_of(path.begin(), path.end(), grows))
+        return true;
+    const auto source = path.back();
+    if(source->name() != "@param")
+        return false;
+    auto outer = get_input_path(group_input_of(group, source));
+    return std::any_of(outer.begin(), outer.end(), grows);
+}
+
+// The group input holding the past length: the parameter that the key positions
+// are compared against in the kv-cache mask, greater(range, past). Fails unless
+// every such comparison reads the same parameter.
+std::optional<instruction_ref> find_past_length(instruction_ref group)
+{
+    const auto* submod = group->module_inputs().front();
+    std::optional<instruction_ref> param;
+    for(auto ins : iterator_for(*submod))
+    {
+        if(ins->name() != "greater" or not ins->inputs().front()->can_eval())
+            continue;
+        const auto source = view_source(ins->inputs().back());
+        if(source->name() != "@param" or (param.has_value() and *param != source))
+            return std::nullopt;
+        param = source;
+    }
+    if(not param.has_value())
+        return std::nullopt;
+    return group_input_of(group, *param);
+}
+
+// select_module_index reads its index as int64 on the host: 1 when the largest
+// past length reaches min_past, which picks the split attention, otherwise 0.
+instruction_ref insert_split_index(module& m, instruction_ref past, std::size_t min_past)
+{
+    const auto pos = std::next(past);
+    auto x         = past;
+    if(x->get_shape().elements() > 1)
+    {
+        std::vector<int64_t> axes(x->get_shape().ndim());
+        std::iota(axes.begin(), axes.end(), 0);
+        x = m.insert_instruction(pos, make_op("reduce_max", {{"axes", axes}}), x);
+    }
+    if(x->get_shape().lens() != std::vector<std::size_t>{1})
+        x = m.insert_instruction(pos, make_op("reshape", {{"dims", {1}}}), x);
+    x = m.insert_instruction(pos, make_op("convert", {{"target_type", shape::int64_type}}), x);
+    auto last_short =
+        m.add_literal(literal{shape{shape::int64_type, {1}}, {static_cast<int64_t>(min_past) - 1}});
+    auto cmp = m.insert_instruction(pos, make_op("greater"), x, last_short);
+    return m.insert_instruction(pos, make_op("convert", {{"target_type", shape::int64_type}}), cmp);
+}
+
 struct find_kv_cache_flash_decoding
 {
     flash_decoding_config config{};
+    // Nonzero: keep the unsplit attention and pick per run from the past length,
+    // splitting from this past length up
+    std::size_t min_past = 0;
+    // Index per past-length input, shared by every layer
+    std::unordered_map<instruction_ref, instruction_ref>* split_indices = nullptr;
+
+    // Replace the attention group with select_module_index over two submodules:
+    // index 0 runs the unsplit group, index 1 the split group and its combine.
+    void insert_select(module_pass_manager& mpm,
+                       instruction_ref attn_group_ins,
+                       module_ref flash_mod,
+                       const flash_decoding_split& decoding,
+                       const std::vector<operation>& output_views,
+                       instruction_ref past) const
+    {
+        auto& mm            = mpm.get_module();
+        auto* submod        = attn_group_ins->module_inputs().front();
+        const auto& inputs  = attn_group_ins->inputs();
+        const auto digits   = std::to_string(inputs.size()).size();
+        const auto group_op = make_op("group", {{"tag", "kv_cache_attention"}});
+
+        // select_module_index passes its inputs to the parameters in sorted name
+        // order, so the names are zero-padded to sort as the inputs do
+        auto make_branch = [&](const std::string& suffix) {
+            auto* branch = mpm.create_module(submod->name() + suffix);
+            std::vector<instruction_ref> params;
+            for(std::size_t i = 0; i < inputs.size(); ++i)
+            {
+                auto n = std::to_string(i);
+                n.insert(0, digits - n.size(), '0');
+                params.push_back(branch->add_parameter("x" + n, inputs[i]->get_shape()));
+            }
+            return std::make_pair(branch, params);
+        };
+
+        auto [unsplit_mod, unsplit_params] = make_branch("_unsplit");
+        auto unsplit = unsplit_mod->add_instruction(group_op, unsplit_params, {submod});
+
+        auto [split_mod, split_params] = make_branch("_split");
+        auto split_group = split_mod->add_instruction(group_op, split_params, {flash_mod});
+        auto split = decoding.combine(*split_mod, split_mod->end(), split_group, output_views);
+
+        // Both branches must return the same shape
+        if(not unsplit->get_shape().standard())
+            unsplit = unsplit_mod->add_instruction(make_op("contiguous"), unsplit);
+        if(not split->get_shape().standard())
+            split = split_mod->add_instruction(make_op("contiguous"), split);
+        assert(unsplit->get_shape() == split->get_shape());
+        unsplit_mod->add_return({unsplit});
+        split_mod->add_return({split});
+
+        assert(split_indices != nullptr);
+        auto index = split_indices->find(past);
+        if(index == split_indices->end())
+            index = split_indices->emplace(past, insert_split_index(mm, past, min_past)).first;
+
+        std::vector<instruction_ref> args{index->second};
+        args.insert(args.end(), inputs.begin(), inputs.end());
+        auto select = mm.insert_instruction(
+            attn_group_ins, make_op("select_module_index"), args, {unsplit_mod, split_mod});
+        mm.replace_instruction(attn_group_ins, make_op("get_tuple_elem", {{"index", 0}}), {select});
+    }
 
     auto matcher() const
     {
@@ -1677,11 +1826,30 @@ struct find_kv_cache_flash_decoding
         // or the value would split that shared instruction.
         if(operands->q == operands->k or operands->q == operands->v)
             return;
+        // A grouped-query cache splits into a layout rocMLIR does not detect as
+        // split-kv attention, and the result is wrong, so it stays unsplit
+        if(repeats_heads(attn_group_ins, operands->k) or repeats_heads(attn_group_ins, operands->v))
+            return;
 
         const auto actual_groups = config.num_groups(operands->sequence_length);
         // TODO: support uneven splits by padding K, V, and score-shaped inputs
         if(actual_groups <= 1 or operands->sequence_length % actual_groups != 0)
             return;
+
+        std::optional<instruction_ref> past;
+        if(min_past > 0)
+        {
+            // The past length is at most sequence_length - 1, so a shorter cache
+            // would never pick the split and only pay for the select
+            if(operands->sequence_length <= min_past)
+                return;
+            // rocMLIR only builds split-kv attention for a power-of-two split
+            if((actual_groups & (actual_groups - 1)) != 0)
+                return;
+            past = find_past_length(attn_group_ins);
+            if(not past.has_value())
+                return;
+        }
 
         const flash_decoding_split decoding{actual_groups, operands->scores_lens};
         if(not decoding.can_rebuild(*submod))
@@ -1725,7 +1893,12 @@ struct find_kv_cache_flash_decoding
             mpm.create_module(submod->name() + "_kv_flash_decoding", std::move(built.mm));
         flash_mod->set_bypass();
 
-        auto& mm       = mpm.get_module();
+        auto& mm = mpm.get_module();
+        if(past.has_value())
+        {
+            insert_select(mpm, attn_group_ins, flash_mod, decoding, operands->output_views, *past);
+            return;
+        }
         auto new_group = mm.insert_instruction(attn_group_ins,
                                                make_op("group", {{"tag", "kv_cache_attention"}}),
                                                attn_group_ins->inputs(),
@@ -1772,15 +1945,24 @@ void fuse_attention::apply(module_pass_manager& mpm) const
         mpm.run_pass(dead_code_elimination{});
     }
 
+    const flash_decoding_config config{.splits         = flash_decoding_num_splits,
+                                       .threshold      = flash_decoding_threshold,
+                                       .max_splits     = flash_decoding_max_splits,
+                                       .min_chunk_size = flash_decoding_min_chunk_size};
+    std::unordered_map<instruction_ref, instruction_ref> split_indices;
+    const find_kv_cache_flash_decoding kv_flash_decoding{
+        .config = config, .min_past = kv_flash_decoding_min_past, .split_indices = &split_indices};
     // enable flash decoding if splits configured or flash decoding is enabled
     std::size_t configured_splits = get_num_splits(flash_decoding_num_splits);
     if(configured_splits > 0 or flash_decoding_enabled)
     {
-        const flash_decoding_config config{.splits         = flash_decoding_num_splits,
-                                           .threshold      = flash_decoding_threshold,
-                                           .max_splits     = flash_decoding_max_splits,
-                                           .min_chunk_size = flash_decoding_min_chunk_size};
-        match::find_matches(mpm, find_flash_decoding{config}, find_kv_cache_flash_decoding{config});
+        match::find_matches(mpm, find_flash_decoding{config}, kv_flash_decoding);
+        mpm.run_pass(dead_code_elimination{});
+    }
+    // Otherwise kv-cache attention is split only behind a select on the past length
+    else if(kv_flash_decoding_min_past > 0)
+    {
+        match::find_matches(mpm, kv_flash_decoding);
         mpm.run_pass(dead_code_elimination{});
     }
 }

@@ -8,7 +8,7 @@ Full documentation for MIGraphX is available at
 ### Added
 
 * The binary cache is compressed with zstd, which makes a directory cache about half and a SQLite cache about 40% of the uncompressed size. MIGraphX now requires zstd to build.
-* Added MXR recompiling: `migraphx-driver compile --recompilable` stores each GPU kernel's compile recipe in the MXR, and `migraphx-driver recompile` (`program::recompile`) recompiles the kernels of a compiled MXR for another GPU, of a newer or an older generation, including cross-compiling with `--gpu-arch` and exhaustive tuning, without the original model. MXR files can be opened without loading their kernels (`file_options::finalize`). Setting `MIGRAPHX_GPU_DUMP_BENCHMARK_MXR` also dumps the unresolved benchmark candidates of a recompile as standalone MXRs for external tuning (#5466, #5581).
+* Added MXR recompiling: `migraphx-driver compile --recompilable` stores each GPU kernel's compile recipe in the MXR, and `migraphx-driver recompile` (`program::recompile`) recompiles the kernels of a compiled MXR for another GPU, of a newer or an older generation, including cross-compiling with `--gpu-arch` and exhaustive tuning, without the original model. MXR files can be opened without loading their kernels (`file_options::finalize`). Setting `MIGRAPHX_GPU_DUMP_BENCHMARK_MXR` also dumps the unresolved benchmark candidates of a recompile as standalone MXRs for external tuning. A `--recompilable` compile fails, naming the instruction and the library, when an instruction would use an external library (MIOpen, rocBLAS, hipBLASLt, or CK), since it could not be recompiled for another GPU (#5466, #5581, #5618).
 * Added support for the `gfx1250-strict` offload target. It is a distinct target from `gfx1250`, so it gets its own code objects and kernel caches, and uses the same feature selection as `gfx1250`. Hyphenated processor names are now handled when parsing the GPU generation, when stripping arch flags in CMake, and when verifying offload archs, which previously could not tell `gfx1250` from `gfx1250-strict` (#5601).
 * Added the `mlir_float16_accumulation` GPU backend option, also settable through `MIGRAPHX_GPU_OPTIONS`, which sets the `rock.float16_accumulation` attribute on MLIR kernels so rocMLIR can use WMMA instructions with 16-bit accumulation for GEMMs and convolutions on gfx1250 (#5605).
 * Added KV cache attention flash decoding, based on env var (#5439).
@@ -18,6 +18,7 @@ Full documentation for MIGraphX is available at
 
 ### Resolved issues
 
+* Fixed the names of the main module output parameters for output index 10 and higher, which are zero padded (for example `main:#output_:00010`) since ROCm 7.14, so a lookup of `main:#output_10` with `offload_copy=false` failed. The names are again `main:#output_10` and so on, as in ROCm 7.2 (#5628).
 * Fixed MLIR kernels with a cluster size above one, which exhaustive tuning can pick, being launched without their cluster size, so they could compute wrong output. They are now launched with `hipDrvLaunchKernelEx` and their cluster size (#5613).
 * Fixed `dynamic_loader` treating a successful `dlopen` as a failed load when a library constructor leaves a stale `dlerror` message pending. This made loading `libmigraphx_gpu` fail, and the ONNX Runtime MIGraphX EP fall back to the CPU, with the ROCm runtimes where rocprofiler-register's failed `rocprofiler_configure` lookup is no longer followed by a successful `dlsym`.
 * Fixed `migraphx-driver verify` exiting with code 0 when verification fails, which made scripts and CI that check only the exit code record failed verifications as passing. `verify` now exits with a non-zero code whenever it reports a verification failure, in the default mode and with `--per-instruction`, `--reduce`, `--bisect`, and `--layerwise`. `--reduce` and `--bisect` only compare truncated programs, and `--bisect` does not compare the operation that produces the program output, so a mismatch there is not reported by `--bisect` (AIMIGRAPHX-1316).
@@ -39,6 +40,7 @@ Full documentation for MIGraphX is available at
 * Fixed GPU `fixed_pad` of a non-standard int64 tensor, such as the box indices of a `NonMaxSuppression` result that `split_sym_dim` pads to their bound, failing with "Unsupported data type on GPU" (#5524).
 * Fixed `simplify_reshapes` replacing a slice of a 1-D tensor broadcast to a higher rank with the bare slice, which failed compile with `Dimensions do not match` (#5558).
 * Fixed `eliminate_convert` removing nested converts that change the values, a round trip through bool or a truncation from a floating point to an integer type (for example `float -> bool -> float` returned the input instead of 0 or 1) (#5534).
+* Fixed GPU MLIR fusion of a dot or convolution in a branch of an `if` that reads values of the enclosing module, which failed with `gpu::mlir_op: Mismatched dims` because those inputs were dropped (#5547).
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 
@@ -46,9 +48,11 @@ Full documentation for MIGraphX is available at
 
 * Added a binary cache for compiled GPU kernels: identical kernels within a model compile once, and setting the `MIGRAPHX_BINARY_CACHE` environment variable (or the `binary_cache` backend option) also persists them on disk so later compiles of the same kernels skip compilation entirely, in a directory or, for a path ending in `.db` or `.sqlite`, in a single SQLite database; a `binary_cache_verify` backend option recompiles reused kernels and fails if they differ.
 * Optimized GridSample by adding a GPU JIT kernel for the ONNX `nearest`, `linear`/`bilinear`, and `cubic`/`bicubic` modes, replacing the `concat`+`gathernd` decomposition in the ONNX parser for those modes (#5139).
+* Added support for bounded data-dependent symbolic dimensions in `split_sym_dim`, including dynamic `NonZero`, `NonMaxSuppression`, `TopK`, `Concat`, `Reshape`, gather, and scatter graphs used by SSD and Mask R-CNN (#5450).
 * Added the `split_sym_dim` pass, which specializes bounded symbolic dimensions into static `select_module` submodules (#5123).
 * Added a `select_module_index` operator that runs one submodule chosen by a host integer. On GPU the index is a shared `hip::load_scalar`, and the select stays outside HIP graph capture (#5364).
 * Added support for elementwise operations whose corresponding non-literal symbolic dimensions use different expressions, while requiring literal dimensions to match exactly (#5388).
+* Added OCP fp8 support for gfx1170, gfx1171, and gfx1172 (#5502).
 
 ### Changed
 
@@ -58,6 +62,7 @@ Full documentation for MIGraphX is available at
 * Updated `eliminate_convert` to remove no-op and redundant nested `convert` instructions for dynamic and symbolic shapes (#5385).
 * Updated `nonmaxsuppression` kernel to use uint32_t bitmask instead of bool type to get around number of elements > uint32_t (#5302).
 * Enabled MLIR attention fusion by default on every GPU, not just gfx94x/gfx95x, gated per attention block on profitability: blocks whose head dim exceeds `attn_max_head_dim` (512 on wave64 devices, 256 on wave32) at kv lengths past `attn_wide_head_kv_len` (1024 on wave64, none on wave32), or with fewer than `attn_min_q_rows` total query rows (24 per CU), run as separate gemm and softmax kernels instead. The thresholds are configurable through the matching backend options, requesting `attention` in `MIGRAPHX_MLIR_USE_SPECIFIC_OPS` or the `mlir_use_specific_ops` backend option fuses every block regardless of the gate, and `!attention` in the backend option now disables the fusion on every device (#5405).
+* Changed fp8 `dot` and `quant_dot` to always run through MLIR on GPUs with fp8 support, instead of being converted to float when hipBLASLt is unavailable or left to hipBLASLt for large GEMMs (#5502).
 
 ### Resolved issues
 

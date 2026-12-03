@@ -218,25 +218,26 @@ struct gpu_literal
         // contiguous.
         if(enabled(MIGRAPHX_SHARE_LITERALS{}) and not host and data.get_shape().packed())
         {
+            auto data_arg = data.share_argument();
             // Keyed by DEVICE, not just architecture. Two GPUs of the same model in
             // one process share a gfx name, so keying on that alone would hand a
             // buffer allocated on one device to a program running on another.
             const std::string key = ctx.get_current_device().get_gfx_name() + ":" +
                                     std::to_string(get_device_id()) + ":" +
-                                    std::to_string(literal_fingerprint(data));
+                                    std::to_string(literal_fingerprint(data_arg));
             auto& pool = shared_literal_pool::instance();
             std::lock_guard<std::mutex> lock(pool.mtx);
             auto& bucket = pool.buckets[key];
             for(const auto& entry : bucket)
             {
-                if(same_bytes(entry.host, data))
+                if(same_bytes(entry.host, data_arg))
                 {
                     gpu_data = entry.gpu.share();
                     return;
                 }
             }
-            gpu_data = to_gpu(data);
-            bucket.push_back(pooled_literal{data.share(), gpu_data.share()});
+            gpu_data = to_gpu(data_arg);
+            bucket.push_back(pooled_literal{data_arg.share(), gpu_data.share()});
             return;
         }
         // hipHostRegister cannot pin a read-only file mapping, so file-backed data is copied

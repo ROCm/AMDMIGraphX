@@ -47,6 +47,8 @@ struct onnx_options
     /// Explicitly specify dynamic dims of an input (if both map_input_dims and map_dyn_input_dims
     /// set parser throws)
     std::unordered_map<std::string, std::vector<shape::dynamic_dimension>> map_dyn_input_dims = {};
+    /// Use these values for an input instead of a parameter
+    std::unordered_map<std::string, std::vector<double>> map_input_values = {};
     /// Continue parsing onnx file if an unknown operator is found
     bool skip_unknown_operators = false;
     /// Print program if an error occurs
@@ -66,9 +68,9 @@ struct onnx_options
     std::string external_data_path = "";
     /// Raw data of initializers provided by the caller instead of being stored in the onnx
     /// buffer, keyed by initializer name. This takes precedence over any data in the onnx
-    /// tensor. The data is not owned: it must stay valid for every parse that uses these options,
-    /// and can be freed once parsing is done because the parser copies it into the program.
-    std::unordered_map<std::string, std::pair<const void*, std::size_t>> external_initializers = {};
+    /// tensor. The data is not owned: it must stay valid until every program parsed with these
+    /// options has been compiled.
+    std::unordered_map<std::string, std::pair<const char*, std::size_t>> external_initializers = {};
 };
 
 /// Create a program from an onnx file

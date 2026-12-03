@@ -191,7 +191,9 @@ struct shared_literal_pool
 
 struct gpu_literal
 {
-    argument data{};
+    // A literal rather than an argument so an external reference survives lowering; both
+    // serialize to the same value
+    literal data{};
     bool host = false;
 
     argument gpu_data{};
@@ -237,10 +239,12 @@ struct gpu_literal
             bucket.push_back(pooled_literal{data.share(), gpu_data.share()});
             return;
         }
+        // hipHostRegister cannot pin a read-only file mapping, so file-backed data is copied
         if(host)
-            gpu_data = register_on_gpu(data);
+            gpu_data =
+                register_on_gpu(data.is_external() ? data.get_argument() : data.share_argument());
         else
-            gpu_data = to_gpu(data);
+            gpu_data = to_gpu(data.share_argument());
     }
 
     friend std::ostream& operator<<(std::ostream& os, const gpu_literal& x)
@@ -566,7 +570,7 @@ void write_literals::apply(module& m) const
     {
         if(ins->name() != "@literal")
             continue;
-        auto data = ins->get_literal().get_argument();
+        auto data = ins->get_literal();
         if(enabled(MIGRAPHX_COPY_LITERALS{}) or contains(plan.staged, ins))
         {
             auto lit = m.insert_instruction(ins, gpu_literal{.data = data, .host = true});

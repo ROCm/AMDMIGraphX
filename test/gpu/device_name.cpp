@@ -21,16 +21,14 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  */
-
 #include <migraphx/gpu/context.hpp>
 #include <migraphx/gpu/device_name.hpp>
-
 #include <test.hpp>
 
-TEST_CASE(fp8ocp_intrinsics_gfx117x)
+TEST_CASE(gfx_generation)
 {
-    migraphx::gpu::device_description desc;
-    desc.arch = "gfx1170";
+    EXPECT(migraphx::gpu::get_gfx_generation("gfx906") == 9);
+    EXPECT(migraphx::gpu::get_gfx_generation("gfx90a") == 9);
     EXPECT(migraphx::gpu::get_gfx_generation("gfx942") == 9);
     EXPECT(migraphx::gpu::get_gfx_generation("gfx950") == 9);
     EXPECT(migraphx::gpu::get_gfx_generation("gfx1030") == 10);
@@ -41,16 +39,43 @@ TEST_CASE(fp8ocp_intrinsics_gfx117x)
 
 TEST_CASE(gfx_generation_with_features)
 {
-    EXPECT(migraphx::gpu::gfx_has_fp8ocp_intrinsics(migraphx::gpu::context{desc}));
-    desc.arch = "gfx1171";
-    EXPECT(migraphx::gpu::gfx_has_fp8ocp_intrinsics(migraphx::gpu::context{desc}));
-    desc.arch = "gfx1172";
+    EXPECT(migraphx::gpu::get_gfx_generation("gfx942:xnack+") == 9);
+    EXPECT(migraphx::gpu::get_gfx_generation("gfx90a:sramecc+:xnack-") == 9);
+}
 
 TEST_CASE(gfx_generation_suffixed_processor)
 {
     // gfx1250-strict is a distinct target for codegen but the same ISA generation as gfx1250;
     // clang predefines __GFX12__ for both.
     EXPECT(migraphx::gpu::get_gfx_generation("gfx1250-strict") == 12);
+    EXPECT(migraphx::gpu::get_gfx_generation("gfx1250-strict:xnack+") == 12);
+}
+
+TEST_CASE(gfx_generation_not_an_arch)
+{
+    EXPECT(migraphx::gpu::get_gfx_generation("") == 0);
+    EXPECT(migraphx::gpu::get_gfx_generation("gfx") == 0);
+    EXPECT(migraphx::gpu::get_gfx_generation("sm_80") == 0);
+}
+
+TEST_CASE(gfx_name_strips_features_only)
+{
+    EXPECT(migraphx::gpu::get_gfx_name("gfx1250") == "gfx1250");
+    EXPECT(migraphx::gpu::get_gfx_name("gfx942:sramecc+:xnack-") == "gfx942");
+    // The '-strict' suffix must survive: it is what keeps code objects and cache keys for A0
+    // distinct from gfx1250.
+    EXPECT(migraphx::gpu::get_gfx_name("gfx1250-strict") == "gfx1250-strict");
+    EXPECT(migraphx::gpu::get_gfx_name("gfx1250-strict:xnack+") == "gfx1250-strict");
+}
+
+TEST_CASE(fp8ocp_intrinsics_gfx117x)
+{
+    migraphx::gpu::device_description desc;
+    desc.arch = "gfx1170";
+    EXPECT(migraphx::gpu::gfx_has_fp8ocp_intrinsics(migraphx::gpu::context{desc}));
+    desc.arch = "gfx1171";
+    EXPECT(migraphx::gpu::gfx_has_fp8ocp_intrinsics(migraphx::gpu::context{desc}));
+    desc.arch = "gfx1172";
     EXPECT(migraphx::gpu::gfx_has_fp8ocp_intrinsics(migraphx::gpu::context{desc}));
 }
 
@@ -60,14 +85,6 @@ TEST_CASE(fp8ocp_intrinsics_other_gfx11)
     desc.arch = "gfx1100";
     EXPECT(not migraphx::gpu::gfx_has_fp8ocp_intrinsics(migraphx::gpu::context{desc}));
     desc.arch = "gfx1151";
-
-TEST_CASE(gfx_name_strips_features_only)
-{
-    EXPECT(migraphx::gpu::get_gfx_name("gfx1250") == "gfx1250");
-    EXPECT(migraphx::gpu::get_gfx_name("gfx942:sramecc+:xnack-") == "gfx942");
-    // The '-strict' suffix must survive: it is what keeps code objects and cache keys for A0
-    // distinct from gfx1250.
-    EXPECT(migraphx::gpu::get_gfx_name("gfx1250-strict") == "gfx1250-strict");
     EXPECT(not migraphx::gpu::gfx_has_fp8ocp_intrinsics(migraphx::gpu::context{desc}));
 }
 

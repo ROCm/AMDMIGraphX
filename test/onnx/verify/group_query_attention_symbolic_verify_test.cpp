@@ -32,7 +32,7 @@ namespace {
 
 std::vector<std::vector<float>> run_gqa(const std::string& model,
                                         const migraphx::shape& qkv_shape,
-                                        std::vector<float> qkv_data,
+                                        const std::vector<float>& qkv_data,
                                         bool symbolic,
                                         int seqlens_k = 8)
 {

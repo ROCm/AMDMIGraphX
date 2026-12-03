@@ -163,10 +163,14 @@ std::size_t score(const module& m)
            (ins.get_shape().dynamic() or ins.inputs().front()->get_shape().dynamic()))
             return false;
         if(ins.name() == "reshape")
+        {
+            if(ins.get_shape().dynamic() or ins.inputs().front()->get_shape().dynamic())
+                return false;
             return not reshape_dims(ins.inputs().front()->get_shape(),
                                     ins.get_shape().lens(),
                                     {.lazy = true})
                            .has_value();
+        }
         return false;
     });
 }

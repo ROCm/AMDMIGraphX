@@ -357,7 +357,7 @@ struct MIGRAPHX_EXPORT module
     /* Creates a new module with the same instructions but with different input parameter shapes.
      Returns the new module by value without modifying the original.
     */
-    module with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes);
+    module with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes) const;
     module with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes,
                               bool specialize_symbolic_broadcasts) const;
 

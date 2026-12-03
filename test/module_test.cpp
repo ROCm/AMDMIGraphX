@@ -840,7 +840,7 @@ TEST_CASE(with_static_shapes)
         return m;
     };
     auto dyn_shape = migraphx::shape{migraphx::shape::float_type, {{1, 4}, {4, 8}}};
-    auto dyn_mod   = create_module({dyn_shape, dyn_shape});
+    const auto dyn_mod = create_module({dyn_shape, dyn_shape});
 
     auto static_shape = migraphx::shape{migraphx::shape::float_type, {2, 5}};
     auto static_mod   = create_module({static_shape, static_shape});

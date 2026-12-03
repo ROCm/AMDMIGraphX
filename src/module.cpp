@@ -1899,9 +1899,7 @@ std::vector<module_ref> module::get_sub_modules(bool shallow) const
     return vec_modules;
 }
 
-// Keep the existing non-const signature for ABI compatibility.
-// NOLINTNEXTLINE(readability-make-member-function-const)
-module module::with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes)
+module module::with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes) const
 {
     return with_static_shapes(input_shapes, false);
 }

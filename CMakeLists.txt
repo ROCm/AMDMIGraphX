@@ -332,6 +332,7 @@ rocm_enable_clang_tidy(
         -readability-redundant-parentheses
         -readability-redundant-qualified-alias
         -readability-redundant-string-init
+        -readability-redundant-zero-initializer
         -readability-suspicious-call-argument
         -readability-trailing-comma
         -readability-uppercase-literal-suffix

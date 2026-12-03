@@ -1899,7 +1899,15 @@ std::vector<module_ref> module::get_sub_modules(bool shallow) const
     return vec_modules;
 }
 
+// Keep the existing non-const signature for ABI compatibility.
+// NOLINTNEXTLINE(readability-make-member-function-const)
 module module::with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes)
+{
+    return with_static_shapes(input_shapes, false);
+}
+
+module module::with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes,
+                                  bool specialize_symbolic_broadcasts) const
 {
     // This routine creates a new module with the same instructions but with different input shapes.
     // The sequence of instructions (operators and interconnectivity) is copied, but all input
@@ -1908,6 +1916,40 @@ module module::with_static_shapes(const std::unordered_map<std::string, shape>& 
     // ensure input_shapes is the same length as the parameters.
     auto param_names = this->get_parameter_names();
     assert(param_names.size() == input_shapes.size());
+
+    std::unordered_map<sym::expr, std::size_t> roots;
+    std::unordered_map<sym::expr, std::size_t> derived;
+    if(specialize_symbolic_broadcasts)
+    {
+        for(const auto& [name, expected] : this->get_parameter_shapes())
+        {
+            const auto& input = input_shapes.at(name);
+            if(input.dynamic() or not shape::is_compatible_type_and_lens(input, expected))
+                MIGRAPHX_THROW("Cannot specialize incompatible parameter " + name);
+            if(not expected.symbolic())
+                continue;
+            for(auto j : range(expected.ndim()))
+            {
+                const auto& expr = expected.dyn_dims()[j].sym_expr;
+                const auto len   = input.lens()[j];
+                const bool root  = expr.name() == "variable";
+                auto [it, inserted] =
+                    (root ? roots : derived).emplace(root ? sym::as_symbol(expr) : expr, len);
+                if(not inserted and it->second != len)
+                    MIGRAPHX_THROW("Inconsistent symbolic input dimensions");
+            }
+        }
+        for(const auto& [expr, len] : derived)
+        {
+            const auto variables = sym::find_variables(expr);
+            if(all_of(variables, [&](const auto& var) { return contains(roots, var); }) and
+               expr.eval_uint(roots) != len)
+                MIGRAPHX_THROW("Inconsistent derived input dimension");
+        }
+        // A submodule can receive a derived dimension without receiving its underlying variables.
+        // The observed length is still available for an attribute that uses that same expression.
+        roots.insert(derived.begin(), derived.end());
+    }
 
     module new_mod;
     std::unordered_map<instruction_ref, instruction_ref> ins_map;
@@ -1924,7 +1966,32 @@ module module::with_static_shapes(const std::unordered_map<std::string, shape>& 
     }
 
     // Copy remaining instructions in order
-    auto ret = new_mod.insert_instructions(new_mod.end(), this, &ins_map);
+    auto ret = new_mod.insert_instructions(
+        new_mod.end(),
+        this,
+        &ins_map,
+        [&](module& m, auto ins, const operation& op, const auto& args, const auto& mods) {
+            // Multi-input broadcasts infer their concrete extent from their inputs.
+            if(specialize_symbolic_broadcasts and args.size() == 1 and
+               (op.name() == "broadcast" or op.name() == "multibroadcast"))
+            {
+                auto attrs = op.to_value();
+                if(attrs.contains("out_dyn_dims") and not attrs.at("out_dyn_dims").empty())
+                {
+                    auto dims =
+                        from_value<std::vector<shape::dynamic_dimension>>(attrs.at("out_dyn_dims"));
+                    std::vector<std::size_t> lens;
+                    std::transform(dims.begin(),
+                                   dims.end(),
+                                   std::back_inserter(lens),
+                                   [&](const auto& d) { return d.sym_expr.eval_uint(roots); });
+                    attrs["out_lens"]     = to_value(lens);
+                    attrs["out_dyn_dims"] = value::array{};
+                    return m.insert_instruction(ins, make_op(op.name(), attrs), args, mods);
+                }
+            }
+            return m.insert_instruction(ins, op, args, mods);
+        });
     new_mod.add_return(ret);
 
     return new_mod;

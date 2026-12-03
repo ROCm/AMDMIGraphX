@@ -107,19 +107,21 @@ TEST_CASE(symbolic_reduce_concrete_output)
     const shape expected{shape::float_type, {2, 1}};
     EXPECT(op.compute_shape({shape{shape::float_type, {2, 6}}}, {rm}) == expected);
     EXPECT(test::throws([&] { (void)op.compute_shape({shape{shape::float_type, {2, 9}}}, {rm}); }));
+    EXPECT(
+        test::throws([&] { (void)op.compute_shape({shape{shape::double_type, {2, 6}}}, {rm}); }));
 }
 
 TEST_CASE(mixed_reduce_outputs)
 {
     using migraphx::shape;
     using dim = shape::dynamic_dimension;
-    const shape fixed{shape::float_type, {2, 6}};
+    const shape fixed{shape::int32_type, {2, 6}};
     const shape symbolic{
         shape::float_type,
         {dim{migraphx::sym::var("batch", {1, 3})}, dim{migraphx::sym::var("length", {4, 8})}}};
-    const shape fixed_output{shape::float_type, {2, 1}};
-    const shape concrete_input{shape::float_type, {3, 5}};
-    const shape concrete_output{shape::float_type, {3, 1}};
+    const shape fixed_output{shape::int32_type, {2, 1}};
+    const shape concrete_input{shape::float_type, {2, 6}};
+    const shape concrete_output{shape::float_type, {2, 1}};
     const auto op  = migraphx::make_op("fused_reduce", {{"axes", {1}}});
     const auto sum = migraphx::make_op("reduce_sum", {{"axes", {1}}});
     for(bool reverse : {false, true})
@@ -141,8 +143,136 @@ TEST_CASE(mixed_reduce_outputs)
         const shape original{rm->get_output_shapes()};
         EXPECT(op.compute_shape({fixed, symbolic}, {rm}) == original);
         EXPECT(op.compute_shape({fixed, concrete_input}, {rm}) == expected);
+        EXPECT(test::throws([&] {
+            std::ignore =
+                op.compute_shape({fixed.with_type(shape::double_type), concrete_input}, {rm});
+        }));
         EXPECT(op.compute_shape({fixed, symbolic}, {rm}) == original);
     }
+}
+
+TEST_CASE(mixed_reduce_preserves_concrete_output_layout)
+{
+    using migraphx::shape;
+    const shape fixed{shape::float_type, {2, 3, 4}, {4, 8, 1}};
+    const shape dynamic{shape::float_type, {{1, 3}, {3, 3}, {4, 8}}};
+    const shape expected{shape::float_type, {2, 3, 1}, {1, 2, 1}};
+    migraphx::program p;
+    auto* rm       = p.create_module("reduce");
+    auto x         = rm->add_parameter("x", fixed);
+    auto y         = rm->add_parameter("y", dynamic);
+    const auto sum = migraphx::make_op("reduce_sum", {{"axes", {2}}});
+    rm->add_return({rm->add_instruction(sum, x), rm->add_instruction(sum, y)});
+    rm->set_bypass();
+
+    const auto op = migraphx::make_op("fused_reduce", {{"axes", {2}}});
+    auto mixed    = op.compute_shape({fixed, dynamic}, {rm});
+    EXPECT(mixed.sub_shapes().front() == expected);
+    EXPECT(mixed.sub_shapes().back().dynamic());
+    EXPECT(op.compute_shape({fixed, fixed}, {rm}) == shape{{expected, expected}});
+}
+
+TEST_CASE(symbolic_reduce_accepts_equivalent_dynamic_dimensions)
+{
+    using migraphx::shape;
+    using dim = shape::dynamic_dimension;
+    const shape symbolic{shape::float_type,
+                         {dim{migraphx::sym::lit(2)}, dim{migraphx::sym::lit(6)}}};
+    const shape range{shape::float_type, {{2, 2}, {6, 6}}};
+    migraphx::program p;
+    auto* rm = p.create_module("reduce");
+    auto x   = rm->add_parameter("x", symbolic);
+    auto sum = rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), x);
+    rm->add_return({sum});
+    rm->set_bypass();
+
+    const auto op = migraphx::make_op("fused_reduce", {{"axes", {1}}});
+    EXPECT(op.compute_shape({range}, {rm}) == sum->get_shape());
+}
+
+TEST_CASE(symbolic_reduce_concrete_nonstandard_layout)
+{
+    using migraphx::shape;
+    using dim = shape::dynamic_dimension;
+    const shape symbolic{shape::float_type,
+                         {dim{migraphx::sym::lit(2)},
+                          dim{migraphx::sym::lit(3)},
+                          dim{migraphx::sym::var("length", {4, 8})}}};
+    migraphx::program p;
+    auto* rm   = p.create_module("reduce");
+    auto param = rm->add_parameter("x", symbolic);
+    rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {2}}}), param);
+    rm->set_bypass();
+
+    // The last instruction is an implicit output.
+    const auto op = migraphx::make_op("fused_reduce", {{"axes", {2}}});
+    EXPECT(op.compute_shape({shape{shape::float_type, {2, 3, 4}, {4, 8, 1}}}, {rm}) ==
+           shape{shape::float_type, {2, 3, 1}, {1, 2, 1}});
+}
+
+TEST_CASE(symbolic_reduce_rejects_inconsistent_input_dimensions)
+{
+    using migraphx::shape;
+    using dim    = shape::dynamic_dimension;
+    const auto n = migraphx::sym::var("n", {1, 4});
+    migraphx::program p;
+    auto* rm = p.create_module("reduce");
+    auto x = rm->add_parameter("x", {shape::float_type, {dim{n}, dim{n * migraphx::sym::lit(2)}}});
+    auto y = rm->add_parameter("y", {shape::float_type, {dim{n}, dim{n * migraphx::sym::lit(2)}}});
+    auto sum = migraphx::make_op("reduce_sum", {{"axes", {1}}});
+    rm->add_return({rm->add_instruction(sum, x), rm->add_instruction(sum, y)});
+    rm->set_bypass();
+
+    const auto op = migraphx::make_op("fused_reduce", {{"axes", {1}}});
+    const shape valid{shape::float_type, {2, 4}};
+    EXPECT(not test::throws([&] { (void)op.compute_shape({valid, valid}, {rm}); }));
+    EXPECT(test::throws(
+        [&] { (void)op.compute_shape({valid, shape{shape::float_type, {3, 6}}}, {rm}); }));
+    const shape invalid_derived{shape::float_type, {2, 5}};
+    EXPECT(test::throws([&] { (void)op.compute_shape({invalid_derived, invalid_derived}, {rm}); }));
+}
+
+TEST_CASE(symbolic_reduce_specializes_broadcast_attributes)
+{
+    using migraphx::shape;
+    using dim    = shape::dynamic_dimension;
+    const auto n = migraphx::sym::var("n", {2, 4});
+    const std::vector<dim> dimensions{dim{n}, dim{migraphx::sym::lit(3)}};
+    migraphx::program p;
+    auto* rm   = p.create_module("reduce");
+    auto x     = rm->add_parameter("x", {shape::float_type, dimensions});
+    auto y     = rm->add_parameter("y", {shape::float_type, {1, 3}});
+    auto bcast = rm->add_instruction(
+        migraphx::make_op("multibroadcast", {{"out_dyn_dims", migraphx::to_value(dimensions)}}), y);
+    auto add = rm->add_instruction(migraphx::make_op("add"), x, bcast);
+    rm->add_return({rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), add)});
+    rm->set_bypass();
+
+    const auto op = migraphx::make_op("fused_reduce", {{"axes", {1}}});
+    EXPECT(op.compute_shape({shape{shape::float_type, {2, 3}}, y->get_shape()}, {rm}) ==
+           shape{shape::float_type, {2, 1}});
+    EXPECT(bcast->get_shape().symbolic());
+}
+
+TEST_CASE(range_reduce_specializes_multi_input_broadcast)
+{
+    using migraphx::shape;
+    const shape dynamic{shape::float_type, {{2, 4}, {3, 3}}};
+    migraphx::program p;
+    auto* rm   = p.create_module("reduce");
+    auto x     = rm->add_parameter("x", {shape::float_type, {1, 3}});
+    auto y     = rm->add_parameter("y", dynamic);
+    auto bcast = rm->add_instruction(
+        migraphx::make_op("multibroadcast",
+                          {{"out_dyn_dims", migraphx::to_value(dynamic.dyn_dims())}}),
+        x,
+        y);
+    rm->add_return({rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), bcast)});
+    rm->set_bypass();
+
+    const auto op = migraphx::make_op("fused_reduce", {{"axes", {1}}});
+    EXPECT(op.compute_shape({x->get_shape(), shape{shape::float_type, {4, 3}}}, {rm}) ==
+           shape{shape::float_type, {4, 1}});
 }
 
 TEST_CASE(pointwise_reduce)

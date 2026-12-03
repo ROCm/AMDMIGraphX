@@ -358,6 +358,8 @@ struct MIGRAPHX_EXPORT module
      Returns the new module by value without modifying the original.
     */
     module with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes);
+    module with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes,
+                              bool specialize_symbolic_broadcasts) const;
 
     /* sorts the module in topological order aka reverse-post order (RPO) DFS order
        it takes last instruction or @return as the root and walks back the graph and moves inputs

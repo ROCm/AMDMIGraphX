@@ -350,7 +350,10 @@ struct dynamic_code_object_op
         auto runtime_mod_name = "runtime_mod:" + op_name;
         if(not module_args.empty())
         {
-            auto pnames = module_args.front()->get_parameter_names();
+            auto pnames             = module_args.front()->get_parameter_names();
+            const bool fused_reduce = op_name == "fused_reduce" or op_name == "split_fused_reduce";
+            if(fused_reduce)
+                std::sort(pnames.begin(), pnames.end());
             std::unordered_map<std::string, shape> mod_arg_shapes;
             std::transform(pnames.begin(),
                            pnames.end(),
@@ -359,7 +362,7 @@ struct dynamic_code_object_op
                            [&](const auto& name, const auto& arg) {
                                return std::make_pair(name, arg.get_shape());
                            });
-            static_submod = module_args.front()->with_static_shapes(mod_arg_shapes);
+            static_submod = module_args.front()->with_static_shapes(mod_arg_shapes, fused_reduce);
             static_submod.set_bypass(true);
             runtime_mod_name = "runtime_mod:" + module_args.front()->name();
         }

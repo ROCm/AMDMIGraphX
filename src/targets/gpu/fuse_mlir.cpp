@@ -324,6 +324,15 @@ get_fusable_input_op_stream(instruction_ref lower_input)
     return {upper_input, op_stream};
 }
 
+// The module being fused and the modules that enclose it
+std::vector<const_module_ref> modules_in_scope(module_pass_manager& mpm)
+{
+    std::vector<const_module_ref> result{&mpm.get_module()};
+    auto parents = mpm.get_parent_modules();
+    result.insert(result.end(), parents.begin(), parents.end());
+    return result;
+}
+
 void fuse_input_ops(module_ref mm,
                     const std::vector<instruction_ref>& inputs,
                     std::unordered_map<instruction_ref, instruction_ref>* map_ins)
@@ -706,8 +715,11 @@ std::vector<instruction_ref> mlir_contiguous(module_pass_manager& mpm,
         inputs.begin(), inputs.end(), std::back_inserter(result), [&](instruction_ref input) {
             if(input->get_shape().packed() or input->get_shape().broadcasted())
                 return input;
-            return mpm.get_module().insert_instruction(
-                std::next(input), make_op("contiguous"), input);
+            // A value of an enclosing module, read by a branch of an if, is made contiguous at
+            // the start of this module
+            auto& m  = mpm.get_module();
+            auto pos = m.has_instruction(input) ? std::next(input) : m.begin();
+            return m.insert_instruction(pos, make_op("contiguous"), input);
         });
     return result;
 }
@@ -796,6 +808,31 @@ struct find_mlir_fused_ops
     }
 
     /**
+     * Matches an input of the pointwise with m, skipping inputs whose matched "gemm_based_op"
+     * is an ancestor of a sibling input: fusing it would make the fused op depend on its own
+     * output. Residual blocks hit this when the skip input is itself a gemm/conv.
+     */
+    template <class M>
+    static auto fusable_gemm_input(M m)
+    {
+        return match::make_basic_fun_matcher(
+            [=](match::matcher_context& ctx, instruction_ref ins) -> optional<instruction_ref> {
+                const auto& inputs = ins->inputs();
+                auto it = std::find_if(inputs.begin(), inputs.end(), [&](instruction_ref input) {
+                    if(not ctx.matched(m, input))
+                        return false;
+                    auto gemm_based_op = ctx.instructions.at("gemm_based_op");
+                    return std::none_of(inputs.begin(), inputs.end(), [&](instruction_ref i) {
+                        return i != input and reaches(gemm_based_op, i);
+                    });
+                });
+                if(it == inputs.end())
+                    return nullopt;
+                return ins;
+            });
+    }
+
+    /**
      * Matches:
      * mlir_dot_or_conv <binds to "gemm_based_op"> ->
      * skip(conv_dot_reshaper_names) <binds to "x"> ->
@@ -806,7 +843,7 @@ struct find_mlir_fused_ops
         static const auto conv_dot_reshaper_names = make_conv_dot_reshaper_names();
         auto dot_or_conv = match::skip(match::name(conv_dot_reshaper_names))(
             match::any_of(is_mlir_dot(dot_mode), is_mlir_conv(conv_mode)).bind("gemm_based_op"));
-        return mlir_pointwise()(match::any_of[match::inputs()](dot_or_conv.bind("x")));
+        return mlir_pointwise()(fusable_gemm_input(dot_or_conv.bind("x")));
     }
 
     void apply(module_pass_manager& mpm, const match::matcher_result& r) const
@@ -815,13 +852,6 @@ struct find_mlir_fused_ops
         auto gemm_based_op = r.instructions["gemm_based_op"];
         auto x_ins         = r.instructions["x"]; // input to pointwise after reshaper op stream
         auto* pm           = pw_ins->module_inputs().front();
-        auto pw_inputs     = pw_ins->inputs();
-        // only of one of the inputs to pointwise module should be dependent on conv/gemm that is
-        // being fused, otherwise it can create invalid graph transformation
-        if(std::any_of(pw_inputs.begin(), pw_inputs.end(), [&](const auto& i) {
-               return i != x_ins and reaches(gemm_based_op, i);
-           }))
-            return;
 
         std::unordered_map<instruction_ref, instruction_ref> map_ins;
         module_ref mm = mpm.create_module("mlir_" + pm->name());
@@ -849,7 +879,7 @@ struct find_mlir_fused_ops
         }
         mm->add_return(rins);
 
-        auto inputs = find_inputs(map_ins, &mpm.get_module(), mm);
+        auto inputs = find_inputs(map_ins, modules_in_scope(mpm), mm);
         mlir_op mlir{gemm_based_op->get_operator()};
         if(x_ins == gemm_based_op)
         {
@@ -865,15 +895,9 @@ struct find_mlir_fused_ops
                 migraphx::make_op("get_tuple_elem", {{"index", rins.size() - 1}}),
                 fused_ins);
 
-            // move all the reshape instructions after the fused op to avoid
-            // generating invalid migraphx program since the reshapes can be
-            // used by the replaced dot_ins
-            for(instruction_ref x : inss_to_insert)
-            {
-                if(x == gemm_based_op)
-                    continue;
-                mpm.get_module().move_instruction(x, pw_ins);
-            }
+            // The reshapes and any other users of the gemm placed before the pointwise will
+            // read from dot_ins, so move them after it to keep the program valid
+            mpm.get_module().move_output_instructions_after(gemm_based_op, dot_ins);
 
             mpm.get_module().replace_instruction(gemm_based_op, dot_ins);
             if(rins.size() == 2)
@@ -1065,7 +1089,7 @@ struct find_mlir_fused_geg_ops
         // if second submodule has multi-outs, second_rins already contains [pointwise, gemm]
         // otherwise it just contains [final_output]
         mm->add_return(second_rins);
-        auto inputs = find_inputs(map_ins, &mpm.get_module(), mm);
+        auto inputs = find_inputs(map_ins, modules_in_scope(mpm), mm);
 
         // replace the second gemm with the fused GEG operation
         auto fused_ins =
@@ -1379,7 +1403,7 @@ struct find_pointwise_mlir
         auto ret = m->fuse(*mm, ins->inputs(), &map_ins);
         m->add_return({ret});
 
-        auto inputs = find_inputs(map_ins, &mpm.get_module(), m);
+        auto inputs = find_inputs(map_ins, modules_in_scope(mpm), m);
         mpm.get_module().replace_instruction(
             ins, ins->get_operator(), mlir_contiguous(mpm, inputs), {m});
     }
@@ -1545,7 +1569,7 @@ struct find_mlir_output_reshape_ops
         map_ins[mlir_op_ins]    = new_back;
         auto fused_instructions = fused_module->fuse(reshape_instructions, &map_ins);
         fused_module->add_return({fused_instructions.back()});
-        auto inputs = find_inputs(map_ins, &mpm.get_module(), fused_module);
+        auto inputs = find_inputs(map_ins, modules_in_scope(mpm), fused_module);
         mpm.get_module().replace_instruction(
             last_reshape, mlir_op{last_reshape->get_operator()}, inputs, {fused_module});
     }

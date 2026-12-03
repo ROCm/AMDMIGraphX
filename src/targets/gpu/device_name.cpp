@@ -21,6 +21,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  */
+#include <migraphx/charconv.hpp>
 #include <migraphx/env.hpp>
 #include <migraphx/gpu/device_name.hpp>
 #include <migraphx/gpu/context.hpp>
@@ -41,6 +42,23 @@ MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_SET_GEMM_PROVIDER)
 std::string get_gfx_name(const std::string& device_name)
 {
     return trim(split_string(device_name, ':').front());
+}
+
+std::size_t get_gfx_generation(const std::string& device_name)
+{
+    // A '-' suffix (gfx1250-strict) names a target that is distinct for codegen but shares the
+    // ISA generation with its unsuffixed form, so it is not part of the number.
+    auto gfx = split_string(get_gfx_name(device_name), '-').front();
+    // gfx<major><minor><stepping>, where minor and stepping are one hex digit each
+    if(not starts_with(gfx, "gfx") or gfx.size() < 6)
+        return 0;
+    auto major         = gfx.substr(3, gfx.size() - 5);
+    std::size_t result = 0;
+    const auto* end    = major.data() + major.size();
+    auto [ptr, ec]     = from_chars(major.data(), end, result);
+    if(ec != std::errc{} or ptr != end)
+        return 0;
+    return result;
 }
 
 int get_device_id()
@@ -130,13 +148,6 @@ static bool gfx_default_rocblas_impl(const std::string& gfx_name)
                 : (gfx_name == "gfx90a"));
 }
 
-bool gfx_default_rocblas() { return gfx_default_rocblas_impl(get_gfx_name(get_device_name())); }
-
-bool gfx_default_rocblas(const context& ctx)
-{
-    return gfx_default_rocblas_impl(get_gfx_name(ctx.get_current_device().get_device_name()));
-}
-
 static bool hipblaslt_supported_impl(const std::string& gfx_name)
 {
     return (gfx_name == "gfx90a" or (starts_with(gfx_name, "gfx94") and gfx_name >= "gfx942") or
@@ -145,6 +156,25 @@ static bool hipblaslt_supported_impl(const std::string& gfx_name)
             starts_with(gfx_name, "gfx120"));
 }
 #endif
+
+bool gfx_default_rocblas()
+{
+#if !MIGRAPHX_USE_HIPBLASLT
+    return false;
+#else
+    return gfx_default_rocblas_impl(get_gfx_name(get_device_name()));
+#endif
+}
+
+bool gfx_default_rocblas(const context& ctx)
+{
+#if !MIGRAPHX_USE_HIPBLASLT
+    (void)ctx;
+    return false;
+#else
+    return gfx_default_rocblas_impl(get_gfx_name(ctx.get_current_device().get_device_name()));
+#endif
+}
 
 bool hipblaslt_supported()
 {

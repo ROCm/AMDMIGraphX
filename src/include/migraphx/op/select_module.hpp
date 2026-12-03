@@ -125,7 +125,10 @@ struct select_module
         for(const_module_ref sub : submodules)
         {
             auto names = get_input_parameter_names(sub);
-            if(inputs.size() <= names.size())
+            // Before lowering there are no output buffers, and while the submodules are compiled
+            // they can have parameters, such as scratch, that are not inputs
+            auto noutputs = get_output_parameter_names(sub).size();
+            if(noutputs == 0 or inputs.size() != names.size() + noutputs)
                 continue;
             for(std::size_t i = 0; i < names.size(); i++)
             {

@@ -22,6 +22,7 @@
  * THE SOFTWARE.
  */
 #include <migraphx/gpu/restore_recipes.hpp>
+#include <migraphx/gpu/check_external_libraries.hpp>
 #include <migraphx/gpu/code_object_op.hpp>
 #include <migraphx/gpu/compile_ops.hpp>
 #include <migraphx/gpu/context.hpp>
@@ -36,7 +37,6 @@
 #include <migraphx/ranges.hpp>
 #include <migraphx/stringutils.hpp>
 #include <algorithm>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -54,27 +54,6 @@ struct kernel_ref
     instruction_ref recipe;
     std::vector<instruction_ref> inputs = {};
 };
-
-// Instructions whose solutions or binaries are valid only for the device they were compiled for
-// and that recompile cannot regenerate
-bool is_out_of_scope(const std::string& name)
-{
-    static const std::set<std::string> names = {"gpu::gemm",
-                                                "gpu::quant_gemm",
-                                                "gpu::hip_gemm",
-                                                "gpu::hip_quant_gemm",
-                                                "gpu::hipblaslt_op",
-                                                "gpu::convolution",
-                                                "gpu::quant_convolution",
-                                                "gpu::convolution_backwards",
-                                                "gpu::miopen_op",
-                                                "gpu::miopen_fusion",
-                                                "gpu::conv_bias",
-                                                "gpu::conv_bias_relu",
-                                                "gpu::lrn",
-                                                "gpu::mlss_conv"};
-    return contains(names, name);
-}
 
 std::string describe(instruction_ref ins)
 {
@@ -107,24 +86,19 @@ kernel_scan scan_kernels(const std::vector<module_ref>& mods)
     kernel_scan result;
     for(auto* mod : mods)
     {
+        // Recipes and fused submodules never run, so they hold no kernels
+        if(mod->bypass())
+            continue;
         for(auto ins : iterator_for(*mod))
         {
-            if(is_out_of_scope(ins->name()))
-            {
-                result.unsupported.push_back(describe(ins));
-                continue;
-            }
-            if(ins->name() != "gpu::code_object")
-                continue;
             auto recipe = find_recipe(ins);
             if(recipe.has_value())
                 result.any_recipe = true;
-            if(not recipe.has_value() or starts_with(recipe_op_name(*recipe), "gpu::ck_"))
-            {
+            if(external_library(ins).has_value() or
+               (ins->name() == "gpu::code_object" and not recipe.has_value()))
                 result.unsupported.push_back(describe(ins));
-                continue;
-            }
-            result.kernels.push_back({mod, ins, *recipe});
+            else if(recipe.has_value())
+                result.kernels.push_back({mod, ins, *recipe});
         }
     }
     return result;

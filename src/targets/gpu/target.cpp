@@ -87,6 +87,7 @@
 #include <migraphx/gpu/fuse_ops.hpp>
 #include <migraphx/gpu/hipgraphify.hpp>
 #include <migraphx/gpu/prefuse_ops.hpp>
+#include <migraphx/gpu/check_external_libraries.hpp>
 #include <migraphx/gpu/check_recompiled_memory.hpp>
 #include <migraphx/gpu/eliminate_recompile_anchors.hpp>
 #include <migraphx/gpu/restore_recipes.hpp>
@@ -471,6 +472,7 @@ struct pipeline_factory
             adjust_allocation{gpu_allocation_model{}},
             dead_code_elimination{},
             lower_device_ops{},
+            enable_pass(options.recompilable, check_external_libraries{}),
             compile_ops{get_context(),
                         options.exhaustive_tune,
                         options.compile_mode == compile_modes::eager,

@@ -272,8 +272,8 @@ struct parse_slice : op_parser<parse_slice>
             {
                 steps.emplace(axes->size(), int64_t{1});
             }
-            // A bound that depends on a comparison of the axis length is resolved; one that does not
-            // resolve is left to parse_runtime_bounds
+            // A bound that depends on a comparison of the axis length is resolved; one that does
+            // not resolve is left to parse_runtime_bounds
             if(not starts.empty() and not ends.empty() and axes.has_value() and
                steps.has_value() and starts.get_shape().elements() == axes->size() and
                ends.get_shape().elements() == axes->size() and steps->size() == axes->size() and
@@ -285,9 +285,9 @@ struct parse_slice : op_parser<parse_slice>
                     std::vector<sym::expr> result;
                     for(std::size_t i = 0; i < axes->size(); ++i)
                     {
-                        auto axis  = axes->at(i);
-                        auto bound = resolve_bound(
-                            values[i], dims.at(axis < 0 ? axis + dims.size() : axis));
+                        auto axis = axes->at(i);
+                        auto bound =
+                            resolve_bound(values[i], dims.at(axis < 0 ? axis + dims.size() : axis));
                         if(not bound.has_value())
                             return std::optional<std::vector<sym::expr>>{};
                         result.push_back(*bound);

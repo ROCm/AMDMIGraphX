@@ -47,23 +47,23 @@ struct test_split_sym_dim_cached_attention : verify_program<test_split_sym_dim_c
                                             const migraphx::sym::expr& n)
     {
         auto counts = m.add_instruction(
-            migraphx::make_op("eval_expr_from_shape",
-                              {{"expressions",
-                                migraphx::to_value(std::vector<migraphx::sym::expr>{
-                                    n, migraphx::sym::lit(1)})}}),
+            migraphx::make_op(
+                "eval_expr_from_shape",
+                {{"expressions",
+                  migraphx::to_value(std::vector<migraphx::sym::expr>{n, migraphx::sym::lit(1)})}}),
             past);
         auto concat =
             m.add_instruction(migraphx::make_op("dyn_concat", {{"axis", 1}}), counts, past, next);
-        auto buffer = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), concat);
-        auto total  = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), concat);
-        auto zero   = m.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+        auto buffer =
+            m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), concat);
+        auto total = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), concat);
+        auto zero  = m.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
         return m.add_instruction(
             migraphx::make_op(
                 "dyn_slice",
                 {{"axes", {1}},
                  {"starts", {0}},
-                 {"ends",
-                  migraphx::value::array{migraphx::to_value(n + migraphx::sym::lit(1))}}}),
+                 {"ends", migraphx::value::array{migraphx::to_value(n + migraphx::sym::lit(1))}}}),
             buffer,
             zero,
             total);
@@ -82,7 +82,8 @@ struct test_split_sym_dim_cached_attention : verify_program<test_split_sym_dim_c
             m, past_k, m.add_instruction(migraphx::make_op("dot"), h, weight(m, 3 * i + 1)), n);
         auto v = append(
             m, past_v, m.add_instruction(migraphx::make_op("dot"), h, weight(m, 3 * i + 2)), n);
-        auto kt = m.add_instruction(migraphx::make_op("transpose", {{"permutation", {0, 2, 1}}}), k);
+        auto kt =
+            m.add_instruction(migraphx::make_op("transpose", {{"permutation", {0, 2, 1}}}), k);
         auto scores = m.add_instruction(migraphx::make_op("dot"), q, kt);
         auto probs  = m.add_instruction(migraphx::make_op("softmax", {{"axis", 2}}), scores);
         auto attn   = m.add_instruction(migraphx::make_op("dot"), probs, v);
@@ -93,7 +94,8 @@ struct test_split_sym_dim_cached_attention : verify_program<test_split_sym_dim_c
     {
         using migraphx::sym::lit;
         auto n = migraphx::sym::var("n", {1, 8}, {2});
-        migraphx::shape fixed_shape{migraphx::shape::float_type, {dd{lit(1)}, dd{lit(1)}, dd{lit(4)}}};
+        migraphx::shape fixed_shape{migraphx::shape::float_type,
+                                    {dd{lit(1)}, dd{lit(1)}, dd{lit(4)}}};
         migraphx::shape past_shape{migraphx::shape::float_type, {dd{lit(1)}, dd{n}, dd{lit(4)}}};
         migraphx::program p;
         auto* mm = p.get_main_module();
@@ -103,7 +105,8 @@ struct test_split_sym_dim_cached_attention : verify_program<test_split_sym_dim_c
             migraphx::generate_literal(migraphx::shape{migraphx::shape::float_type, {4, 4}}, 9));
         auto wb =
             mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {1, 4, 4}}}), w);
-        auto wt   = mm->add_instruction(migraphx::make_op("transpose", {{"permutation", {0, 2, 1}}}), wb);
+        auto wt =
+            mm->add_instruction(migraphx::make_op("transpose", {{"permutation", {0, 2, 1}}}), wb);
         auto proj = mm->add_instruction(migraphx::make_op("dot"), out, wt);
         auto b    = mm->add_parameter("b", fixed_shape);
         mm->add_return({mm->add_instruction(migraphx::make_op("add"), proj, b)});

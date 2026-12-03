@@ -57,7 +57,7 @@ std::optional<dyn_slice_bounds> prefix_stable_dyn_slice_bounds(instruction_ref i
     auto attributes = ins->get_operator().to_value();
     if(not attributes.contains("axes"))
         return std::nullopt;
-    auto axes = attributes.at("axes").to_vector<int64_t>();
+    auto axes   = attributes.at("axes").to_vector<int64_t>();
     auto starts = slice_bounds(inputs.at(1), attributes.at("starts"));
     auto ends   = slice_bounds(inputs.at(2), attributes.at("ends"));
     if(axes.size() != starts.size() or axes.size() != ends.size())

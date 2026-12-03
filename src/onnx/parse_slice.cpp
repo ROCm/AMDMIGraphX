@@ -272,40 +272,38 @@ struct parse_slice : op_parser<parse_slice>
             {
                 steps.emplace(axes->size(), int64_t{1});
             }
-            // Each bound is its symbolic value, or a new symbol bounded by the axis length where it
-            // is only known at run time or depends on a comparison that does not resolve, since
-            // dyn_slice clips it to the axis
-            if(axes.has_value() and steps.has_value() and steps->size() == axes->size() and
-               all_of(*steps, [](auto step) { return step == 1; }) and
-               args[1]->get_shape().elements() == axes->size() and
-               args[2]->get_shape().elements() == axes->size())
+            // A bound that depends on a comparison of the axis length is resolved; one that does not
+            // resolve is left to parse_runtime_bounds
+            if(not starts.empty() and not ends.empty() and axes.has_value() and
+               steps.has_value() and starts.get_shape().elements() == axes->size() and
+               ends.get_shape().elements() == axes->size() and steps->size() == axes->size() and
+               all_of(*steps, [](auto step) { return step == 1; }))
             {
                 const auto& dims = args[0]->get_shape().dyn_dims();
-                auto bounds      = [&](const sym_argument& value, const std::string& suffix) {
-                    const auto values =
-                        value.empty() ? std::vector<sym::expr>{} : value.get().to_vector();
+                auto resolve     = [&](const sym_argument& value) {
+                    auto values = value.get().to_vector();
                     std::vector<sym::expr> result;
                     for(std::size_t i = 0; i < axes->size(); ++i)
                     {
-                        auto axis       = axes->at(i);
-                        const auto& dim = dims.at(axis < 0 ? axis + dims.size() : axis);
-                        std::optional<sym::expr> bound;
-                        if(i < values.size())
-                            bound = resolve_bound(values[i], dim);
+                        auto axis  = axes->at(i);
+                        auto bound = resolve_bound(
+                            values[i], dims.at(axis < 0 ? axis + dims.size() : axis));
                         if(not bound.has_value())
-                            bound = sym::var(parser.symbol_names.allocate(info.name + suffix),
-                                             {0, static_cast<int64_t>(dim.get_interval().max)});
+                            return std::optional<std::vector<sym::expr>>{};
                         result.push_back(*bound);
                     }
-                    return result;
+                    return std::make_optional(result);
                 };
-                return info.add_instruction(make_op("dyn_slice",
-                                                    {{"axes", *axes},
-                                                     {"starts", to_value(bounds(starts, "_start"))},
-                                                     {"ends", to_value(bounds(ends, "_end"))}}),
-                                            args[0],
-                                            args[1],
-                                            args[2]);
+                auto starts_values = resolve(starts);
+                auto ends_values   = resolve(ends);
+                if(starts_values.has_value() and ends_values.has_value())
+                    return info.add_instruction(make_op("dyn_slice",
+                                                        {{"axes", *axes},
+                                                         {"starts", to_value(*starts_values)},
+                                                         {"ends", to_value(*ends_values)}}),
+                                                args[0],
+                                                args[1],
+                                                args[2]);
             }
         }
 

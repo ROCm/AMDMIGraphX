@@ -18,7 +18,7 @@ Full documentation for MIGraphX is available at
 
 ### Changed
 
-* Changed ONNX `Slice` parsing of a symbolic input with a start or end only known at run time to emit a `dyn_slice`, instead of failing to parse. A bound computed from the input shape becomes an expression of the shape, with a comparison of the length resolved as in the clip of TensorFlow `pad_or_clip` (for example `min(N, 100)`); other bounds become a symbol over the axis length. Symbolic evaluation of `greater`, `less`, `equal` and `not` now gives a `less_than` or `equal_to` expression when the outcome depends on the symbols (#5520).
+* Changed ONNX `Slice` parsing of a symbolic input to resolve a bound that compares the axis length, as in the clip of TensorFlow `pad_or_clip`, to an expression of the length (for example `min(N, 100)`) instead of a new symbol. Symbolic evaluation of `greater`, `less`, `equal` and `not` now gives a `less_than` or `equal_to` expression when the outcome depends on the symbols (#5520).
 * Changed symbolic evaluation of `add`, `sub`, `mul` and `div` to also compute int32 values, and of `convert` to also convert from `bool`, so sizes that tf2onnx computes in int32, such as the pad size after `NonMaxSuppression`, keep a symbolic or static dimension (#5511).
 * Changed symbolic evaluation of `convert` to also cover `float` and `double` for whole-number values, and added it to `min` and `max`, so a size computed as `int(min(limit, float(n)))`, as tf2onnx exports a TensorFlow `minimum`, keeps a symbolic value (#5515).
 

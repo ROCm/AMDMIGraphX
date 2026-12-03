@@ -51,13 +51,13 @@ struct analyze_dot : analyzer<analyze_dot>
             return axis == contraction_axis ? masked_axis(mask_role::contracted, fill_kind::zero)
                                             : parallel_axis();
         });
-        if(result.supported)
+        if(result.supported and ins->get_shape().is_fixed())
             result.freezer = freeze;
         return result;
     }
 
-    // A body may absorb the dot without its plan, as for a dot of fixed shape whose operands come
-    // from another block; zeros padded on the contracted axis leave the products unchanged
+    // A dot of fixed shape can be absorbed without its plan; zeros padded on the contracted axis
+    // leave the result unchanged
     static instruction_ref freeze(module& m,
                                   instruction_ref source,
                                   const std::vector<instruction_ref>& args,

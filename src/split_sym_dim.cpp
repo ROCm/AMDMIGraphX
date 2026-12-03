@@ -2177,8 +2177,7 @@ bool is_fixed_symbolic(const shape& s)
     return s.symbolic() and s.is_fixed() and s.has_fixed_strides();
 }
 
-// Emits an operation of the code after the blocks for static inputs. Ops that carry their output
-// dims get the static form of their fixed shape.
+// Ops that carry their output dims get the static form of their fixed shape
 instruction_ref emit_static(module& m, instruction_ref ins, std::vector<instruction_ref> args)
 {
     const auto& s    = ins->get_shape();
@@ -2202,9 +2201,12 @@ instruction_ref emit_static(module& m, instruction_ref ins, std::vector<instruct
     return m.insert_instruction(ins, ins->get_operator(), args, ins->module_inputs());
 }
 
-// The blocks leave the code after them, such as the layers after the last block, in symbolic
-// form although every shape is fixed, which passes such as split_reduce do not accept. This
-// re-emits that code in static form.
+std::size_t tuple_index(instruction_ref elem)
+{
+    return elem->get_operator().to_value().at("index").to<std::size_t>();
+}
+
+// Re-emits the code after the blocks, whose shapes are fixed but symbolic, in static form.
 struct static_code_after_blocks
 {
     module* m = nullptr;
@@ -2224,15 +2226,30 @@ struct static_code_after_blocks
         return result;
     }
 
-    // A select_module that feeds no other block is re-emitted with its fixed outputs static. One
-    // that does keeps its outputs, since re-emitting it would run the block twice.
+    void record(instruction_ref ins, instruction_ref result)
+    {
+        mapped[ins]    = result;
+        mapped[result] = result;
+        if(result != ins and not ins->get_debug_symbols().empty())
+            m->add_debug_symbols(result, ins->get_debug_symbols());
+    }
+
+    // Every use of the output has to move to the new select_module, or the block runs twice
+    bool replaceable(instruction_ref output)
+    {
+        return output->name() == "get_tuple_elem" and is_fixed_symbolic(output->get_shape()) and
+               not reaches_select(output) and all_of(output->outputs(), [](auto user) {
+                   return user->name() == "@return" or is_fixed_symbolic(user->get_shape());
+               });
+    }
+
+    // A select_module whose outputs are all fixed is re-emitted with static outputs
     void restate_select(instruction_ref ins)
     {
-        if(any_of(ins->outputs(), [&](auto output) { return reaches_select(output); }))
+        auto outputs = ins->outputs();
+        if(outputs.empty() or not all_of(outputs, [&](auto output) { return replaceable(output); }))
             return;
         auto subs = ins->get_shape().sub_shapes();
-        if(none_of(subs, [](const shape& s) { return is_fixed_symbolic(s); }))
-            return;
         std::transform(subs.begin(), subs.end(), subs.begin(), [](const shape& s) {
             return is_fixed_symbolic(s) ? s.to_static() : s;
         });
@@ -2240,14 +2257,11 @@ struct static_code_after_blocks
         v["output_dyn_shapes"] = to_value(shape{subs});
         auto select            = m->insert_instruction(
             std::next(ins), make_op("select_module", v), ins->inputs(), ins->module_inputs());
-        mapped[select] = select;
-        for(auto output : ins->outputs())
+        record(ins, select);
+        for(auto output : outputs)
         {
-            if(output->name() != "get_tuple_elem")
-                continue;
             auto elem = m->insert_instruction(std::next(select), output->get_operator(), select);
-            mapped[output] = elem;
-            mapped[elem]   = elem;
+            record(output, elem);
         }
     }
 
@@ -2265,24 +2279,21 @@ struct static_code_after_blocks
             return found->second;
         if(not is_fixed_symbolic(ins->get_shape()))
             return ins;
-        instruction_ref result;
-        if(ins->inputs().empty() or contains({"@param", "get_tuple_elem"}, ins->name()))
-            result = copy_to_static(ins);
-        else
+        std::optional<instruction_ref> result;
+        if(not ins->inputs().empty() and ins->name() != "get_tuple_elem")
         {
             std::vector<instruction_ref> args;
             std::transform(ins->inputs().begin(),
                            ins->inputs().end(),
                            std::back_inserter(args),
                            [&](auto input) { return static_value(input); });
-            if(any_of(args, [](auto arg) { return arg->get_shape().dynamic(); }))
-                result = copy_to_static(ins);
-            else
+            if(none_of(args, [](auto arg) { return arg->get_shape().dynamic(); }))
                 result = emit_static(*m, ins, std::move(args));
         }
-        mapped[ins]    = result;
-        mapped[result] = result;
-        return result;
+        if(not result.has_value() or (*result)->get_shape().dynamic())
+            result = copy_to_static(ins);
+        record(ins, *result);
+        return *result;
     }
 
     void apply()

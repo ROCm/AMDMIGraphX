@@ -38,8 +38,7 @@ struct dyn_slice_bounds
     std::vector<sym::expr> ends;
 };
 
-// The bound input carries the run-time values of the starts or ends attribute; when it cannot be
-// evaluated symbolically, as for the length output of dyn_concat, the attribute still gives them
+// The symbolic value of a bound input, or the attribute when the input has none
 std::vector<sym::expr> slice_bounds(instruction_ref input, const value& attribute)
 {
     auto bounds = input->sym_eval();

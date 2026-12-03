@@ -45,6 +45,27 @@ def rocmnodename(name) {
     return node_name
 }
 
+// `checkout scm` without fetching every branch: by default the initial clone ignores the
+// refspec. Not shallow, so later stages still find the build's commit if the branch moves.
+def checkoutSource() {
+    retry(3) {
+        checkout([
+            $class: 'GitSCM',
+            branches: scm.branches,
+            userRemoteConfigs: scm.userRemoteConfigs,
+            extensions: scmExtensionsWithoutCloneOption(scm) + [
+                [$class: 'CloneOption', shallow: false, noTags: true, honorRefspec: true, timeout: 30]
+            ],
+        ])
+    }
+}
+
+// A second CloneOption would conflict with the job's own.
+@NonCPS
+def scmExtensionsWithoutCloneOption(def scm) {
+    return scm.extensions.findAll { !(it instanceof hudson.plugins.git.extensions.impl.CloneOption) }
+}
+
 def setupdocker(Map conf) {
     def options = conf.get("docker_options", "")
     def ccache = "/workspaces/.cache/ccache"
@@ -269,7 +290,7 @@ def rocmtest = { Map conf = [:], Closure body ->
         def docker_opts
         stage("setup ${variant}") {
             sh 'printenv'
-            checkout scm
+            checkoutSource()
             setup()
 
             def video_id = sh(returnStdout: true, script: 'getent group video | cut -d: -f3').trim()
@@ -344,7 +365,7 @@ pipeline {
                         withCredentials([usernamePassword(credentialsId: 'docker_test_cred', passwordVariable: 'DOCKERHUB_PASS', usernameVariable: 'DOCKERHUB_USER')]) {
                             sh "echo $DOCKERHUB_PASS | docker login --username $DOCKERHUB_USER --password-stdin"
                             sh 'printenv'
-                            checkout scm
+                            checkoutSource()
                             def calculateImageTagScript = """
                                 shopt -s globstar
                                 sha256sum Dockerfile cmake/hermetic.cmake **/*requirements.txt tools/requirements-py.txt **/install_prereqs.sh **/rbuild.ini **/test/onnx/.onnxrt-commit | sha256sum | cut -d " " -f 1
@@ -367,7 +388,7 @@ pipeline {
                     autoSetGitStatus(credentialsId: "${env.migraphx_ci_creds}", gitHubContext: "Jenkins - Build image", account: 'ROCm', repo: 'AMDMIGraphX', description: 'Building image', failureDescription: 'Failed to build image', successDescription: 'Image build succeeded') {
                         withCredentials([usernamePassword(credentialsId: 'docker_test_cred', passwordVariable: 'DOCKERHUB_PASS', usernameVariable: 'DOCKERHUB_USER')]) {
                             sh "echo $DOCKERHUB_PASS | docker login --username $DOCKERHUB_USER --password-stdin"
-                            checkout scm
+                            checkoutSource()
                             def builtImage
 
                             try {
@@ -541,7 +562,7 @@ pipeline {
                         withCredentials([usernamePassword(credentialsId: 'docker_test_cred', passwordVariable: 'DOCKERHUB_PASS', usernameVariable: 'DOCKERHUB_USER')]) {
                             sh "echo $DOCKERHUB_PASS | docker login --username $DOCKERHUB_USER --password-stdin"
                             sh 'printenv'
-                            checkout scm
+                            checkoutSource()
                             def calculateOrtImageTagScript = """
                                 sha256sum tools/docker/ort.dockerfile test/onnx/.onnxrt-commit tools/build_and_test_onnxrt.sh tools/pai_test_launcher.sh tools/pai_provider_test_launcher.sh | sha256sum | cut -d " " -f 1
                             """
@@ -562,7 +583,7 @@ pipeline {
                     autoSetGitStatus(credentialsId: "${env.migraphx_ci_creds}", gitHubContext: "Jenkins - Build ORT image", account: 'ROCm', repo: 'AMDMIGraphX', description: 'Building ORT image', failureDescription: 'Failed to build ORT image', successDescription: 'ORT image build succeeded') {
                         withCredentials([usernamePassword(credentialsId: 'docker_test_cred', passwordVariable: 'DOCKERHUB_PASS', usernameVariable: 'DOCKERHUB_USER')]) {
                             sh "echo $DOCKERHUB_PASS | docker login --username $DOCKERHUB_USER --password-stdin"
-                            checkout scm
+                            checkoutSource()
                             def builtOrtImage
 
                             try {

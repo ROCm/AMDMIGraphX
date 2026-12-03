@@ -151,12 +151,6 @@ read from instead of its data, so the program file points at the original weight
 that compilation changes, such as by a layout change or quantization, are saved inline, or to the
 weights file when ``--external-weights`` is also given.
 
-With ``recompile``, the recompiled program references the weights file of the program it was
-recompiled from instead of storing the weights inline. Without the flag, ``recompile`` stores every
-weight inside the output file. For example::
-
-    migraphx-driver recompile model.mxr --reuse-external-data -o recompiled.mxr
-
 .. option::  --verify-external-weights
 
 When loading a MIGraphX program, check the MD5 checksum of each externally stored literal and fail

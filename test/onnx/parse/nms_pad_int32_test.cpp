@@ -77,7 +77,25 @@ TEST_CASE(nms_pad_int32_test)
         migraphx::make_op("broadcast_with_dims", {{"out_dyn_dims", migraphx::to_value(pad_dims)}}),
         zero,
         pad);
-    auto ret = mm->add_instruction(migraphx::make_op("concat", {{"axis", 0}}), box_indices, zeros);
+    auto counts = mm->add_instruction(
+        migraphx::make_op(
+            "eval_expr_from_shape",
+            {{"expressions", migraphx::to_value(std::vector<migraphx::sym::expr>{n, lit(10) - n})}}),
+        box_indices,
+        zeros);
+    auto concat = mm->add_instruction(
+        migraphx::make_op("dyn_concat", {{"axis", 0}}), counts, box_indices, zeros);
+    auto buffer = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), concat);
+    auto total  = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), concat);
+    auto concat_starts = mm->add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+    auto ret           = mm->add_instruction(
+        migraphx::make_op("dyn_slice",
+                          {{"axes", {0}},
+                           {"starts", {0}},
+                           {"ends", migraphx::value::array{migraphx::to_value(var("main_Concat_23", {10, 10}))}}}),
+        buffer,
+        concat_starts,
+        total);
     mm->add_return({ret});
 
     auto prog = read_onnx("nms_pad_int32_test.onnx");

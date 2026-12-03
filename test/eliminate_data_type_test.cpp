@@ -145,10 +145,8 @@ TEST_CASE(skip_convert_concat_past_present)
         auto data    = mm1.add_parameter("data", data_shape);
         auto seqlens = mm1.add_parameter("seqlens", seqlens_shape);
         auto cache   = mm1.add_parameter("cache", cache_shape);
-        mm1.add_instruction(migraphx::make_op("concat_past_present", {{"kv_num_heads", 2}}),
-                            data,
-                            seqlens,
-                            cache);
+        mm1.add_instruction(
+            migraphx::make_op("concat_past_present", {{"kv_num_heads", 2}}), data, seqlens, cache);
     }
     auto mm2 = mm1;
     run_pass(mm1, {migraphx::shape::half_type, migraphx::shape::int32_type});

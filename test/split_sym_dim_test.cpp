@@ -32,6 +32,7 @@
 #include <migraphx/pass_manager.hpp>
 #include <migraphx/program.hpp>
 #include <migraphx/ranges.hpp>
+#include <migraphx/register_target.hpp>
 #include <migraphx/split_sym_dim.hpp>
 #include <migraphx/sym.hpp>
 #include <migraphx/value.hpp>

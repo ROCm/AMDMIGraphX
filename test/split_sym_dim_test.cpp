@@ -5278,10 +5278,10 @@ TEST_CASE(split_sym_dim_static_code_reads_fixed_broadcast)
             migraphx::generate_literal(migraphx::shape{migraphx::shape::float_type, {4, 4}}, 9));
         auto bcast =
             symbolic_weight
-                ? migraphx::make_op("multibroadcast",
-                                    {{"out_dyn_dims",
-                                      migraphx::to_value(std::vector<dd>{
-                                          dd{lit(1)}, dd{lit(4)}, dd{lit(4)}})}})
+                ? migraphx::make_op(
+                      "multibroadcast",
+                      {{"out_dyn_dims",
+                        migraphx::to_value(std::vector<dd>{dd{lit(1)}, dd{lit(4)}, dd{lit(4)}})}})
                 : migraphx::make_op("multibroadcast", {{"out_lens", {1, 4, 4}}});
         auto wb   = m.add_instruction(bcast, w);
         auto proj = m.add_instruction(migraphx::make_op("dot"), out, wb);

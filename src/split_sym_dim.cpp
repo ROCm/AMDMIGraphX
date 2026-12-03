@@ -2270,9 +2270,9 @@ void staticize_code_after_blocks(module& m)
             if(is_fixed_symbolic(input->get_shape()) and
                none_of(input->inputs(), [](auto x) { return x->get_shape().symbolic(); }))
             {
-                auto result      = emit_static(m, input, input->inputs());
-                mapped[input]    = result;
-                mapped[result]   = result;
+                auto result    = emit_static(m, input, input->inputs());
+                mapped[input]  = result;
+                mapped[result] = result;
                 return result;
             }
             return input;

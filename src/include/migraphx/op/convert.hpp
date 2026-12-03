@@ -26,8 +26,12 @@
 
 #include <migraphx/config.hpp>
 #include <migraphx/op/unary.hpp>
+#include <migraphx/ranges.hpp>
 #include <migraphx/sym_argument.hpp>
+#include <array>
 #include <cmath>
+#include <limits>
+#include <utility>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -66,18 +70,30 @@ struct convert : unary<convert>
     bool supports_symbolic_compute(const shape& output_shape,
                                    const std::vector<sym_argument>& args) const
     {
-        auto is_integral = [](shape::type_t t) {
-            return t == shape::int64_type or t == shape::int32_type or t == shape::bool_type;
-        };
-        return args.size() == 1 and is_integral(args[0].get_shape().type()) and
-               output_shape.type() == target_type and is_integral(target_type);
+        if(args.size() != 1 or output_shape.type() != target_type)
+            return false;
+        return contains({shape::bool_type, shape::int32_type, shape::int64_type},
+                        args.front().get_shape().type()) and
+               contains({shape::bool_type, shape::int32_type, shape::int64_type}, target_type);
     }
 
     auto apply() const
     {
         return [target = target_type](const sym::expr& x) {
-            if(target == shape::int64_type or target == shape::int32_type)
+            if(target == shape::int64_type)
                 return x;
+            if(target == shape::int32_type)
+            {
+                const auto interval = x.eval_interval_default();
+                const sym::interval target_interval{std::numeric_limits<int32_t>::lowest(),
+                                                    std::numeric_limits<int32_t>::max()};
+                if(interval.valid() and target_interval.contains(interval.min) and
+                   target_interval.contains(interval.max))
+                    return x;
+                return sym::expr{};
+            }
+            if(target != shape::bool_type)
+                return sym::expr{};
             const auto value = sym::fixed_value(x);
             if(not value.has_value())
                 return sym::expr{};

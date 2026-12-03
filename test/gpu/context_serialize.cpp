@@ -48,6 +48,85 @@ TEST_CASE(gpu_context_serialize)
     EXPECT(v == v1);
 }
 
+// A loaded dynamic model compiles kernels at run time with the deserialized context, so the
+// accumulation mode must survive a save and load. Programs without it keep the old format.
+TEST_CASE(gpu_context_serialize_float16_accumulation)
+{
+    migraphx::gpu::context ctx{0, 1};
+    EXPECT(not ctx.to_value().contains("mlir_float16_accumulation"));
+
+    ctx.set_mlir_float16_accumulation(true);
+    auto v = ctx.to_value();
+    EXPECT(v.contains("mlir_float16_accumulation"));
+
+    migraphx::gpu::context loaded;
+    loaded.from_value(v);
+    EXPECT(loaded.get_mlir_float16_accumulation());
+
+    loaded.from_value(migraphx::gpu::context{0, 1}.to_value());
+    EXPECT(not loaded.get_mlir_float16_accumulation());
+}
+
+// The same for the LDS carveout. 0 is a real request, so it is saved too; only unset is not.
+TEST_CASE(gpu_context_serialize_lds_carveout)
+{
+    migraphx::gpu::context ctx{0, 1};
+    EXPECT(not ctx.to_value().contains("lds_carveout"));
+
+    ctx.set_lds_carveout(50);
+    auto v = ctx.to_value();
+    EXPECT(v.contains("lds_carveout"));
+
+    migraphx::gpu::context loaded;
+    loaded.from_value(v);
+    EXPECT(loaded.get_lds_carveout() == 50);
+
+    ctx.set_lds_carveout(0);
+    loaded.from_value(ctx.to_value());
+    EXPECT(loaded.get_lds_carveout() == 0);
+
+    loaded.from_value(migraphx::gpu::context{0, 1}.to_value());
+    EXPECT(loaded.get_lds_carveout() == -1);
+}
+
+// And for the numCTAs and warp-specialization requests, which are saved only when not the default
+TEST_CASE(gpu_context_serialize_mlir_requests)
+{
+    using migraphx::gpu::warp_specialize_mode;
+    migraphx::gpu::context ctx{0, 1};
+    EXPECT(not ctx.to_value().contains("mlir_num_ctas"));
+    EXPECT(not ctx.to_value().contains("mlir_warp_specialize"));
+
+    ctx.set_mlir_num_ctas(4);
+    ctx.set_mlir_warp_specialize(warp_specialize_mode::force);
+    auto v = ctx.to_value();
+    EXPECT(v.contains("mlir_num_ctas"));
+    EXPECT(v.contains("mlir_warp_specialize"));
+
+    migraphx::gpu::context loaded;
+    loaded.from_value(v);
+    EXPECT(loaded.get_mlir_num_ctas() == 4);
+    EXPECT(loaded.get_mlir_warp_specialize() == warp_specialize_mode::force);
+
+    // 0 is a request too (leave the cluster sizes to rocMLIR), unlike the default of 1
+    ctx.set_mlir_num_ctas(0);
+    loaded.from_value(ctx.to_value());
+    EXPECT(loaded.get_mlir_num_ctas() == 0);
+
+    loaded.from_value(migraphx::gpu::context{0, 1}.to_value());
+    EXPECT(loaded.get_mlir_num_ctas() == 1);
+    EXPECT(loaded.get_mlir_warp_specialize() == warp_specialize_mode::off);
+}
+
+TEST_CASE(gpu_context_create_streams)
+{
+    migraphx::gpu::context ctx{0, 1};
+    ctx.create_streams(2);
+    EXPECT(ctx.get_current_device().nstreams() == 3);
+    ctx.create_streams(0);
+    EXPECT(ctx.get_current_device().nstreams() == 3);
+}
+
 TEST_CASE(context_queue)
 {
     migraphx::context ctx = migraphx::gpu::context{0, 3};

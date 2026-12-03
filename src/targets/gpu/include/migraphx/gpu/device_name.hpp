@@ -25,6 +25,7 @@
 #define MIGRAPHX_GUARD_GPU_DEVICE_NAME_HPP
 
 #include <migraphx/gpu/config.hpp>
+#include <cstddef>
 #include <string>
 
 struct hipDeviceProp_t;
@@ -38,6 +39,11 @@ struct context;
 MIGRAPHX_GPU_EXPORT std::string get_device_name();
 
 MIGRAPHX_GPU_EXPORT std::string get_gfx_name(const std::string& device_name);
+
+/// The major architecture number: 9 for gfx90a and gfx942, 11 for gfx1151, 12 for gfx1201.
+/// A '-' suffix does not change the generation: gfx1250-strict is 12, like gfx1250.
+/// Returns 0 when the name is not a gfx architecture.
+MIGRAPHX_GPU_EXPORT std::size_t get_gfx_generation(const std::string& device_name);
 
 MIGRAPHX_GPU_EXPORT int get_device_id();
 
@@ -55,10 +61,8 @@ MIGRAPHX_GPU_EXPORT bool gfx_has_mx_intrinsics(const context& ctx);
 
 MIGRAPHX_GPU_EXPORT bool gfx_has_fp8fnuz_support();
 
-#if MIGRAPHX_USE_HIPBLASLT
 MIGRAPHX_GPU_EXPORT bool gfx_default_rocblas();
 MIGRAPHX_GPU_EXPORT bool gfx_default_rocblas(const context& ctx);
-#endif
 
 MIGRAPHX_GPU_EXPORT bool hipblaslt_supported();
 MIGRAPHX_GPU_EXPORT bool hipblaslt_supported(const context& ctx);

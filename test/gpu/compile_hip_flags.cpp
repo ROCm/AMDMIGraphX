@@ -24,9 +24,10 @@
 
 #include <test.hpp>
 #include <migraphx/gpu/compile_hip.hpp>
+#include <cstdlib>
 #include <string>
 
-// MIGRAPHX_GPU_HIP_FLAGS is set by ctest. It is read once, on the first call in this process.
+// MIGRAPHX_GPU_HIP_FLAGS is set in main, before the first call. It is read once per process.
 TEST_CASE(quoted_hip_flag_stays_one_argument)
 {
     auto options                            = migraphx::gpu::compile_hip_options({}, "gfx908");
@@ -40,4 +41,18 @@ TEST_CASE(quoted_hip_flag_stays_one_argument)
     EXPECT(std::vector<std::string>(options.end() - expected.size(), options.end()) == expected);
 }
 
-int main(int argc, const char* argv[]) { test::run(argc, argv); }
+int main(int argc, const char* argv[])
+{
+    // Shell-style quoting that compile_hip_options must split into whole arguments. This is set
+    // here and not with the ctest ENVIRONMENT property because the installed test package
+    // rewrites that property inside plain double quotes, which truncates a value containing quotes.
+    const char* flags =
+        R"(-I"/opt/custom headers" -DNAME=1 -I/opt/third\ headers )"
+        R"('-DSTR="a b"' "-DX=\"q\"" "")";
+#ifdef _WIN32
+    _putenv_s("MIGRAPHX_GPU_HIP_FLAGS", flags);
+#else
+    setenv("MIGRAPHX_GPU_HIP_FLAGS", flags, 1);
+#endif
+    test::run(argc, argv);
+}

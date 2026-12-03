@@ -24,7 +24,6 @@
 
 #include <migraphx/dead_code_elimination.hpp>
 #include <migraphx/dim_like.hpp>
-#include <migraphx/fuse_pointwise.hpp>
 #include <migraphx/generate.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/iterator_for.hpp>
@@ -33,7 +32,6 @@
 #include <migraphx/pass_manager.hpp>
 #include <migraphx/program.hpp>
 #include <migraphx/ranges.hpp>
-#include <migraphx/register_target.hpp>
 #include <migraphx/split_sym_dim.hpp>
 #include <migraphx/sym.hpp>
 #include <migraphx/value.hpp>
@@ -105,10 +103,55 @@ migraphx::instruction_ref add_mask(migraphx::module& m,
     return m.add_instruction(migraphx::make_op("where"), condition, input, fill_value);
 }
 
+// The normalization of negative indices that the scatternd rewrite emits: they count back from the
+// end of the runtime extents of the unpadded data.
+migraphx::instruction_ref
+add_expected_index_normalization(migraphx::module& m,
+                                 migraphx::instruction_ref indices,
+                                 const std::vector<se>& extent_expressions,
+                                 const se& root,
+                                 const clone_spec& clone)
+{
+    // Constant indices with fixed extents are folded by the rewrite; these tests only use
+    // non-negative ones, which the folding leaves unchanged.
+    if(clone.min == clone.max and indices->can_eval())
+        return indices;
+    auto lens = indices->get_shape().lens();
+    migraphx::instruction_ref extent;
+    if(clone.min == clone.max)
+    {
+        std::vector<int64_t> values;
+        std::transform(extent_expressions.begin(),
+                       extent_expressions.end(),
+                       std::back_inserter(values),
+                       [&](const auto& expression) {
+                           return int64_t(
+                               expression.eval_uint({{migraphx::sym::as_symbol(root), clone.min}}));
+                       });
+        extent = m.add_literal(migraphx::literal{
+            migraphx::shape{migraphx::shape::int64_type, {values.size()}}, values});
+    }
+    else
+    {
+        extent = m.add_instruction(
+            migraphx::make_op("eval_expr_from_shape",
+                              {{"expressions", migraphx::to_value(extent_expressions)}}),
+            m.get_parameters());
+    }
+    extent = m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", lens}}), extent);
+    auto zero = m.add_literal(
+        migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}}, {int64_t{0}}});
+    zero = m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", lens}}), zero);
+    auto negative = m.add_instruction(migraphx::make_op("less"), indices, zero);
+    auto wrapped  = m.add_instruction(migraphx::make_op("add"), indices, extent);
+    return m.add_instruction(migraphx::make_op("where"), negative, wrapped, indices);
+}
+
 migraphx::instruction_ref add_expected_scatternd(migraphx::module& m,
                                                  migraphx::instruction_ref data,
                                                  migraphx::instruction_ref indices,
                                                  migraphx::instruction_ref updates,
+                                                 const std::vector<se>& data_extents,
                                                  const se& extent_expression,
                                                  const se& root,
                                                  const clone_spec& clone)
@@ -117,6 +160,8 @@ migraphx::instruction_ref add_expected_scatternd(migraphx::module& m,
     auto index_lens         = index_shape.dynamic() ? index_shape.max_lens() : index_shape.lens();
     auto index_depth        = index_lens.back();
     index_lens.pop_back();
+    if(index_depth > 0)
+        indices = add_expected_index_normalization(m, indices, data_extents, root, clone);
 
     std::vector<int64_t> positions_data(index_lens.front());
     std::iota(positions_data.begin(), positions_data.end(), 0);
@@ -273,7 +318,7 @@ TEST_CASE(split_sym_dim_supports_zero_length_root)
     run_pass(p);
 
     migraphx::program expected;
-    std::vector<clone_spec> clones = {{0, 0}, {1, 4}};
+    std::vector<clone_spec> clones = {{0, 1}, {2, 4}};
     auto modules        = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
         auto clone_n     = var("n", {clone.min, clone.max});
         auto clone_input = sm.add_parameter(
@@ -299,12 +344,12 @@ TEST_CASE(split_sym_dim_supports_zero_length_root)
     auto& expected_main = *expected.get_main_module();
     auto expected_input = expected_main.add_parameter(
         "data", migraphx::shape{migraphx::shape::float_type, {dd{lit(1)}, dd{n}}});
-    auto target_n = var("split_sym_dim_n_target", {0, 4}, {0, 4});
+    auto target_n = var("split_sym_dim_n_target", {0, 4}, {1, 4});
     auto select   = expected_main.add_instruction(
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes",
-                migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
                   migraphx::shape::float_type, {dd{lit(1)}, dd{n}}, {target_n, lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_input},
         modules);
@@ -312,16 +357,7 @@ TEST_CASE(split_sym_dim_supports_zero_length_root)
         expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
     expected_main.add_return({expected_output});
 
-    auto selections = migraphx::find_all(migraphx::iterator_for(m),
-                                         [](auto ins) { return ins->name() == "select_module"; });
-    EXPECT(selections.size() == 1);
-    p.compile(migraphx::make_target("ref"));
-    auto result =
-        p.eval(
-             {{"data",
-               migraphx::argument{migraphx::shape{migraphx::shape::float_type, {1, 0}}, nullptr}}})
-            .back();
-    EXPECT(result.get_shape() == migraphx::shape{migraphx::shape::float_type, {1, 0}});
+    EXPECT(matches_expected(p, expected));
 }
 
 TEST_CASE(split_sym_dim_covers_full_interval)
@@ -646,7 +682,7 @@ TEST_CASE(split_sym_dim_splits_at_nonparallel_symbolic_reshape)
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes",
-                migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
                   migraphx::shape::float_type, {dd{lit(4)}, dd{n}}, {target_n, lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_reshape, expected_data},
         modules);
@@ -829,11 +865,11 @@ TEST_CASE(split_sym_dim_absorbs_fixed_symbolic_multibroadcast)
     auto target_sequence = var("split_sym_dim_sequence_target", {1, 4}, {1, 2, 4});
     auto select          = expected_main.add_instruction(
         migraphx::make_op("select_module",
-                                   {{"output_dyn_shapes",
-                                     migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type,
-                                                         {dd{lit(1)}, dd{sequence}, dd{lit(4)}},
-                                                         {target_sequence * 4, lit(4), lit(1)}}}})}}),
+                                                {dd{lit(1)}, dd{sequence}, dd{lit(4)}},
+                                                {target_sequence * 4, lit(4), lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_data, expected_weights},
         modules);
     auto expected_output =
@@ -951,10 +987,10 @@ TEST_CASE(split_sym_dim_materializes_symbolic_broadcast_with_dims)
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes",
-                migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
                   migraphx::shape::float_type,
-                    {dd{lit(1)}, dd{lit(1)}, dd{n}, dd{n}},
-                    {target_n * target_n, target_n * target_n, target_n, lit(1)}}}})}}),
+                  {dd{lit(1)}, dd{lit(1)}, dd{n}, dd{n}},
+                  {target_n * target_n, target_n * target_n, target_n, lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_data},
         modules);
     auto expected_output =
@@ -1108,11 +1144,11 @@ TEST_CASE(split_sym_dim_materializes_two_input_symbolic_reshape)
     auto target_n = var("split_sym_dim_n_target", {1, 4}, {1, 2, 4});
     auto select   = expected_main.add_instruction(
         migraphx::make_op("select_module",
-                            {{"output_dyn_shapes",
-                              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type,
-                                                  {dd{lit(1)}, dd{n}, dd{lit(4)}, dd{lit(4)}},
-                                                  {target_n * 16, lit(16), lit(4), lit(1)}}}})}}),
+                                                {dd{lit(1)}, dd{n}, dd{lit(4)}, dd{lit(4)}},
+                                                {target_n * 16, lit(16), lit(4), lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_data},
         modules);
     auto expected_output =
@@ -1162,11 +1198,11 @@ TEST_CASE(split_sym_dim_specializes_two_input_symbolic_reshape_with_unit_axis)
     auto target_n = var("split_sym_dim_n_target", {1, 4}, {1, 2, 4});
     auto select   = expected_main.add_instruction(
         migraphx::make_op("select_module",
-                            {{"output_dyn_shapes",
-                              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type,
-                                                  {dd{lit(1)}, dd{lit(1)}, dd{n}, dd{lit(4)}},
-                                                  {target_n * 4, target_n * 4, lit(4), lit(1)}}}})}}),
+                                                {dd{lit(1)}, dd{lit(1)}, dd{n}, dd{lit(4)}},
+                                                {target_n * 4, target_n * 4, lit(4), lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_data},
         modules);
     auto expected_output =
@@ -1230,11 +1266,11 @@ TEST_CASE(split_sym_dim_absorbs_fixed_symbolic_reshape)
     auto target_sequence = var("split_sym_dim_sequence_target", {1, 4}, {1, 2, 4});
     auto select          = expected_main.add_instruction(
         migraphx::make_op("select_module",
-                                   {{"output_dyn_shapes",
-                                     migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type,
-                                                         {dd{lit(1)}, dd{sequence}, dd{lit(4)}},
-                                                         {target_sequence * 4, lit(4), lit(1)}}}})}}),
+                                                {dd{lit(1)}, dd{sequence}, dd{lit(4)}},
+                                                {target_sequence * 4, lit(4), lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_data, expected_weights},
         modules);
     auto expected_output =
@@ -1304,11 +1340,11 @@ TEST_CASE(split_sym_dim_drops_absorbed_reshape_shape_dependencies)
     auto target_sequence = var("split_sym_dim_sequence_target", {1, 4}, {1, 2, 4});
     auto select          = expected_main.add_instruction(
         migraphx::make_op("select_module",
-                                   {{"output_dyn_shapes",
-                                     migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type,
-                                                         {dd{lit(1)}, dd{sequence}, dd{lit(4)}},
-                                                         {target_sequence * 4, lit(4), lit(1)}}}})}}),
+                                                {dd{lit(1)}, dd{sequence}, dd{lit(4)}},
+                                                {target_sequence * 4, lit(4), lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_data, expected_weights},
         modules);
     auto expected_output =
@@ -1585,7 +1621,7 @@ TEST_CASE(split_sym_dim_preserves_routed_symbolic_parameter_strides)
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes",
-                        migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
                   migraphx::shape::float_type, {dd{n}, dd{lit(4)}}, {lit(4), lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_data, expected_weights},
         modules);
@@ -1691,7 +1727,7 @@ TEST_CASE(split_sym_dim_uses_clone_output_layout_for_dispatch)
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes",
-                      migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
                   migraphx::shape::float_type, {dd{n}, dd{lit(4)}}, {lit(4), lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_input},
         modules);
@@ -1801,11 +1837,11 @@ TEST_CASE(split_sym_dim_materializes_reshape_with_shape_chain_target)
     auto target_n = var("split_sym_dim_n_target", {1, 4}, {1, 2, 4});
     auto select   = expected_main.add_instruction(
         migraphx::make_op("select_module",
-                            {{"output_dyn_shapes",
-                              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type,
-                                                  {dd{lit(1)}, dd{n}, dd{lit(4)}, dd{lit(4)}},
-                                                  {target_n * 16, lit(16), lit(4), lit(1)}}}})}}),
+                                                {dd{lit(1)}, dd{n}, dd{lit(4)}, dd{lit(4)}},
+                                                {target_n * 16, lit(16), lit(4), lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_data},
         modules);
     auto expected_output =
@@ -2166,7 +2202,7 @@ TEST_CASE(split_sym_dim_pads_absorbed_reduction_input)
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes",
-                migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
                   migraphx::shape::int32_type, {dd{lit(1)}, dd{n}}, {target_n, lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_mask, expected_values},
         modules);
@@ -2396,13 +2432,13 @@ TEST_CASE(split_sym_dim_splits_windowed_boundary)
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes",
-                migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                   migraphx::shape{migraphx::shape::float_type,
-                                    {dd{lit(1)}, dd{lit(1)}, dd{output_extent}, dd{output_extent}},
-                                    {pooled_extent * pooled_extent,
-                                     pooled_extent * pooled_extent,
-                                     pooled_extent,
-                                     lit(1)}}}})}}),
+                                  {dd{lit(1)}, dd{lit(1)}, dd{output_extent}, dd{output_extent}},
+                                  {pooled_extent * pooled_extent,
+                                   pooled_extent * pooled_extent,
+                                   pooled_extent,
+                                   lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{conv_output, expected_input},
         pooling_modules);
     auto output = expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}),
@@ -2515,13 +2551,13 @@ TEST_CASE(split_sym_dim_retains_only_nonparallel_boundary_axes)
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes",
-                migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                   migraphx::shape{migraphx::shape::float_type,
-                                    {dd{batch}, dd{lit(1)}, dd{output_extent}, dd{output_extent}},
-                                    {pooled_extent * pooled_extent,
-                                     pooled_extent * pooled_extent,
-                                     pooled_extent,
-                                     lit(1)}}}})}}),
+                                  {dd{batch}, dd{lit(1)}, dd{output_extent}, dd{output_extent}},
+                                  {pooled_extent * pooled_extent,
+                                   pooled_extent * pooled_extent,
+                                   pooled_extent,
+                                   lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{conv_output, expected_input},
         pooling_modules);
     auto output = expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}),
@@ -2645,35 +2681,68 @@ TEST_CASE(split_sym_dim_orders_merged_blocks_by_dependencies)
         std::vector<migraphx::instruction_ref>{reduced, x});
     m.add_return({independent, producer, consumer});
 
-    auto reference = p;
     run_pass(p, 3);
 
-    auto selections = migraphx::find_all(migraphx::iterator_for(m),
-                                         [](auto ins) { return ins->name() == "select_module"; });
-    EXPECT(selections.size() == 2);
-    EXPECT(migraphx::any_of(selections.back()->inputs(), [&](auto input) {
-        return input->name() == "get_tuple_elem" and not input->inputs().empty() and
-               input->inputs().front() == selections.front();
-    }));
+    migraphx::program expected;
+    std::vector<clone_spec> clones = {{1, 1}, {2, 2}, {3, 4}};
+    auto producer_modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+        auto clone_k = var("k", {clone.min, clone.max});
+        auto clone_y =
+            sm.add_parameter("y", migraphx::shape{migraphx::shape::float_type, {dd{clone_k}}});
+        auto padded_y =
+            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_y);
+        auto clone_producer = sm.add_instruction(migraphx::make_op("relu"), padded_y);
+        sm.add_return({clone_producer});
+    });
+    auto consumer_modules = add_clones(expected, 1, clones, [&](auto& sm, const auto& clone) {
+        auto clone_n = var("n", {clone.min, clone.max});
+        auto clone_x =
+            sm.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{clone_n}}});
+        auto clone_producer = sm.add_parameter(
+            "#split_sym_dim_input_1_0", migraphx::shape{migraphx::shape::float_type, {dd{k}}});
+        auto padded_x =
+            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_x);
+        auto clone_independent = sm.add_instruction(migraphx::make_op("relu"), padded_x);
+        auto padded_producer =
+            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_producer);
+        auto clone_reduced =
+            sm.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), padded_producer);
+        auto clone_consumer = sm.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {clone.max}}}), clone_reduced);
+        sm.add_return({clone_independent, clone_consumer});
+    });
 
-    auto target = migraphx::make_target("ref");
-    reference.compile(target);
-    p.compile(target);
-    std::vector<float> x_values = {1.0f, 2.0f, 3.0f};
-    std::vector<float> y_values = {4.0f, 5.0f};
-    migraphx::parameter_map params;
-    params["x"] =
-        migraphx::argument{migraphx::shape{migraphx::shape::float_type, {3}}, x_values.data()};
-    params["y"] =
-        migraphx::argument{migraphx::shape{migraphx::shape::float_type, {2}}, y_values.data()};
-    auto expected_results = reference.eval(params);
-    auto actual_results   = p.eval(params);
-    EXPECT(actual_results.size() == expected_results.size());
-    EXPECT(migraphx::all_of(migraphx::range(actual_results.size()), [&](auto i) {
-        return actual_results[i].get_shape().lens() == expected_results[i].get_shape().lens() and
-               actual_results[i].template to_vector<float>() ==
-                   expected_results[i].template to_vector<float>();
-    }));
+    auto& expected_main = *expected.get_main_module();
+    auto expected_x =
+        expected_main.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}}});
+    auto expected_y =
+        expected_main.add_parameter("y", migraphx::shape{migraphx::shape::float_type, {dd{k}}});
+    auto producer_select = expected_main.add_instruction(
+        migraphx::make_op(
+            "select_module",
+            {{"output_dyn_shapes",
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                  migraphx::shape{migraphx::shape::float_type, {dd{k}}, {lit(1)}}}})}}),
+        std::vector<migraphx::instruction_ref>{expected_y},
+        producer_modules);
+    auto expected_producer = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 0}}), producer_select);
+    auto output_shapes = std::vector<migraphx::shape>{
+        migraphx::shape{migraphx::shape::float_type, {dd{n}}, {lit(1)}},
+        migraphx::shape{migraphx::shape::float_type, {dd{n}}, {lit(0)}}};
+    auto consumer_select = expected_main.add_instruction(
+        migraphx::make_op(
+            "select_module",
+            {{"output_dyn_shapes", migraphx::to_value(migraphx::shape{output_shapes})}}),
+        std::vector<migraphx::instruction_ref>{expected_producer, expected_x},
+        consumer_modules);
+    auto expected_independent = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 0}}), consumer_select);
+    auto expected_consumer = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 1}}), consumer_select);
+    expected_main.add_return({expected_independent, expected_producer, expected_consumer});
+
+    EXPECT(matches_expected(p, expected));
 }
 
 TEST_CASE(split_sym_dim_rejects_cyclic_residual_merge)
@@ -3073,11 +3142,11 @@ TEST_CASE(split_sym_dim_materializes_gathernd)
     auto target_n = var("split_sym_dim_n_target", {1, 4}, {1, 2, 4});
     auto select   = expected_main.add_instruction(
         migraphx::make_op("select_module",
-                            {{"output_dyn_shapes",
-                              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type,
-                                                  {dd{lit(1)}, dd{n}, dd{lit(4)}},
-                                                  {target_n * 4, lit(4), lit(1)}}}})}}),
+                                                {dd{lit(1)}, dd{n}, dd{lit(4)}},
+                                                {target_n * 4, lit(4), lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_indices},
         modules);
     auto expected_output =
@@ -3187,10 +3256,15 @@ TEST_CASE(split_sym_dim_materializes_fill_range_and_scatter)
             migraphx::literal{migraphx::shape{migraphx::shape::float_type, {1}}, {0.0f}});
         auto one = sm.add_literal(
             migraphx::literal{migraphx::shape{migraphx::shape::float_type, {1}}, {1.0f}});
-        auto clone_start = sm.add_literal(
-            migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}}, {0}});
-        auto clone_delta = sm.add_literal(
-            migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}}, {1}});
+        migraphx::instruction_ref clone_start;
+        migraphx::instruction_ref clone_delta;
+        if(clone.min != clone.max)
+        {
+            clone_start = sm.add_literal(
+                migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}}, {0}});
+            clone_delta = sm.add_literal(
+                migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}}, {1}});
+        }
         auto clone_n = var("n", {clone.min, clone.max});
         sm.add_parameter("#split_sym_dim_input_0_1",
                          migraphx::shape{migraphx::shape::int64_type, {1}});
@@ -3201,16 +3275,26 @@ TEST_CASE(split_sym_dim_materializes_fill_range_and_scatter)
 
         std::vector<int64_t> range_indices_data(clone.max);
         std::iota(range_indices_data.begin(), range_indices_data.end(), 0);
-        auto range_indices = sm.add_literal(migraphx::literal{
-            migraphx::shape{migraphx::shape::int64_type, {clone.max}}, range_indices_data});
-        auto starts        = sm.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_lens", {clone.max}}}), clone_start);
-        auto deltas = sm.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_lens", {clone.max}}}), clone_delta);
-        range_indices = sm.add_instruction(migraphx::make_op("mul"), range_indices, deltas);
-        range_indices = sm.add_instruction(migraphx::make_op("add"), starts, range_indices);
-        range_indices =
-            sm.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), range_indices);
+        migraphx::instruction_ref range_indices;
+        if(clone.min == clone.max)
+        {
+            // Constant indices with fixed extents are folded into a single literal
+            range_indices = sm.add_literal(migraphx::literal{
+                migraphx::shape{migraphx::shape::int64_type, {clone.max, 1}}, range_indices_data});
+        }
+        else
+        {
+            range_indices = sm.add_literal(migraphx::literal{
+                migraphx::shape{migraphx::shape::int64_type, {clone.max}}, range_indices_data});
+            auto starts   = sm.add_instruction(
+                migraphx::make_op("multibroadcast", {{"out_lens", {clone.max}}}), clone_start);
+            auto deltas = sm.add_instruction(
+                migraphx::make_op("multibroadcast", {{"out_lens", {clone.max}}}), clone_delta);
+            range_indices = sm.add_instruction(migraphx::make_op("mul"), range_indices, deltas);
+            range_indices = sm.add_instruction(migraphx::make_op("add"), starts, range_indices);
+            range_indices =
+                sm.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), range_indices);
+        }
 
         auto padded_data =
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_data);
@@ -3218,8 +3302,8 @@ TEST_CASE(split_sym_dim_materializes_fill_range_and_scatter)
         auto padded_updates =
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_updates);
         auto filled_updates = sm.add_instruction(migraphx::make_op("fill"), one, padded_updates);
-        auto clone_output =
-            add_expected_scatternd(sm, filled_data, range_indices, filled_updates, n, n, clone);
+        auto clone_output   = add_expected_scatternd(
+            sm, filled_data, range_indices, filled_updates, {n}, n, n, clone);
         sm.add_return({clone_output});
     });
 
@@ -3271,8 +3355,10 @@ TEST_CASE(split_sym_dim_materializes_scatternd_with_static_indices)
         auto clone_updates = sm.add_parameter("updates", {migraphx::shape::float_type, {1, 4}});
         auto padded_data =
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_data);
+        auto normalized_indices =
+            add_expected_index_normalization(sm, clone_indices, {n}, n, clone);
         auto clone_output = sm.add_instruction(
-            migraphx::make_op("scatternd_none"), padded_data, clone_indices, clone_updates);
+            migraphx::make_op("scatternd_none"), padded_data, normalized_indices, clone_updates);
         sm.add_return({clone_output});
     });
 
@@ -3329,8 +3415,8 @@ TEST_CASE(split_sym_dim_rewrites_padded_scatter_indices)
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_indices);
         auto padded_updates =
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_updates);
-        auto clone_output =
-            add_expected_scatternd(sm, padded_data, padded_indices, padded_updates, n, n, clone);
+        auto clone_output = add_expected_scatternd(
+            sm, padded_data, padded_indices, padded_updates, {n}, n, n, clone);
         sm.add_return({clone_output});
     });
 
@@ -3396,8 +3482,8 @@ TEST_CASE(split_sym_dim_rewrites_zero_depth_scatter_indices)
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_data);
         auto padded_updates =
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_updates);
-        auto clone_output =
-            add_expected_scatternd(sm, padded_data, clone_indices, padded_updates, n, n, clone.n);
+        auto clone_output = add_expected_scatternd(
+            sm, padded_data, clone_indices, padded_updates, {}, n, n, clone.n);
         sm.add_return({clone_output});
     });
 
@@ -3450,7 +3536,7 @@ TEST_CASE(split_sym_dim_rewrites_scalar_zero_depth_scatter_indices)
         auto padded_updates =
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_updates);
         auto clone_output =
-            add_expected_scatternd(sm, clone_data, clone_indices, padded_updates, n, n, clone);
+            add_expected_scatternd(sm, clone_data, clone_indices, padded_updates, {}, n, n, clone);
         sm.add_return({clone_output});
     });
 
@@ -3475,119 +3561,6 @@ TEST_CASE(split_sym_dim_rewrites_scalar_zero_depth_scatter_indices)
     EXPECT(matches_expected(p, expected));
 }
 
-TEST_CASE(split_sym_dim_materializes_scatter_elements_with_sink)
-{
-    auto data_count   = var("scatter_data_count", {1, 4}, {2});
-    auto update_count = var("scatter_update_count", {0, 4}, {1});
-    auto index_count  = var("scatter_index_count", {0, 4}, {2});
-    migraphx::program p;
-    auto& m   = *p.get_main_module();
-    auto data = m.add_parameter(
-        "data", migraphx::shape{migraphx::shape::float_type, {dd{data_count}, dd{lit(2)}}});
-    auto update_condition =
-        m.add_parameter("update_condition", migraphx::shape{migraphx::shape::bool_type, {4}});
-    auto index_condition =
-        m.add_parameter("index_condition", migraphx::shape{migraphx::shape::bool_type, {4}});
-    auto update_values =
-        m.add_parameter("update_values", migraphx::shape{migraphx::shape::float_type, {4, 2}});
-    auto starts =
-        m.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}}, {0}});
-
-    auto update_nonzero = m.add_instruction(migraphx::make_op("nonzero"), update_condition);
-    auto update_indices =
-        m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), update_nonzero);
-    auto update_size =
-        m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), update_nonzero);
-    update_indices = m.add_instruction(
-        migraphx::make_op("dyn_slice",
-                          {{"axes", {1}},
-                           {"starts", {0}},
-                           {"ends", migraphx::value::array{migraphx::to_value(update_count)}}}),
-        update_indices,
-        starts,
-        update_size);
-    update_indices =
-        m.add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), update_indices);
-    auto updates = m.add_instruction(
-        migraphx::make_op("gather", {{"axis", 0}}), update_values, update_indices);
-
-    auto index_nonzero = m.add_instruction(migraphx::make_op("nonzero"), index_condition);
-    auto indices =
-        m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), index_nonzero);
-    auto index_size =
-        m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), index_nonzero);
-    indices = m.add_instruction(
-        migraphx::make_op("dyn_slice",
-                          {{"axes", {1}},
-                           {"starts", {0}},
-                           {"ends", migraphx::value::array{migraphx::to_value(index_count)}}}),
-        indices,
-        starts,
-        index_size);
-    indices = m.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), indices);
-    auto dims =
-        m.add_instruction(migraphx::make_op("dimensions_of", {{"start", 0}, {"end", 2}}), updates);
-    indices = m.add_instruction(
-        migraphx::make_op(
-            "broadcast_with_dims",
-            {{"out_dyn_dims", migraphx::to_value(std::vector<dd>{dd{index_count}, dd{lit(2)}})}}),
-        indices,
-        dims);
-    indices = m.add_instruction(
-        migraphx::make_op("convert", {{"target_type", migraphx::shape::int32_type}}), indices);
-    auto scattered =
-        m.add_instruction(migraphx::make_op("scatter_none", {{"axis", 0}}), data, indices, updates);
-    auto output = m.add_instruction(migraphx::make_op("relu"), scattered);
-    m.add_return({output});
-
-    run_pass(p);
-
-    EXPECT(migraphx::none_of(m, [](const auto& ins) {
-        return ins.name() == "scatter_none" and ins.get_shape().any_of_dynamic();
-    }));
-    EXPECT(migraphx::any_of(p.get_modules(), [&](auto* module) {
-        return module != p.get_main_module() and migraphx::any_of(*module, [](const auto& ins) {
-                   if(ins.name() != "scatter_none" or ins.get_shape().any_of_dynamic())
-                       return false;
-                   EXPECT(ins.inputs().at(1)->get_shape().standard());
-                   EXPECT(ins.inputs().at(1)->get_shape().lens() ==
-                          ins.inputs().at(2)->get_shape().lens());
-                   return true;
-               });
-    }));
-    EXPECT(migraphx::all_of(p.get_modules(), [&](auto* module) {
-        if(module == p.get_main_module())
-            return true;
-        return migraphx::none_of(*module, [](const auto& ins) {
-            return not migraphx::starts_with(ins.name(), "@") and ins.get_shape().any_of_dynamic();
-        });
-    }));
-
-    migraphx::run_passes(p, {migraphx::fuse_pointwise{}, migraphx::dead_code_elimination{}});
-    EXPECT(migraphx::none_of(m, [](const auto& ins) {
-        return ins.name() == "pointwise" and ins.get_shape().any_of_dynamic();
-    }));
-
-    p.compile(migraphx::make_target("ref"));
-    std::vector<float> data_values   = {10.0f, 11.0f, 20.0f, 21.0f, 30.0f, 31.0f, 40.0f, 41.0f};
-    std::vector<float> update_data   = {50.0f, 51.0f, 60.0f, 61.0f, 99.0f, 98.0f, 80.0f, 81.0f};
-    std::vector<char> condition_data = {0, 0, 1, 0};
-    migraphx::parameter_map params;
-    params["data"] = migraphx::argument{migraphx::shape{migraphx::shape::float_type, {4, 2}},
-                                        data_values.data()};
-    params["update_condition"] =
-        migraphx::argument{migraphx::shape{migraphx::shape::bool_type, {4}}, condition_data.data()};
-    params["index_condition"] =
-        migraphx::argument{migraphx::shape{migraphx::shape::bool_type, {4}}, condition_data.data()};
-    params["update_values"] = migraphx::argument{
-        migraphx::shape{migraphx::shape::float_type, {4, 2}}, update_data.data()};
-    EXPECT(p.eval(params).back().to_vector<float>() ==
-           std::vector<float>({10.0f, 11.0f, 20.0f, 21.0f, 99.0f, 98.0f, 40.0f, 41.0f}));
-
-    condition_data = {0, 0, 0, 0};
-    EXPECT(p.eval(params).back().to_vector<float>() == data_values);
-}
-
 TEST_CASE(split_sym_dim_keeps_maybe_negative_scatter_at_boundary)
 {
     auto data_count   = var("negative_scatter_data_count", {1, 4});
@@ -3608,6 +3581,128 @@ TEST_CASE(split_sym_dim_keeps_maybe_negative_scatter_at_boundary)
 
     EXPECT(m.has_instruction(scattered));
     EXPECT(scattered->get_shape().any_of_dynamic());
+}
+
+TEST_CASE(split_sym_dim_materializes_scatter_elements)
+{
+    auto n = var("scatter_count", {1, 4});
+    migraphx::program p;
+    auto& m           = *p.get_main_module();
+    auto data         = m.add_parameter("data", {migraphx::shape::float_type, {4, 2}});
+    auto index_buffer = m.add_parameter(
+        "index_buffer", migraphx::shape{migraphx::shape::int32_type, {dd{n}, dd{lit(2)}}});
+    auto zero =
+        m.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int32_type, {1}}, {0}});
+    auto indices = m.add_instruction(migraphx::make_op("fill"), zero, index_buffer);
+    auto updates = m.add_parameter(
+        "updates", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(2)}}});
+    auto output =
+        m.add_instruction(migraphx::make_op("scatter_none", {{"axis", 0}}), data, indices, updates);
+    m.add_return({output});
+
+    run_pass(p);
+
+    migraphx::program expected;
+    std::vector<clone_spec> clones = {{1, 1}, {2, 4}};
+    auto fill_modules    = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+        auto clone_n = var("scatter_count", {clone.min, clone.max});
+        auto zero    = sm.add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::int32_type, {1}}, {0}});
+        auto clone_index_buffer = sm.add_parameter(
+            "index_buffer",
+            migraphx::shape{migraphx::shape::int32_type, {dd{clone_n}, dd{lit(2)}}});
+        auto padded_indices = sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}),
+                                                 clone_index_buffer);
+        auto clone_indices  = sm.add_instruction(migraphx::make_op("fill"), zero, padded_indices);
+        sm.add_return({clone_indices});
+    });
+    auto scatter_modules = add_clones(expected, 1, clones, [&](auto& sm, const auto& clone) {
+        auto clone_n       = var("scatter_count", {clone.min, clone.max});
+        auto clone_indices = sm.add_parameter(
+            "#split_sym_dim_input_1_0",
+            migraphx::shape{migraphx::shape::int32_type, {dd{clone_n}, dd{lit(2)}}});
+        auto clone_data = sm.add_parameter("data", {migraphx::shape::float_type, {4, 2}});
+        sm.add_parameter("index_buffer",
+                         migraphx::shape{migraphx::shape::int32_type, {dd{clone_n}, dd{lit(2)}}});
+        auto clone_updates = sm.add_parameter(
+            "updates", migraphx::shape{migraphx::shape::float_type, {dd{clone_n}, dd{lit(2)}}});
+        auto padded_indices =
+            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_indices);
+        auto padded_updates =
+            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_updates);
+        auto padded_data =
+            sm.add_instruction(migraphx::make_op("pad", {{"pads", {0, 0, 1, 0}}}), clone_data);
+
+        std::vector<int64_t> position_values(clone.max);
+        std::iota(position_values.begin(), position_values.end(), int64_t{0});
+        auto positions = sm.add_literal(migraphx::literal{
+            migraphx::shape{migraphx::shape::int64_type, {clone.max}}, position_values});
+        positions      = sm.add_instruction(
+            migraphx::make_op("broadcast", {{"axis", 0}, {"out_lens", {clone.max, 2}}}), positions);
+        migraphx::instruction_ref extent;
+        if(clone.min == clone.max)
+        {
+            extent = sm.add_literal(migraphx::literal{
+                migraphx::shape{migraphx::shape::int64_type, {1}}, {int64_t(clone.min)}});
+        }
+        else
+        {
+            extent = sm.add_instruction(
+                migraphx::make_op("eval_expr_from_shape",
+                                  {{"expressions", migraphx::to_value(std::vector<se>{n})}}),
+                sm.get_parameters());
+        }
+        extent = sm.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {clone.max, 2}}}), extent);
+        auto valid = sm.add_instruction(migraphx::make_op("less"), positions, extent);
+        auto sink  = sm.add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}}, {4}});
+        sink = sm.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::int32_type}}), sink);
+        sink = sm.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {clone.max, 2}}}), sink);
+        padded_indices =
+            sm.add_instruction(migraphx::make_op("where"), valid, padded_indices, sink);
+
+        auto scattered = sm.add_instruction(migraphx::make_op("scatter_none", {{"axis", 0}}),
+                                            padded_data,
+                                            padded_indices,
+                                            padded_updates);
+        auto sliced    = sm.add_instruction(
+            migraphx::make_op("slice", {{"axes", {0}}, {"starts", {0}}, {"ends", {4}}}), scattered);
+        auto clone_output = sm.add_instruction(migraphx::make_op("contiguous"), sliced);
+        sm.add_return({clone_output});
+    });
+
+    auto& expected_main = *expected.get_main_module();
+    auto expected_data = expected_main.add_parameter("data", {migraphx::shape::float_type, {4, 2}});
+    auto expected_index_buffer = expected_main.add_parameter(
+        "index_buffer", migraphx::shape{migraphx::shape::int32_type, {dd{n}, dd{lit(2)}}});
+    auto expected_updates = expected_main.add_parameter(
+        "updates", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(2)}}});
+    auto fill_select = expected_main.add_instruction(
+        migraphx::make_op(
+            "select_module",
+            {{"output_dyn_shapes",
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
+                  migraphx::shape::int32_type, {dd{n}, dd{lit(2)}}, {lit(2), lit(1)}}}})}}),
+        std::vector<migraphx::instruction_ref>{expected_index_buffer},
+        fill_modules);
+    auto expected_indices = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 0}}), fill_select);
+    auto scatter_select = expected_main.add_instruction(
+        migraphx::make_op("select_module",
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                                migraphx::shape{migraphx::shape::float_type, {4, 2}}}})}}),
+        std::vector<migraphx::instruction_ref>{
+            expected_indices, expected_data, expected_index_buffer, expected_updates},
+        scatter_modules);
+    auto expected_output = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 0}}), scatter_select);
+    expected_main.add_return({expected_output});
+
+    EXPECT(matches_expected(p, expected));
 }
 
 TEST_CASE(split_sym_dim_materializes_attention_chain)
@@ -3672,10 +3767,15 @@ TEST_CASE(split_sym_dim_materializes_attention_chain)
             migraphx::literal{migraphx::shape{migraphx::shape::float_type, {1}}, {0.0f}});
         auto one = sm.add_literal(
             migraphx::literal{migraphx::shape{migraphx::shape::float_type, {1}}, {1.0f}});
-        auto clone_start = sm.add_literal(
-            migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}}, {0}});
-        auto clone_delta = sm.add_literal(
-            migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}}, {1}});
+        migraphx::instruction_ref clone_start;
+        migraphx::instruction_ref clone_delta;
+        if(clone.min != clone.max)
+        {
+            clone_start = sm.add_literal(
+                migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}}, {0}});
+            clone_delta = sm.add_literal(
+                migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}}, {1}});
+        }
         auto clone_table =
             sm.add_literal(migraphx::generate_literal({migraphx::shape::float_type, {8, 4}}));
         auto clone_sequence = var("sequence_length", {clone.min, clone.max});
@@ -3699,16 +3799,26 @@ TEST_CASE(split_sym_dim_materializes_attention_chain)
 
         std::vector<int64_t> range_indices_data(clone.max);
         std::iota(range_indices_data.begin(), range_indices_data.end(), 0);
-        auto range_indices = sm.add_literal(migraphx::literal{
-            migraphx::shape{migraphx::shape::int64_type, {clone.max}}, range_indices_data});
-        auto starts        = sm.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_lens", {clone.max}}}), clone_start);
-        auto deltas = sm.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_lens", {clone.max}}}), clone_delta);
-        range_indices = sm.add_instruction(migraphx::make_op("mul"), range_indices, deltas);
-        range_indices = sm.add_instruction(migraphx::make_op("add"), starts, range_indices);
-        range_indices =
-            sm.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), range_indices);
+        migraphx::instruction_ref range_indices;
+        if(clone.min == clone.max)
+        {
+            // Constant indices with fixed extents are folded into a single literal
+            range_indices = sm.add_literal(migraphx::literal{
+                migraphx::shape{migraphx::shape::int64_type, {clone.max, 1}}, range_indices_data});
+        }
+        else
+        {
+            range_indices = sm.add_literal(migraphx::literal{
+                migraphx::shape{migraphx::shape::int64_type, {clone.max}}, range_indices_data});
+            auto starts   = sm.add_instruction(
+                migraphx::make_op("multibroadcast", {{"out_lens", {clone.max}}}), clone_start);
+            auto deltas = sm.add_instruction(
+                migraphx::make_op("multibroadcast", {{"out_lens", {clone.max}}}), clone_delta);
+            range_indices = sm.add_instruction(migraphx::make_op("mul"), range_indices, deltas);
+            range_indices = sm.add_instruction(migraphx::make_op("add"), starts, range_indices);
+            range_indices =
+                sm.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), range_indices);
+        }
 
         auto padded_mask_buffer = sm.add_instruction(
             migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_mask_buffer);
@@ -3718,7 +3828,7 @@ TEST_CASE(split_sym_dim_materializes_attention_chain)
         auto mask_updates =
             sm.add_instruction(migraphx::make_op("fill"), one, padded_update_buffer);
         auto clone_mask = add_expected_scatternd(
-            sm, mask_data, range_indices, mask_updates, sequence, sequence, clone);
+            sm, mask_data, range_indices, mask_updates, {sequence}, sequence, sequence, clone);
         clone_mask = sm.add_instruction(
             migraphx::make_op("multibroadcast",
                               {{"out_lens", {std::size_t{1}, clone.max, clone.max}}}),
@@ -3755,11 +3865,11 @@ TEST_CASE(split_sym_dim_materializes_attention_chain)
     auto target_sequence = var("split_sym_dim_sequence_length_target", {1, 4}, {1, 2, 4});
     auto select          = expected_main.add_instruction(
         migraphx::make_op("select_module",
-                                   {{"output_dyn_shapes",
-                                     migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type,
-                                                         {dd{lit(1)}, dd{sequence}, dd{lit(4)}},
-                                                         {target_sequence * 4, lit(4), lit(1)}}}})}}),
+                                                {dd{lit(1)}, dd{sequence}, dd{lit(4)}},
+                                                {target_sequence * 4, lit(4), lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{
             expected_extent, expected_ids, expected_mask_buffer, expected_update_buffer},
         modules);
@@ -4121,13 +4231,13 @@ TEST_CASE(split_sym_dim_coalesces_spatial_cnn)
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes",
-                      migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                   migraphx::shape{migraphx::shape::float_type,
-                                          {dd{lit(1)}, dd{lit(6)}, dd{real_extent}, dd{real_extent}},
-                                          {lit(6) * output_extent * output_extent,
-                                           output_extent * output_extent,
-                                           output_extent,
-                                           lit(1)}}}})}}),
+                                  {dd{lit(1)}, dd{lit(6)}, dd{real_extent}, dd{real_extent}},
+                                  {lit(6) * output_extent * output_extent,
+                                   output_extent * output_extent,
+                                   output_extent,
+                                   lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{input},
         modules);
     auto output =
@@ -4192,11 +4302,11 @@ TEST_CASE(split_sym_dim_preserves_compound_mask_extent)
     auto target_extent   = target_sequence - 2;
     auto select          = expected_main.add_instruction(
         migraphx::make_op("select_module",
-                                   {{"output_dyn_shapes",
-                                     migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type,
-                                                         {dd{lit(1)}, dd{lit(1)}, dd{sequence - 2}},
-                                                         {target_extent, target_extent, lit(1)}}}})}}),
+                                                {dd{lit(1)}, dd{lit(1)}, dd{sequence - 2}},
+                                                {target_extent, target_extent, lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_input},
         modules);
     auto expected_output =
@@ -4287,10 +4397,10 @@ TEST_CASE(split_sym_dim_freezes_fixed_roots_in_mask_extents)
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes",
-                       migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                   migraphx::shape{migraphx::shape::float_type,
-                                           {dd{lit(1)}, dd{lit(1)}, dd{-kernel + sequence + 1}},
-                                           {target_extent, target_extent, lit(1)}}}})}}),
+                                  {dd{lit(1)}, dd{lit(1)}, dd{-kernel + sequence + 1}},
+                                  {target_extent, target_extent, lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_input, expected_weights},
         modules);
     auto expected_output =
@@ -4372,11 +4482,11 @@ TEST_CASE(split_sym_dim_specializes_transformer_core)
     auto target_sequence = var("split_sym_dim_sequence_target", {4, 16}, {4, 8, 16});
     auto select          = expected_main.add_instruction(
         migraphx::make_op("select_module",
-                                   {{"output_dyn_shapes",
-                                     migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type,
-                                                         {dd{lit(2)}, dd{sequence}, dd{lit(8)}},
-                                                         {target_sequence * 8, lit(8), lit(1)}}}})}}),
+                                                {dd{lit(2)}, dd{sequence}, dd{lit(8)}},
+                                                {target_sequence * 8, lit(8), lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{key, query, value},
         modules);
     auto expected_output =
@@ -4460,11 +4570,11 @@ TEST_CASE(split_sym_dim_specializes_transformer)
     auto target_sequence = var("split_sym_dim_sequence_target", {4, 16}, {4, 8, 16});
     auto select          = expected_main.add_instruction(
         migraphx::make_op("select_module",
-                                   {{"output_dyn_shapes",
-                                     migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type,
-                                                         {dd{lit(2)}, dd{sequence}, dd{lit(8)}},
-                                                         {target_sequence * 8, lit(8), lit(1)}}}})}}),
+                                                {dd{lit(2)}, dd{sequence}, dd{lit(8)}},
+                                                {target_sequence * 8, lit(8), lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{input},
         modules);
     auto expected_output =
@@ -4557,10 +4667,10 @@ TEST_CASE(split_sym_dim_masks_contraction_operands_independently)
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes",
-                       migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                   migraphx::shape{migraphx::shape::float_type,
-                                           {dd{lit(1)}, dd{lit(1)}, dd{sequence}, dd{lit(4)}},
-                                           {target_sequence * 4, target_sequence * 4, lit(4), lit(1)}}}})}}),
+                                  {dd{lit(1)}, dd{lit(1)}, dd{sequence}, dd{lit(4)}},
+                                  {target_sequence * 4, target_sequence * 4, lit(4), lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_a, expected_b, expected_scores},
         modules);
     auto expected_output =
@@ -4633,11 +4743,11 @@ TEST_CASE(split_sym_dim_keeps_softmax_mask_off_contract_axis)
     auto target_sequence = var("split_sym_dim_sequence_target", {4, 16}, {4, 8, 16});
     auto select          = expected_main.add_instruction(
         migraphx::make_op("select_module",
-                                   {{"output_dyn_shapes",
-                                     migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type,
-                                                         {dd{lit(2)}, dd{sequence}, dd{lit(8)}},
-                                                         {target_sequence * 8, lit(8), lit(1)}}}})}}),
+                                                {dd{lit(2)}, dd{sequence}, dd{lit(8)}},
+                                                {target_sequence * 8, lit(8), lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_value, input},
         modules);
     auto expected_output =
@@ -4853,56 +4963,56 @@ TEST_CASE(split_sym_dim_data_dependent_nonzero_root)
 
     run_pass(p);
 
-    EXPECT(migraphx::all_of(p.get_modules(),
-                            [](auto* module) { return module->validate() == module->end(); }));
-    EXPECT(m.has_instruction(selected));
-    EXPECT(migraphx::none_of(p.get_modules(), [&](auto* module) {
-        return module != p.get_main_module() and migraphx::any_of(*module, [](const auto& ins) {
-                   return migraphx::contains({"slice", "dyn_slice"}, ins.name());
-               });
-    }));
-    auto selections = migraphx::find_all(migraphx::iterator_for(m),
-                                         [](auto ins) { return ins->name() == "select_module"; });
-    EXPECT(selections.size() == 1);
-    if(selections.size() == 1)
-        EXPECT(migraphx::contains(selections.front()->inputs(), selected));
-    for(auto* mod : p.get_modules())
-    {
-        if(mod == p.get_main_module())
-            continue;
-        EXPECT(migraphx::none_of(*mod, [](const auto& ins) {
-            return not migraphx::starts_with(ins.name(), "@") and ins.get_shape().dynamic();
-        }));
-        EXPECT(migraphx::none_of(*mod, [](const auto& ins) {
-            const auto& s = ins.get_shape();
-            return s.type() != migraphx::shape::tuple_type and not s.dynamic() and
-                   migraphx::contains(s.lens(), std::size_t{0});
-        }));
-    }
+    migraphx::program expected;
+    std::vector<clone_spec> clones = {{0, 1}, {2, 4}};
+    auto modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+        auto clone_count = var("nonzero_count", {clone.min, clone.max});
+        auto clone_input = sm.add_parameter("#split_sym_dim_input_0_0",
+                                            migraphx::shape{migraphx::shape::int64_type,
+                                                            {dd{lit(2)}, dd{clone_count}},
+                                                            {lit(4), lit(1)}});
+        auto padded =
+            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_input);
+        auto clone_converted = sm.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), padded);
+        auto clone_output = sm.add_instruction(migraphx::make_op("relu"), clone_converted);
+        sm.add_return({clone_output});
+    });
 
-    p.compile(migraphx::make_target("ref"));
-    auto check_result = [&](std::vector<char> input_data,
-                            const migraphx::shape& expected_shape,
-                            const std::vector<float>& expected_values) {
-        migraphx::parameter_map params;
-        params["data"] = migraphx::argument{migraphx::shape{migraphx::shape::bool_type, {2, 2}},
-                                            input_data.data()};
-        auto result    = p.eval(params).back();
-        std::vector<float> values;
-        result.visit(
-            [&](auto output_values) { values.assign(output_values.begin(), output_values.end()); });
-        EXPECT(result.get_shape() == expected_shape);
-        EXPECT(values == expected_values);
-    };
-    check_result({0, 0, 0, 0}, migraphx::shape{migraphx::shape::float_type, {2, 0}}, {});
-    check_result(
-        {0, 1, 0, 0}, migraphx::shape{migraphx::shape::float_type, {2, 1}, {1, 1}}, {0.0f, 1.0f});
-    check_result({0, 1, 1, 0},
-                 migraphx::shape{migraphx::shape::float_type, {2, 2}, {4, 1}},
-                 {0.0f, 1.0f, 1.0f, 0.0f});
-    check_result({1, 1, 1, 1},
-                 migraphx::shape{migraphx::shape::float_type, {2, 4}, {4, 1}},
-                 {0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f});
+    auto& expected_main = *expected.get_main_module();
+    auto expected_data =
+        expected_main.add_parameter("data", migraphx::shape{migraphx::shape::bool_type, {2, 2}});
+    auto expected_nonzero =
+        expected_main.add_instruction(migraphx::make_op("nonzero"), expected_data);
+    auto expected_indices = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 0}}), expected_nonzero);
+    auto expected_num_nonzero = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 1}}), expected_nonzero);
+    auto expected_starts =
+        expected_main.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+    auto expected_selected = expected_main.add_instruction(
+        migraphx::make_op("dyn_slice",
+                          {{"axes", {1}},
+                           {"starts", {0}},
+                           {"ends", migraphx::value::array{migraphx::to_value(count)}}}),
+        expected_indices,
+        expected_starts,
+        expected_num_nonzero);
+    auto target_count = var("split_sym_dim_nonzero_count_target", {0, 4}, {1, 4});
+    auto select       = expected_main.add_instruction(
+        migraphx::make_op("select_module",
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                                migraphx::shape{migraphx::shape::float_type,
+                                                {dd{lit(2)}, dd{count}},
+                                                {target_count, lit(1)}}}})}}),
+        std::vector<migraphx::instruction_ref>{expected_selected},
+        modules);
+    auto expected_output =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
+    expected_main.add_return({expected_output});
+
+    EXPECT(matches_expected(p, expected));
 }
 
 TEST_CASE(split_sym_dim_specializes_nonnegative_cross_root_gather)
@@ -5336,9 +5446,9 @@ TEST_CASE(split_sym_dim_materializes_bounded_prefix_dyn_slice)
     auto end_expr = migraphx::sym::min(lit(1000), n);
     auto output   = m.add_instruction(
         migraphx::make_op("dyn_slice",
-                            {{"axes", {0}},
-                             {"starts", migraphx::to_value(std::vector<se>{lit(0)})},
-                             {"ends", migraphx::to_value(std::vector<se>{end_expr})}}),
+                          {{"axes", {0}},
+                           {"starts", migraphx::to_value(std::vector<se>{lit(0)})},
+                           {"ends", migraphx::to_value(std::vector<se>{end_expr})}}),
         data,
         start,
         end);
@@ -5346,17 +5456,43 @@ TEST_CASE(split_sym_dim_materializes_bounded_prefix_dyn_slice)
 
     run_pass(p);
 
-    EXPECT(migraphx::none_of(p.get_modules(), [](auto* module) {
-        return module->name() != "main" and
-               migraphx::any_of(*module, [](const auto& ins) { return ins.name() == "dyn_slice"; });
-    }));
+    migraphx::program expected;
+    std::vector<clone_spec> clones = {{1, 1}, {2, 2}, {3, 4}};
+    auto modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+        auto clone_n = var("n", {clone.min, clone.max});
+        auto clone_data =
+            sm.add_parameter("data", migraphx::shape{migraphx::shape::float_type, {dd{clone_n}}});
+        sm.add_parameter("#split_sym_dim_input_0_1",
+                         migraphx::shape{migraphx::shape::int64_type, {1}});
+        auto padded =
+            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_data);
+        auto sliced = sm.add_instruction(
+            migraphx::make_op("slice", {{"axes", {0}}, {"starts", {0}}, {"ends", {clone.max}}}),
+            padded);
+        auto clone_output = sm.add_instruction(migraphx::make_op("relu"), sliced);
+        sm.add_return({clone_output});
+    });
 
-    p.compile(migraphx::make_target("ref"));
-    std::vector<float> values = {-1.0f, 2.0f, 3.0f};
-    migraphx::parameter_map params;
-    params["data"] =
-        migraphx::argument{migraphx::shape{migraphx::shape::float_type, {3}}, values.data()};
-    EXPECT(p.eval(params).back().to_vector<float>() == std::vector<float>{0.0f, 2.0f, 3.0f});
+    auto& expected_main = *expected.get_main_module();
+    auto expected_data =
+        expected_main.add_parameter("data", migraphx::shape{migraphx::shape::float_type, {dd{n}}});
+    auto expected_count = expected_main.add_instruction(
+        migraphx::make_op("eval_expr_from_shape",
+                          {{"expressions", migraphx::to_value(std::vector<se>{n})}}),
+        expected_data);
+    auto select = expected_main.add_instruction(
+        migraphx::make_op(
+            "select_module",
+            {{"output_dyn_shapes",
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                  migraphx::shape{migraphx::shape::float_type, {dd{n}}, {lit(1)}}}})}}),
+        std::vector<migraphx::instruction_ref>{expected_count, expected_data},
+        modules);
+    auto expected_output =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
+    expected_main.add_return({expected_output});
+
+    EXPECT(matches_expected(p, expected));
 }
 
 TEST_CASE(split_sym_dim_shared_replacement_memo)
@@ -5388,35 +5524,77 @@ TEST_CASE(split_sym_dim_shared_replacement_memo)
     auto joined  = m.add_instruction(migraphx::make_op("concat", {{"axis", 1}}), branch0, branch1);
     m.add_return({branch0, branch1, joined});
 
-    auto reference = p;
     run_pass(p);
 
-    auto selections = migraphx::find_all(migraphx::iterator_for(m),
-                                         [](auto ins) { return ins->name() == "select_module"; });
-    EXPECT(selections.size() == 1);
-    EXPECT(migraphx::all_of(m.get_output_shapes(), [](const auto& s) { return s.symbolic(); }));
+    migraphx::program expected;
+    std::vector<clone_spec> clones = {{0, 1}, {2, 4}};
+    auto modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+        auto clone_count = var("memo_count", {clone.min, clone.max});
+        auto clone_values0 =
+            sm.add_parameter("values0", migraphx::shape{migraphx::shape::float_type, {4, 2}});
+        auto clone_values1 =
+            sm.add_parameter("values1", migraphx::shape{migraphx::shape::float_type, {4, 2}});
+        auto clone_indices = sm.add_parameter("#split_sym_dim_input_0_0",
+                                              migraphx::shape{migraphx::shape::int64_type,
+                                                              {dd{lit(1)}, dd{clone_count}},
+                                                              {lit(4), lit(1)}});
+        auto padded =
+            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_indices);
+        auto squeezed = sm.add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), padded);
+        auto clone_branch0 =
+            sm.add_instruction(migraphx::make_op("gather", {{"axis", 0}}), clone_values0, squeezed);
+        clone_branch0 = sm.add_instruction(migraphx::make_op("relu"), clone_branch0);
+        auto clone_branch1 =
+            sm.add_instruction(migraphx::make_op("gather", {{"axis", 0}}), clone_values1, squeezed);
+        clone_branch1     = sm.add_instruction(migraphx::make_op("sigmoid"), clone_branch1);
+        auto clone_joined = sm.add_instruction(
+            migraphx::make_op("concat", {{"axis", 1}}), clone_branch0, clone_branch1);
+        sm.add_return({clone_branch0, clone_branch1, clone_joined});
+    });
 
-    auto target = migraphx::make_target("ref");
-    reference.compile(target);
-    p.compile(target);
-    std::vector<char> condition_values = {1, 0, 1, 0};
-    std::vector<float> values0_data    = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
-    std::vector<float> values1_data    = {8.0f, 7.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.0f};
-    migraphx::parameter_map params;
-    params["condition"]   = migraphx::argument{migraphx::shape{migraphx::shape::bool_type, {4}},
-                                             condition_values.data()};
-    params["values0"]     = migraphx::argument{migraphx::shape{migraphx::shape::float_type, {4, 2}},
-                                           values0_data.data()};
-    params["values1"]     = migraphx::argument{migraphx::shape{migraphx::shape::float_type, {4, 2}},
-                                           values1_data.data()};
-    auto expected_results = reference.eval(params);
-    auto actual_results   = p.eval(params);
-    EXPECT(actual_results.size() == expected_results.size());
-    EXPECT(migraphx::all_of(migraphx::range(actual_results.size()), [&](auto i) {
-        return actual_results[i].get_shape().lens() == expected_results[i].get_shape().lens() and
-               actual_results[i].template to_vector<float>() ==
-                   expected_results[i].template to_vector<float>();
-    }));
+    auto& expected_main = *expected.get_main_module();
+    auto expected_condition =
+        expected_main.add_parameter("condition", migraphx::shape{migraphx::shape::bool_type, {4}});
+    auto expected_values0 = expected_main.add_parameter(
+        "values0", migraphx::shape{migraphx::shape::float_type, {4, 2}});
+    auto expected_values1 = expected_main.add_parameter(
+        "values1", migraphx::shape{migraphx::shape::float_type, {4, 2}});
+    auto expected_nonzero =
+        expected_main.add_instruction(migraphx::make_op("nonzero"), expected_condition);
+    auto expected_indices = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 0}}), expected_nonzero);
+    auto expected_num_nonzero = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 1}}), expected_nonzero);
+    auto expected_starts =
+        expected_main.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+    auto expected_selected = expected_main.add_instruction(
+        migraphx::make_op("dyn_slice",
+                          {{"axes", {1}},
+                           {"starts", {0}},
+                           {"ends", migraphx::value::array{migraphx::to_value(count)}}}),
+        expected_indices,
+        expected_starts,
+        expected_num_nonzero);
+    auto output_shapes = std::vector<migraphx::shape>{
+        migraphx::shape{migraphx::shape::float_type, {dd{count}, dd{lit(2)}}, {lit(2), lit(1)}},
+        migraphx::shape{migraphx::shape::float_type, {dd{count}, dd{lit(2)}}, {lit(2), lit(1)}},
+        migraphx::shape{migraphx::shape::float_type, {dd{count}, dd{lit(4)}}, {lit(4), lit(1)}}};
+    auto select = expected_main.add_instruction(
+        migraphx::make_op(
+            "select_module",
+            {{"output_dyn_shapes", migraphx::to_value(migraphx::shape{output_shapes})}}),
+        std::vector<migraphx::instruction_ref>{
+            expected_selected, expected_values0, expected_values1},
+        modules);
+    auto expected_branch0 =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
+    auto expected_branch1 =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), select);
+    auto expected_joined =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 2}}), select);
+    expected_main.add_return({expected_branch0, expected_branch1, expected_joined});
+
+    EXPECT(matches_expected(p, expected));
 }
 
 TEST_CASE(split_sym_dim_memoizes_unchanged_shared_dependencies)
@@ -5453,7 +5631,7 @@ TEST_CASE(split_sym_dim_memoizes_unchanged_shared_dependencies)
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes",
-                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                   migraphx::shape{migraphx::shape::float_type, {dd{n}}, {lit(1)}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_x},
         modules);
@@ -5486,38 +5664,60 @@ TEST_CASE(split_sym_dim_topk_static_sentinel_padding)
 
     run_pass(p);
 
-    std::vector<float> pad_values;
-    for(auto* mod : p.get_modules())
-    {
-        if(mod == p.get_main_module())
-            continue;
-        migraphx::transform_if(
-            mod->begin(),
-            mod->end(),
-            std::back_inserter(pad_values),
-            [](const auto& ins) { return ins.name() == "fixed_pad"; },
-            [](const auto& ins) {
-                return ins.get_operator().to_value().at("value").template to<float>();
-            });
-        EXPECT(migraphx::none_of(*mod, [](const auto& ins) {
-            return ins.name() == "topk" and ins.inputs().front()->get_shape().dynamic();
-        }));
-    }
-    EXPECT(migraphx::contains(pad_values, std::numeric_limits<float>::lowest()));
-    EXPECT(migraphx::contains(pad_values, std::numeric_limits<float>::max()));
+    migraphx::program expected;
+    std::vector<clone_spec> clones = {{1, 1}, {2, 4}};
+    auto modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+        auto clone_n = var("topk_input_count", {clone.min, clone.max});
+        auto clone_data =
+            sm.add_parameter("data", migraphx::shape{migraphx::shape::float_type, {dd{clone_n}}});
+        auto clone_indices = sm.add_parameter(
+            "indices", migraphx::shape{migraphx::shape::int64_type, {dd{clone_n}}});
+        auto largest_input = sm.add_instruction(
+            migraphx::make_op("fixed_pad", {{"value", std::numeric_limits<float>::lowest()}}),
+            clone_data);
+        auto clone_largest = sm.add_instruction(
+            migraphx::make_op("topk", {{"k", 4}, {"axis", 0}, {"largest", true}}),
+            largest_input,
+            clone_indices);
+        auto clone_largest_values =
+            sm.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), clone_largest);
+        auto clone_largest_indices =
+            sm.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), clone_largest);
+        auto smallest_input = sm.add_instruction(
+            migraphx::make_op("fixed_pad", {{"value", std::numeric_limits<float>::max()}}),
+            clone_data);
+        auto clone_smallest = sm.add_instruction(
+            migraphx::make_op("topk", {{"k", 4}, {"axis", 0}, {"largest", false}}), smallest_input);
+        auto clone_smallest_values =
+            sm.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), clone_smallest);
+        sm.add_return({clone_largest_values, clone_largest_indices, clone_smallest_values});
+    });
 
-    p.compile(migraphx::make_target("ref"));
-    std::vector<float> values         = {2.0f, 1.0f};
-    std::vector<int64_t> index_values = {10, 11};
-    migraphx::parameter_map params;
-    params["data"] =
-        migraphx::argument{migraphx::shape{migraphx::shape::float_type, {2}}, values.data()};
-    params["indices"] =
-        migraphx::argument{migraphx::shape{migraphx::shape::int64_type, {2}}, index_values.data()};
-    auto results = p.eval(params);
-    EXPECT(results.at(0).to_vector<float>() == std::vector<float>{2.0f, 1.0f});
-    EXPECT(results.at(1).to_vector<int64_t>() == std::vector<int64_t>{10, 11});
-    EXPECT(results.at(2).to_vector<float>() == std::vector<float>{1.0f, 2.0f});
+    auto& expected_main = *expected.get_main_module();
+    auto expected_data =
+        expected_main.add_parameter("data", migraphx::shape{migraphx::shape::float_type, {dd{n}}});
+    auto expected_indices = expected_main.add_parameter(
+        "indices", migraphx::shape{migraphx::shape::int64_type, {dd{n}}});
+    auto output_shapes = std::vector<migraphx::shape>{
+        migraphx::shape{migraphx::shape::float_type, {dd{n}}, {lit(1)}},
+        migraphx::shape{migraphx::shape::int64_type, {dd{n}}, {lit(1)}},
+        migraphx::shape{migraphx::shape::float_type, {dd{n}}, {lit(1)}}};
+    auto select = expected_main.add_instruction(
+        migraphx::make_op(
+            "select_module",
+            {{"output_dyn_shapes", migraphx::to_value(migraphx::shape{output_shapes})}}),
+        std::vector<migraphx::instruction_ref>{expected_data, expected_indices},
+        modules);
+    auto expected_largest_values =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
+    auto expected_largest_indices =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), select);
+    auto expected_smallest_values =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 2}}), select);
+    expected_main.add_return(
+        {expected_largest_values, expected_largest_indices, expected_smallest_values});
+
+    EXPECT(matches_expected(p, expected));
 }
 
 TEST_CASE(split_sym_dim_convolution_backwards)

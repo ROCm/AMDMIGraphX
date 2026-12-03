@@ -35,6 +35,7 @@
 #include <migraphx/float_equal.hpp>
 #include <migraphx/file_buffer.hpp>
 #include <migraphx/filesystem.hpp>
+#include <migraphx/external_data.hpp>
 #include <migraphx/checked_ops.hpp>
 #include <migraphx/op/unknown.hpp>
 #include <migraphx/float8.hpp>
@@ -412,8 +413,16 @@ parse_inputs(onnx_parser& parser,
     for(auto&& input : graph.input())
     {
         const std::string& name = input.name();
-        // input not in initializer_data, so it is a real input
-        if(not contains(mod_insts, name))
+        // An input with an initializer has a default value, which a given value replaces
+        bool has_default = contains(mod_insts, name);
+        if(has_default and not contains(parser.map_input_values, name))
+            continue;
+        shape s;
+        if(has_default)
+        {
+            s = mod_insts.at(name)->get_shape();
+        }
+        else
         {
             if(contains(parser.instructions, name))
             {
@@ -421,7 +430,6 @@ parse_inputs(onnx_parser& parser,
                                "\" existing in parent graph!");
             }
 
-            shape s;
             if(parser.map_input_dims.count(name) > 0)
             {
                 std::vector<std::size_t> dims = parser.map_input_dims.at(name);
@@ -446,10 +454,67 @@ parse_inputs(onnx_parser& parser,
             {
                 s = parser.parse_param_shape(input.type(), name);
             }
-            mod_insts[name] = mod->add_parameter(name, s);
         }
+        if(contains(parser.map_input_values, name))
+        {
+            const auto& values = parser.map_input_values.at(name);
+            if(s.dynamic())
+                MIGRAPHX_THROW("PARSE_INPUTS: input \"" + name +
+                               "\" with given values must have a static shape");
+            if(values.size() != s.elements())
+                MIGRAPHX_THROW("PARSE_INPUTS: input \"" + name + "\" has " +
+                               std::to_string(s.elements()) + " elements, but " +
+                               std::to_string(values.size()) + " values are given");
+            mod_insts[name] = mod->add_literal(literal{s, values});
+            continue;
+        }
+        mod_insts[name] = mod->add_parameter(name, s);
     }
     return mod_insts;
+}
+
+// Collect the names that nodes of a subgraph (or of its own subgraphs) read from an enclosing
+// scope, which are not passed to the node as inputs
+static void collect_outer_scope_inputs(const onnx::GraphProto& graph,
+                                       std::unordered_set<std::string>& result)
+{
+    std::unordered_set<std::string> defined;
+    auto name = [](const auto& x) { return x.name(); };
+    std::transform(
+        graph.input().begin(), graph.input().end(), std::inserter(defined, defined.end()), name);
+    std::transform(graph.initializer().begin(),
+                   graph.initializer().end(),
+                   std::inserter(defined, defined.end()),
+                   name);
+    for(auto&& node : graph.node())
+        defined.insert(node.output().begin(), node.output().end());
+
+    std::unordered_set<std::string> used;
+    for(auto&& node : graph.node())
+    {
+        used.insert(node.input().begin(), node.input().end());
+        for(auto&& attr : node.attribute())
+        {
+            if(attr.has_g())
+                collect_outer_scope_inputs(attr.g(), used);
+        }
+    }
+    std::copy_if(used.begin(),
+                 used.end(),
+                 std::inserter(result, result.end()),
+                 [&](const std::string& n) { return not n.empty() and not contains(defined, n); });
+}
+
+// The values a node reads through its subgraphs, so it has to be parsed after their producers
+static std::unordered_set<std::string> get_implicit_inputs(const onnx::NodeProto& node)
+{
+    std::unordered_set<std::string> result;
+    for(auto&& attr : node.attribute())
+    {
+        if(attr.has_g())
+            collect_outer_scope_inputs(attr.g(), result);
+    }
+    return result;
 }
 
 struct node_maps
@@ -483,6 +548,9 @@ static node_maps create_node_maps(const onnx::GraphProto& graph)
                 continue;
             maps.input_to_node_map[input].push_back(node_index);
         }
+        // A subgraph reading a value from this graph depends on its producer as well
+        for(auto&& input : get_implicit_inputs(node))
+            maps.input_to_node_map[input].push_back(node_index);
 
         std::vector<std::string> node_outputs;
         std::transform(node.output().begin(),
@@ -572,6 +640,10 @@ static bool check_sorted(const onnx::GraphProto& graph,
     // propagate parent graph input nodes into visited nodes
     visited_nodes.insert(parent_input_nodes.begin(), parent_input_nodes.end());
 
+    std::unordered_set<std::string> node_outputs;
+    for(auto&& node : graph.node())
+        node_outputs.insert(node.output().begin(), node.output().end());
+
     for(auto&& node : graph.node())
     {
         for(auto&& input : node.input())
@@ -580,6 +652,12 @@ static bool check_sorted(const onnx::GraphProto& graph,
             if(not input.empty() and not contains(visited_nodes, input))
                 return false;
         }
+        // Values read by a subgraph must be produced before the node when they come from this graph
+        auto implicit_inputs = get_implicit_inputs(node);
+        if(std::any_of(implicit_inputs.begin(), implicit_inputs.end(), [&](const auto& input) {
+               return contains(node_outputs, input) and not contains(visited_nodes, input);
+           }))
+            return false;
         // node outputs struct is used to keep track of currently visited nodes
         visited_nodes.insert(node.output().begin(), node.output().end());
     }
@@ -837,39 +915,6 @@ static std::size_t parse_external_size(const std::string& value, const char* fie
     }
 }
 
-// Lexically resolve '.' and '..' without touching the filesystem. The
-// Filesystem TS (std::experimental::filesystem, used on some older toolchains)
-// lacks weakly_canonical and path::lexically_relative, so normalize by hand.
-static fs::path lexically_normalize(const fs::path& p)
-{
-    auto parts = std::accumulate(
-        p.begin(), p.end(), std::vector<fs::path>{}, [](auto acc, const fs::path& part) {
-            if(part == ".")
-                return acc;
-            if(part == ".." and not acc.empty() and acc.back() != "..")
-                acc.pop_back();
-            else
-                acc.push_back(part);
-            return acc;
-        });
-    return std::accumulate(parts.begin(),
-                           parts.end(),
-                           fs::path{},
-                           [](fs::path acc, const auto& part) { return acc /= part; });
-}
-
-static fs::path resolve_external_data_path(const fs::path& base_dir, const fs::path& relative)
-{
-    const fs::path base     = lexically_normalize(base_dir);
-    const fs::path resolved = lexically_normalize(base_dir / relative);
-    // resolved must stay within base: base's components must be a strict prefix
-    // of resolved's. A '..' that climbs out of base breaks the prefix match.
-    const auto m = std::mismatch(base.begin(), base.end(), resolved.begin(), resolved.end());
-    if(m.first != base.end() or m.second == resolved.end())
-        MIGRAPHX_THROW("ONNX external data path escapes model directory: " + relative.string());
-    return resolved;
-}
-
 literal onnx_parser::parse_tensor(const onnx::TensorProto& t) const
 {
     auto tensor_shape         = parse_tensor_shape(t);
@@ -879,13 +924,15 @@ literal onnx_parser::parse_tensor(const onnx::TensorProto& t) const
 
     if(not external_data.empty())
     {
-        if(tensor_shape.elements() == 0)
+        // A rank-zero tensor holds one element, which the shape without lens would not
+        const shape ext_shape = dims.empty() ? shape{type} : tensor_shape;
+        if(ext_shape.elements() == 0)
             return literal{type};
 
         const std::string& data_file = external_data.at(0).value();
         size_t num_data_fields       = external_data.size();
         size_t offset                = 0;
-        size_t nbytes                = tensor_shape.bytes();
+        size_t nbytes                = ext_shape.bytes();
 
         if(num_data_fields > 1) // if offset field is present
         {
@@ -894,11 +941,17 @@ literal onnx_parser::parse_tensor(const onnx::TensorProto& t) const
         if(num_data_fields > 2) // if nbytes field is present
         {
             nbytes = parse_external_size(t.external_data().at(2).value(), "length");
+            // A length of 0 means the whole file, not a literal read of zero bytes.
+            // ONNX Runtime stores a missing length as 0 (ExternalDataInfo::length_),
+            // and the plugin EP copies that 0 into the proto. The tensor's own size
+            // is the number of bytes to read.
+            if(nbytes == 0)
+                nbytes = ext_shape.bytes();
         }
-        if(nbytes != tensor_shape.bytes())
+        if(nbytes != ext_shape.bytes())
             MIGRAPHX_THROW("PARSE_TENSOR: external data length " + std::to_string(nbytes) + " of " +
                            t.name() + " does not match tensor bytes " +
-                           std::to_string(tensor_shape.bytes()));
+                           std::to_string(ext_shape.bytes()));
 
         const fs::path base_dir  = external_data_path.empty() ? path : fs::path{external_data_path};
         const fs::path data_path = resolve_external_data_path(base_dir, data_file);

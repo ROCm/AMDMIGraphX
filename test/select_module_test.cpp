@@ -134,6 +134,31 @@ TEST_CASE(select_module_lowered_input_layout_mismatch_error)
         "does not have the layout of parameter"));
 }
 
+TEST_CASE(select_module_lowered_submodule_with_scratch)
+{
+    // memory_coloring adds a scratch parameter to a compiled submodule, which is not an input
+    migraphx::program p;
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    auto* submod = p.create_module("sub");
+    auto data    = submod->add_parameter("data", s);
+    submod->add_parameter("scratch", migraphx::shape{migraphx::shape::int8_type, {64}});
+    auto output = submod->add_parameter("sub:#output_0", s);
+    submod->add_return({submod->add_instruction(copy_into_op{}, data, output)});
+
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter("x", s);
+    auto out = mm->add_parameter("output", s);
+    EXPECT(not test::throws([&] {
+        mm->add_instruction(
+            migraphx::make_op(
+                "select_module",
+                {{"output_dyn_shapes",
+                  migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{s}})}}),
+            {x, out},
+            {submod});
+    }));
+}
+
 TEST_CASE(select_module_output_parameter_buffer_too_small_error)
 {
     migraphx::program p;

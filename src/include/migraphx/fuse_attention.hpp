@@ -58,6 +58,10 @@ struct MIGRAPHX_EXPORT fuse_attention
     std::size_t flash_decoding_threshold      = 32;
     std::size_t flash_decoding_max_splits     = 16;
     std::size_t flash_decoding_min_chunk_size = 32;
+    // Shortest past length that runs a split kv-cache attention. When nonzero, each
+    // split kv-cache attention keeps its unsplit form as well, and select_module_index
+    // picks one per run from the past length. 0 always runs the split form.
+    std::size_t kv_flash_decoding_min_past = 0;
 
     std::string name() const { return "fuse_attention"; }
     void apply(module_pass_manager& mpm) const;

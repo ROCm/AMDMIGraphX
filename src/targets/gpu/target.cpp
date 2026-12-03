@@ -110,6 +110,8 @@ inline namespace MIGRAPHX_INLINE_NS {
 namespace gpu {
 
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_DISABLE_SCHEDULE_PASS)
+MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_DISABLE_KV_FLASH_DECODING)
+MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_KV_FLASH_DECODING_MIN_PAST)
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_GPU_OPTIONS)
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_ENABLE_REWRITE_DOT)
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_REWRITE_LRN)
@@ -396,25 +398,39 @@ struct pipeline_factory
 
     // Requesting "attention" (env var or mlir_use_specific_ops) fuses every attention block,
     // bypassing the profitability gate; otherwise the gate picks fused or separate per block.
+    // Past length from which kv-cache attention runs split (flash decoding), picked per
+    // run by select_module_index. Caches no longer than this are never split.
+    // TODO: placeholder until the threshold measurement is in
+    static constexpr std::size_t default_kv_flash_decoding_min_past = 4096;
+
+    static std::size_t kv_flash_decoding_min_past()
+    {
+        if(enabled(MIGRAPHX_DISABLE_KV_FLASH_DECODING{}))
+            return 0;
+        return value_of(MIGRAPHX_KV_FLASH_DECODING_MIN_PAST{}, default_kv_flash_decoding_min_past);
+    }
+
     // fp8 dots are never fused into attention because rocMLIR does not support fp8 attention.
     fuse_attention make_fuse_attention() const
     {
         if(mlir_attention_requested(backend_opts.mlir_use_specific_ops))
-            return {.attn_enabled           = true,
-                    .attn_max_head_dim      = std::numeric_limits<std::size_t>::max(),
-                    .attn_min_q_rows        = 1,
-                    .unsupported_types      = fp8_types{}.get(),
-                    .flash_decoding_enabled = mlir_flash_decoding_enabled()};
+            return {.attn_enabled               = true,
+                    .attn_max_head_dim          = std::numeric_limits<std::size_t>::max(),
+                    .attn_min_q_rows            = 1,
+                    .unsupported_types          = fp8_types{}.get(),
+                    .flash_decoding_enabled     = mlir_flash_decoding_enabled(),
+                    .kv_flash_decoding_min_past = kv_flash_decoding_min_past()};
         const auto& ctx = *get_context();
         return {.attn_enabled = mlir_attention_enabled(backend_opts.mlir_use_specific_ops),
                 .attn_max_head_dim =
                     option_or(backend_opts.attn_max_head_dim, default_attn_max_head_dim(ctx)),
                 .attn_min_q_rows =
                     option_or(backend_opts.attn_min_q_rows, default_attn_min_q_rows(ctx)),
-                .attn_wide_head_kv_len  = option_or(backend_opts.attn_wide_head_kv_len,
-                                                    default_attn_wide_head_kv_len(ctx)),
-                .unsupported_types      = fp8_types{}.get(),
-                .flash_decoding_enabled = mlir_flash_decoding_enabled()};
+                .attn_wide_head_kv_len      = option_or(backend_opts.attn_wide_head_kv_len,
+                                                        default_attn_wide_head_kv_len(ctx)),
+                .unsupported_types          = fp8_types{}.get(),
+                .flash_decoding_enabled     = mlir_flash_decoding_enabled(),
+                .kv_flash_decoding_min_past = kv_flash_decoding_min_past()};
     }
 
     std::vector<pass> fusion_pipeline() const

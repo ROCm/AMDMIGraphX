@@ -131,14 +131,18 @@ struct select_module_index
         return output;
     }
 
+    // The parameters fed from the data inputs. Output buffers are fed from the tuple output,
+    // and "scratch" is the temporary buffer memory_coloring gives a submodule, which the
+    // parent's memory_coloring replaces with an allocation of its own. The shape is
+    // recomputed in between, so scratch must not be taken for a data input.
     std::vector<std::string> get_input_parameter_names(module_ref mod) const
     {
         auto param_names = mod->get_parameter_names();
         std::vector<std::string> ret;
-        std::copy_if(param_names.cbegin(),
-                     param_names.cend(),
-                     std::back_inserter(ret),
-                     [](const auto& pn) { return not contains(pn, "#output_"); });
+        std::copy_if(
+            param_names.cbegin(), param_names.cend(), std::back_inserter(ret), [](const auto& pn) {
+                return not contains(pn, "#output_") and pn != "scratch";
+            });
         std::sort(ret.begin(), ret.end());
         return ret;
     }

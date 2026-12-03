@@ -102,14 +102,16 @@ struct quant_convolution
             MIGRAPHX_THROW("QUANT_CONVOLUTION: input k-dims does not match attribute size");
         }
 
-        // limit input types to int8, fp8 types, float, or fp4x2
+        // limit input types to int8, int16, fp8 types, float, or fp4x2
         std::set<migraphx::shape::type_t> supported_types = fp8_types{}.get();
         supported_types.insert(shape::int8_type);
+        supported_types.insert(shape::int16_type);
         supported_types.insert(shape::float_type);
         supported_types.insert(shape::fp4x2_type);
         if(not contains(supported_types, t))
         {
-            MIGRAPHX_THROW("QUANT_CONVOLUTION: only supports int8_t, uint8_t, fp4x2, and fp8");
+            MIGRAPHX_THROW(
+                "QUANT_CONVOLUTION: only supports int8_t, int16_t, float, fp4x2, and fp8");
         }
 
         std::vector<size_t> output_lens{input.lens()[0], weights.lens()[0]};
@@ -126,7 +128,7 @@ struct quant_convolution
                         stride[i] +
                     1)));
         }
-        if(t == shape::int8_type)
+        if(t == shape::int8_type or t == shape::int16_type)
         {
             return inputs[0].with_lens(shape::int32_type, output_lens);
         }

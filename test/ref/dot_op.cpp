@@ -1863,3 +1863,25 @@ TEST_CASE(quant_dot_4args_scales)
     result.visit([&](auto output) { m.assign(output.begin(), output.end()); });
     EXPECT(migraphx::verify::verify_rms_range(m, gold));
 }
+
+TEST_CASE(quant_dot_2args_int16)
+{
+    // Values outside the int8 range, and sums outside the int16 range, accumulated into int32.
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape m1_shape{migraphx::shape::int16_type, {1, 2}};
+    migraphx::shape m2_shape{migraphx::shape::int16_type, {2, 2}};
+    std::vector<int16_t> data1 = {1000, -30000};
+    std::vector<int16_t> data2 = {100, -3, 2, 7};
+    auto l1                    = mm->add_literal(migraphx::literal{m1_shape, data1});
+    auto l2                    = mm->add_literal(migraphx::literal{m2_shape, data2});
+    mm->add_instruction(migraphx::make_op("quant_dot"), l1, l2);
+    p.compile(migraphx::make_target("ref"));
+    auto result = p.eval({}).back();
+
+    EXPECT(result.get_shape().type() == migraphx::shape::int32_type);
+    std::vector<int32_t> m;
+    result.visit([&](auto output) { m.assign(output.begin(), output.end()); });
+    std::vector<int32_t> gold = {40000, -213000};
+    EXPECT(m == gold);
+}

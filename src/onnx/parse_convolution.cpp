@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -32,6 +32,7 @@
 #include <migraphx/make_op.hpp>
 #include <migraphx/literal.hpp>
 #include <migraphx/op/builder/insert.hpp>
+#include <set>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -58,6 +59,19 @@ struct parse_convolution : op_parser<parse_convolution>
 
             args[0] = from_nhwc(info, x);
             args[1] = from_nhwc(info, weights);
+        }
+
+        // ONNX defines ConvInteger for int8 and uint8 inputs only; quant_convolution accepts more.
+        if(opd.onnx_name == "ConvInteger")
+        {
+            const std::set<shape::type_t> supported_types = {shape::int8_type, shape::uint8_type};
+            if(not contains(supported_types, args[0]->get_shape().type()) or
+               not contains(supported_types, args[1]->get_shape().type()))
+                MIGRAPHX_THROW(
+                    "PARSE_CONVOLUTION: ConvInteger only supports int8 and uint8 inputs, "
+                    "given " +
+                    args[0]->get_shape().type_string() + " and " +
+                    args[1]->get_shape().type_string());
         }
 
         // ensure pads available only when auto_pad is "NOT_SET"

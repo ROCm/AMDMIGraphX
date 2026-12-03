@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -40,6 +40,10 @@ struct MIGRAPHX_EXPORT simplify_qdq
 {
     bool remove_qdq_only = false;
     bool use_mx_quant    = false;
+    // Also quantize int16 operands (e.g. int16 activations with int8 weights) into quant ops that
+    // accumulate in int32. Off by default: a target enables it only when it runs 16-bit quant ops
+    // natively (the GPU target currently converts int16 gemm/conv to float).
+    bool use_int16_quant = false;
     std::string name() const { return "simplify_qdq"; }
     void apply(module& m) const;
 };

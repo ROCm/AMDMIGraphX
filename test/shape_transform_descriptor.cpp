@@ -1745,6 +1745,18 @@ TEST_CASE(is_transposed_split)
                .is_transposed());
 }
 
+TEST_CASE(rebase_broadcast_1d_to_higher_rank)
+{
+    // As simplify_reshapes creates it for a slice of a shape vector broadcast to {1, 12, 1, 1}.
+    // Only the first axis comes from the 1-D input, so it rebases onto a length of 4.
+    auto desc = shape_transform_descriptor::create(
+        {1}, {make_op("multibroadcast", {{"out_lens", {1, 12, 1, 1}}})});
+    auto rebased = desc.rebase({4});
+    EXPECT(not rebased.empty());
+    EXPECT(rebased.lens() == std::vector<std::size_t>{4, 12, 1, 1});
+    EXPECT(compute_dims({4}, rebased.generate()) == std::vector<std::size_t>{4, 12, 1, 1});
+}
+
 TEST_CASE(is_collapsing_basic)
 {
     EXPECT(

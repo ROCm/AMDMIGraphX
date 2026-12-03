@@ -151,19 +151,6 @@ read from instead of its data, so the program file points at the original weight
 that compilation changes, such as by a layout change or quantization, are saved inline, or to the
 weights file when ``--external-weights`` is also given.
 
-``recompile`` turns this option and ``--external-weights`` on when the program it reads has
-external weights and the output is a binary or JSON file. The recompiled program then references
-the weights files of the program it was recompiled from instead of storing the weights inline, and
-other weights of at least the ``--external-weights`` size (default 128K) go to a new weights file
-beside the output. Deleting the input's weights files breaks the recompiled program, and an output
-in another directory needs ``--external-data-allow`` to load. For example::
-
-    migraphx-driver recompile model.mxr --gpu -o recompiled.mxr
-
-Set ``MIGRAPHX_RECOMPILE_INLINE_MXR=1`` to save the weights as the given options say instead: inline
-without options, to a new weights file with ``--external-weights``, or as references with
-``--reuse-external-data``.
-
 .. option::  --verify-external-weights
 
 When loading a MIGraphX program, check the MD5 checksum of each externally stored literal and fail

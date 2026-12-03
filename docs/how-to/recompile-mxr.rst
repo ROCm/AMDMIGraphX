@@ -80,6 +80,15 @@ Step 1: Compile the model with ``--recompilable``
 This compiles for the GPU in the machine. To compile for a different GPU, add ``--gpu-arch <arch>``, for example
 ``--gpu-arch gfx90a``. Pass the same input options that you normally use, for example ``--input-dim`` or ``--fp16``.
 
+To keep the weights in a separate file, add ``--external-weights``:
+
+.. code-block:: shell
+
+   migraphx-driver compile model.onnx --gpu --recompilable -o model.mxr --external-weights
+
+This writes ``model.mxr`` and a weights file beside it, named like ``model.mxr.<id>.data``. Put ``--external-weights``
+last: it takes an optional size, and the next value on the command line is read as that size.
+
 Step 2: Check what the file contains
 --------------------------------------------------------------------
 
@@ -113,9 +122,8 @@ Or cross-compile for a GPU that is not in the machine:
 
 The ``-o`` option is required. If the recompile fails, nothing is written and the input file is not changed.
 
-If ``model.mxr`` was saved with ``--external-weights``, the recompiled file references the weights file of
-``model.mxr`` instead of copying the weights, so keep that file next to it. Set ``MIGRAPHX_RECOMPILE_INLINE_MXR=1`` to
-get a single file with the weights inline instead, or add ``--external-weights`` to that to write a new weights file.
+If ``model.mxr`` was compiled with ``--external-weights``, the recompiled file references its weights file instead of
+copying the weights, so keep that file next to it.
 
 The command prints a short report:
 

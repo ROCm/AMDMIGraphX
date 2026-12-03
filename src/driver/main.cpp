@@ -378,8 +378,7 @@ struct loader
            ap.help("Save a reference to the weights file each literal of a loaded MIGraphX "
                    "program was read from instead of its data. Weights changed by compilation "
                    "(layout, quantization) are saved inline, or to the weights file with "
-                   "--external-weights. recompile turns this and --external-weights on for a "
-                   "program with external weights, unless MIGRAPHX_RECOMPILE_INLINE_MXR is set."),
+                   "--external-weights."),
            ap.set_value(true));
         ap(verify_external_weights,
            {"--verify-external-weights"},

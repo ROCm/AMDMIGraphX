@@ -41,6 +41,7 @@ Full documentation for MIGraphX is available at
 * Fixed `simplify_reshapes` replacing a slice of a 1-D tensor broadcast to a higher rank with the bare slice, which failed compile with `Dimensions do not match` (#5558).
 * Fixed `eliminate_convert` removing nested converts that change the values, a round trip through bool or a truncation from a floating point to an integer type (for example `float -> bool -> float` returned the input instead of 0 or 1) (#5534).
 * Fixed GPU MLIR fusion of a dot or convolution in a branch of an `if` that reads values of the enclosing module, which failed with `gpu::mlir_op: Mismatched dims` because those inputs were dropped (#5547).
+* Fixed saved programs losing the order of their parameters: after `migraphx::load`, `get_parameter_names` returned them reversed or permuted, and a `loop` body, which takes its inputs in that order, read the iteration number as the condition and its other inputs from the wrong arguments.
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

@@ -36,6 +36,7 @@
 #include <migraphx/gpu/hipblaslt.hpp>
 #include <migraphx/gpu/hip.hpp>
 #include <migraphx/env.hpp>
+#include <migraphx/enum.hpp>
 #include <migraphx/config.hpp>
 #include <migraphx/logger.hpp>
 #include <migraphx/gpu/device_name.hpp>
@@ -291,6 +292,18 @@ struct hip_device
     std::unordered_map<std::string, argument> preallocations{};
 };
 
+// The warp-specialization request passed to rocMLIR, which builds the candidates. off: none.
+// tune: rocMLIR adds a warp-specialized copy of each eligible candidate, so the benchmark
+// decides. force: rocMLIR replaces each eligible candidate by its warp-specialized copy.
+//
+// A nested enum, as layout_convolution::layout_order is, so that the generated to_string is
+// found only through ADL and does not hide migraphx::to_string in this namespace.
+struct warp_specialize_mode_holder
+{
+    MIGRAPHX_NESTED_ENUM(warp_specialize_mode, off, tune, force)
+};
+using warp_specialize_mode = warp_specialize_mode_holder::warp_specialize_mode;
+
 struct context
 {
     struct auto_save_problem_cache : problem_cache
@@ -363,6 +376,35 @@ struct context
 
     void set_disable_processes(bool v) { disable_processes = v; }
 
+    // When true, MLIR kernels request 16-bit accumulation from rocMLIR.
+    // Set via compile_options::backend_options["mlir_float16_accumulation"].
+    bool get_mlir_float16_accumulation() const { return mlir_float16_accumulation; }
+
+    void set_mlir_float16_accumulation(bool v) { mlir_float16_accumulation = v; }
+
+    // The percentage (0 to 100) of the combined L1/LDS storage to use as LDS for the kernels
+    // compiled with this context, or -1 to keep the driver's default split. It is recorded on
+    // the kernels that support it and applied before each launch.
+    // Set via compile_options::backend_options["lds_carveout"].
+    int get_lds_carveout() const { return lds_carveout; }
+
+    void set_lds_carveout(int v) { lds_carveout = v; }
+
+    // The cluster size requested from rocMLIR for MLIR kernels. rocMLIR builds the candidates:
+    // 0 leaves the cluster sizes to its tuning space, 1 (the default) asks for unclustered
+    // candidates only, and 2, 4, 8 or 16 asks it to also offer candidates with up to that many
+    // workgroups per cluster, capped by what the device supports.
+    // Set via compile_options::backend_options["mlir_num_ctas"].
+    int get_mlir_num_ctas() const { return mlir_num_ctas; }
+
+    void set_mlir_num_ctas(int v) { mlir_num_ctas = v; }
+
+    // The warp-specialization request for MLIR kernels, see warp_specialize_mode.
+    // Set via compile_options::backend_options["mlir_warp_specialize"].
+    warp_specialize_mode get_mlir_warp_specialize() const { return mlir_warp_specialize; }
+
+    void set_mlir_warp_specialize(warp_specialize_mode v) { mlir_warp_specialize = v; }
+
     hip_device::stream& get_stream() { return get_current_device().get_stream(); }
     hip_device::stream& get_stream(std::size_t n) { return get_current_device().get_stream(n); }
 
@@ -415,6 +457,17 @@ struct context
         value result;
         result["events"]  = events.size();
         result["streams"] = current_device->nstreams();
+        // Kernels of a dynamic model compile at run time with the loaded context. The key is
+        // written only when set, so other programs serialize as before.
+        if(mlir_float16_accumulation)
+            result["mlir_float16_accumulation"] = true;
+        // 0 is a real request, so only the unset value is left out
+        if(lds_carveout >= 0)
+            result["lds_carveout"] = lds_carveout;
+        if(mlir_num_ctas != 1)
+            result["mlir_num_ctas"] = mlir_num_ctas;
+        if(mlir_warp_specialize != warp_specialize_mode::off)
+            result["mlir_warp_specialize"] = to_string(mlir_warp_specialize);
 
         return result;
     }
@@ -427,6 +480,13 @@ struct context
 
         auto v_streams        = v.at("streams");
         std::size_t n_streams = v_streams.without_key().to<std::size_t>();
+
+        mlir_float16_accumulation = v.contains("mlir_float16_accumulation") and
+                                    v.at("mlir_float16_accumulation").without_key().to<bool>();
+        lds_carveout  = v.get("lds_carveout", -1);
+        mlir_num_ctas = v.get("mlir_num_ctas", 1);
+        mlir_warp_specialize =
+            from_string<warp_specialize_mode>(v.get("mlir_warp_specialize", std::string{"off"}));
 
         auto device          = get_device_id();
         this->current_device = std::make_shared<hip_device>(device, n_streams);
@@ -538,9 +598,13 @@ struct context
     // TODO: Make this a vector to support multiple devices
     std::shared_ptr<hip_device> current_device;
     std::vector<shared<hip_event_ptr>> events;
-    bool exhaustive_tune   = false;
-    bool disable_processes = false;
-    bool measure_perf      = false;
+    bool exhaustive_tune           = false;
+    bool disable_processes         = false;
+    bool mlir_float16_accumulation = false;
+    int lds_carveout                          = -1;
+    int mlir_num_ctas                         = 1;
+    warp_specialize_mode mlir_warp_specialize = warp_specialize_mode::off;
+    bool measure_perf              = false;
     // for event perf timing
     shared<hip_event_ptr> start_event = nullptr;
     shared<hip_event_ptr> stop_event  = nullptr;

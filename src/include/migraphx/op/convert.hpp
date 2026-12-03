@@ -29,6 +29,7 @@
 #include <migraphx/sym_argument.hpp>
 #include <migraphx/functional.hpp>
 #include <cmath>
+#include <limits>
 #include <unordered_map>
 #include <variant>
 
@@ -120,6 +121,16 @@ struct convert : unary<convert>
             auto whole = to_integer(x);
             if(whole.empty())
                 return whole;
+            if(target == shape::int32_type)
+            {
+                const auto interval = whole.eval_interval_default();
+                const sym::interval target_interval{std::numeric_limits<int32_t>::lowest(),
+                                                    std::numeric_limits<int32_t>::max()};
+                if(interval.valid() and target_interval.contains(interval.min) and
+                   target_interval.contains(interval.max))
+                    return whole;
+                return sym::expr{};
+            }
             if(target != shape::bool_type)
                 return whole;
             const auto value = sym::fixed_value(whole);

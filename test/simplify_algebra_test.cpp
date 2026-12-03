@@ -2685,6 +2685,68 @@ TEST_CASE(simplify_slice_concat_interleaved_mixed_source)
     EXPECT(m1 == m2);
 }
 
+TEST_CASE(simplify_split_group_reading_dependent_group)
+{
+    // The adds read each other (a0 reads a2) and the muls read the adds, so neither group can be
+    // fused: the muls would need the adds moved before the split input
+    migraphx::module m1;
+    {
+        std::vector<float> data(12);
+        std::iota(data.begin(), data.end(), 0.0f);
+        auto r = m1.add_literal(migraphx::literal{{migraphx::shape::float_type, {3, 4}}, data});
+        std::vector<migraphx::instruction_ref> s;
+        s.reserve(3);
+        for(int64_t i = 0; i < 3; i++)
+            s.push_back(m1.add_instruction(
+                migraphx::make_op("slice", {{"axes", {0}}, {"starts", {i}}, {"ends", {i + 1}}}),
+                r));
+        migraphx::shape cs{migraphx::shape::float_type, {1, 4}};
+        auto c1  = m1.add_literal(migraphx::literal{cs, std::vector<float>(4, 1.0f)});
+        auto c2  = m1.add_literal(migraphx::literal{cs, std::vector<float>(4, 2.0f)});
+        auto a2  = m1.add_instruction(migraphx::make_op("add"), s[2], c2);
+        auto a1  = m1.add_instruction(migraphx::make_op("add"), s[1], c1);
+        auto a0  = m1.add_instruction(migraphx::make_op("add"), s[0], a2);
+        auto m0  = m1.add_instruction(migraphx::make_op("mul"), s[0], a0);
+        auto mm1 = m1.add_instruction(migraphx::make_op("mul"), s[1], a1);
+        auto m2  = m1.add_instruction(migraphx::make_op("mul"), s[2], a2);
+        m1.add_return({m0, mm1, m2});
+    }
+    run_pass(m1);
+    EXPECT(m1.validate() == m1.end());
+}
+
+TEST_CASE(simplify_split_dependent_group_members)
+{
+    // a1 reads a3 and a0 reads a2 through their constant argument, as in the TensorFlow box
+    // decoder, so fusing the four adds would make the fused add depend on itself
+    migraphx::module m1;
+    {
+        std::vector<float> data(16);
+        std::iota(data.begin(), data.end(), 0.0f);
+        auto x = m1.add_literal(migraphx::literal{{migraphx::shape::float_type, {16}}, data});
+        std::vector<migraphx::instruction_ref> s;
+        s.reserve(4);
+        for(int64_t i = 0; i < 4; i++)
+            s.push_back(m1.add_instruction(
+                migraphx::make_op("slice",
+                                  {{"axes", {0}}, {"starts", {i * 4}}, {"ends", {i * 4 + 4}}}),
+                x));
+        auto half = m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {4}}}),
+                                       m1.add_literal(0.5f));
+        auto neg1 = m1.add_instruction(migraphx::make_op("neg"), s[1]);
+        auto a3   = m1.add_instruction(migraphx::make_op("add"), s[3], neg1);
+        auto h3   = m1.add_instruction(migraphx::make_op("mul"), a3, half);
+        auto a1   = m1.add_instruction(migraphx::make_op("add"), s[1], h3);
+        auto neg0 = m1.add_instruction(migraphx::make_op("neg"), s[0]);
+        auto a2   = m1.add_instruction(migraphx::make_op("add"), s[2], neg0);
+        auto h2   = m1.add_instruction(migraphx::make_op("mul"), a2, half);
+        auto a0   = m1.add_instruction(migraphx::make_op("add"), s[0], h2);
+        m1.add_return({a0, a1, a2, a3});
+    }
+    run_pass(m1);
+    EXPECT(m1.validate() == m1.end());
+}
+
 TEST_CASE(simplify_split_add_relu)
 {
     auto s = migraphx::shape{migraphx::shape::int32_type, {3, 2, 4}};
@@ -7146,6 +7208,93 @@ TEST_CASE(simplify_concat_unsqueeze_scalar)
     run_pass(m1);
 
     EXPECT(m1 == m2);
+}
+
+// The branches of an `if` that read the same values. The users in the branches are not users in
+// the main module, so nothing in the main module changes.
+static migraphx::program
+make_if_program(const std::function<migraphx::instruction_ref(
+                    migraphx::module&, migraphx::instruction_ref, int)>& branch,
+                migraphx::instruction_ref& out)
+{
+    migraphx::program p;
+    auto* mm       = p.get_main_module();
+    auto c         = mm->add_parameter("c", migraphx::shape{migraphx::shape::bool_type, {1}});
+    auto x         = mm->add_parameter("x", migraphx::shape{migraphx::shape::float_type, {4, 4}});
+    out            = mm->add_instruction(migraphx::make_op("add"), x, x);
+    auto* then_mod = p.create_module("If_0_if");
+    then_mod->add_return({branch(*then_mod, out, 0)});
+    auto* else_mod = p.create_module("If_0_else");
+    else_mod->add_return({branch(*else_mod, out, 1)});
+    auto ret = mm->add_instruction(migraphx::make_op("if"), {c}, {then_mod, else_mod});
+    mm->add_return({mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), ret)});
+    return p;
+}
+
+TEST_CASE(simplify_dot_horiz_users_in_if_branches)
+{
+    migraphx::instruction_ref out;
+    auto p = make_if_program(
+        [](migraphx::module& m, migraphx::instruction_ref input, int i) {
+            auto w = m.add_literal(migraphx::generate_literal(
+                migraphx::shape{migraphx::shape::float_type, {4, 6}}, i));
+            return m.add_instruction(migraphx::make_op("dot"), input, w);
+        },
+        out);
+    auto* mm      = p.get_main_module();
+    auto expected = *mm;
+    run_pass(*mm);
+    EXPECT(*mm == expected);
+}
+
+TEST_CASE(simplify_split_slices_in_if_branches)
+{
+    migraphx::instruction_ref out;
+    auto p = make_if_program(
+        [](migraphx::module& m, migraphx::instruction_ref input, int i) {
+            auto sl = m.add_instruction(
+                migraphx::make_op("slice",
+                                  {{"axes", {0}}, {"starts", {2 * i}}, {"ends", {2 * i + 2}}}),
+                input);
+            return m.add_instruction(migraphx::make_op("relu"), sl);
+        },
+        out);
+    auto* mm      = p.get_main_module();
+    auto expected = *mm;
+    run_pass(*mm);
+    EXPECT(*mm == expected);
+}
+
+TEST_CASE(simplify_split_transpose_of_outer_value_in_if_branches)
+{
+    // Both branches of an if slice x of the main module in two and transpose each part
+    migraphx::program p;
+    auto* mm    = p.get_main_module();
+    auto cond   = mm->add_parameter("cond", {migraphx::shape::bool_type, {1}});
+    auto x      = mm->add_parameter("x", {migraphx::shape::float_type, {4, 6}});
+    auto branch = [&](const std::string& name) {
+        auto* sm = p.create_module(name);
+        auto s1  = sm->add_instruction(
+            migraphx::make_op("slice", {{"axes", {0}}, {"starts", {0}}, {"ends", {2}}}), x);
+        auto s2 = sm->add_instruction(
+            migraphx::make_op("slice", {{"axes", {0}}, {"starts", {2}}, {"ends", {4}}}), x);
+        auto t1 =
+            sm->add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), s1);
+        auto t2 =
+            sm->add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), s2);
+        sm->add_return({sm->add_instruction(migraphx::make_op("add"), t1, t2)});
+        return sm;
+    };
+    auto* then_mod = branch("then");
+    auto* else_mod = branch("else");
+    auto r         = mm->add_instruction(migraphx::make_op("if"), {cond}, {then_mod, else_mod});
+    mm->add_return({mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), r)});
+
+    auto main_size = mm->size();
+    run_pass(*then_mod);
+    EXPECT(mm->size() == main_size);
+    EXPECT(then_mod->validate() == then_mod->end());
+    EXPECT(mm->validate() == mm->end());
 }
 
 // dot(c, concat(y, -reverse(y[1:]))) folds the mirrored half into c

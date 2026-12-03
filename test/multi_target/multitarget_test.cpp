@@ -545,7 +545,6 @@ TEST_CASE(multitarget_select_module)
     auto input                              = mm->add_parameter("data", dyn_s);
     std::vector<migraphx::shape> sub_shapes = {};
     sub_shapes.push_back(migraphx::shape{migraphx::shape::float_type, {{1, 4}, {4, 4}}});
-    sub_shapes.push_back(migraphx::shape{migraphx::shape::float_type, {{1, 4}, {4, 4}}});
     migraphx::shape out_attr = migraphx::shape{sub_shapes};
     auto sm_ins              = mm->add_instruction(
         migraphx::make_op("select_module", {{"output_dyn_shapes", migraphx::to_value(out_attr)}}),

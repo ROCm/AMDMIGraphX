@@ -72,6 +72,24 @@ static bool crop_output_padding(const std::vector<int64_t>& padding,
     return true;
 }
 
+// The part of output_padding past the uncropped result gets no kernel contribution, so it is zero.
+// Without the slice, all of output_padding is past the cropped result.
+static std::vector<int64_t> zero_output_padding(const std::vector<int64_t>& padding,
+                                                const std::vector<int64_t>& output_padding,
+                                                bool sliced)
+{
+    if(not sliced)
+        return output_padding;
+    std::vector<int64_t> zero_pad;
+    std::transform(
+        output_padding.begin(),
+        output_padding.end(),
+        padding.begin() + output_padding.size(),
+        std::back_inserter(zero_pad),
+        [](auto out_pad, auto pad_dim) { return std::max<int64_t>(out_pad - pad_dim, 0); });
+    return zero_pad;
+}
+
 struct parse_conv_transpose : op_parser<parse_conv_transpose>
 {
     std::vector<op_desc> operators() const { return {{"ConvTranspose"}}; }
@@ -201,11 +219,23 @@ struct parse_conv_transpose : op_parser<parse_conv_transpose>
         recalc_conv_attributes(values, kdims);
 
         op.from_value(values);
-        auto l1       = info.add_instruction(op, l0, args[1]);
-        auto zero_pad = output_padding;
+        auto conv = info.add_instruction(op, l0, args[1]);
+        auto l1   = conv;
+
+        // TODO, should check output_padding < (strides or dilations)
+        // Pad before the slice, so the slice stays inside the padded result even when a begin pad
+        // is larger than the uncropped result.
+        auto zero_pad = zero_output_padding(padding, output_padding, asym_padding);
+        if(std::any_of(zero_pad.begin(), zero_pad.end(), [](auto x) { return x != 0; }))
+        {
+            std::vector<int64_t> pads(l1->get_shape().ndim() * 2 - kdims, 0);
+            pads.insert(pads.end(), zero_pad.begin(), zero_pad.end());
+            l1 = info.add_instruction(make_op("pad", {{"pads", pads}}), l1);
+        }
+
         if(asym_padding)
         {
-            std::vector<int64_t> dims = to_int64_vector(l1->get_shape().lens());
+            std::vector<int64_t> dims = to_int64_vector(conv->get_shape().lens());
             std::vector<int64_t> curr_shape(dims.begin() + 2, dims.end());
             std::vector<int64_t> axes(kdims);
             std::iota(axes.begin(), axes.end(), 2); // ignore first 2 dims
@@ -213,21 +243,13 @@ struct parse_conv_transpose : op_parser<parse_conv_transpose>
             auto pad_kdim_start = padding.begin() + kdims;
             std::vector<int64_t> starts(padding.begin(), pad_kdim_start);
 
-            // output_padding is taken from the cropped end; only the part past the uncropped
-            // result stays as zero padding
+            // output_padding extends the end of the uncropped result
             std::vector<int64_t> crop_end{};
-            std::transform(
-                pad_kdim_start,
-                padding.end(),
-                output_padding.begin(),
-                std::back_inserter(crop_end),
-                [](auto pad_dim, auto out_pad) { return std::max<int64_t>(pad_dim - out_pad, 0); });
-            std::transform(
-                output_padding.begin(),
-                output_padding.end(),
-                pad_kdim_start,
-                zero_pad.begin(),
-                [](auto out_pad, auto pad_dim) { return std::max<int64_t>(out_pad - pad_dim, 0); });
+            std::transform(pad_kdim_start,
+                           padding.end(),
+                           output_padding.begin(),
+                           std::back_inserter(crop_end),
+                           [](auto pad_dim, auto out_pad) { return pad_dim - out_pad; });
 
             std::vector<int64_t> ends{};
             std::transform(curr_shape.begin(),
@@ -238,14 +260,6 @@ struct parse_conv_transpose : op_parser<parse_conv_transpose>
 
             l1 = info.add_instruction(
                 make_op("slice", {{"axes", axes}, {"starts", starts}, {"ends", ends}}), l1);
-        }
-
-        // TODO, should check output_padding < (strides or dilations)
-        if(std::any_of(zero_pad.begin(), zero_pad.end(), [](auto x) { return x != 0; }))
-        {
-            std::vector<int64_t> pads(l1->get_shape().ndim() * 2 - kdims, 0);
-            pads.insert(pads.end(), zero_pad.begin(), zero_pad.end());
-            l1 = info.add_instruction(make_op("pad", {{"pads", pads}}), l1);
         }
 
         // TODO, doing unnecessary calcuations with this. Could instead

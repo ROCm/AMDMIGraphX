@@ -34,9 +34,10 @@ TEST_CASE(conv_transpose_output_padding_pads_mixed_test)
         migraphx::make_op("convolution_backwards", {{"padding", {0, 0}}, {"stride", {2, 2}}}),
         l0,
         l1);
-    auto l3 = mm->add_instruction(
-        migraphx::make_op("slice", {{"axes", {2, 3}}, {"starts", {1, 0}}, {"ends", {7, 7}}}), l2);
-    mm->add_instruction(migraphx::make_op("pad", {{"pads", {0, 0, 0, 0, 0, 0, 0, 1}}}), l3);
+    auto l3 =
+        mm->add_instruction(migraphx::make_op("pad", {{"pads", {0, 0, 0, 0, 0, 0, 0, 1}}}), l2);
+    mm->add_instruction(
+        migraphx::make_op("slice", {{"axes", {2, 3}}, {"starts", {1, 0}}, {"ends", {7, 8}}}), l3);
 
     auto prog = optimize_onnx("conv_transpose_output_padding_pads_mixed_test.onnx");
     EXPECT(p == prog);

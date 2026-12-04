@@ -82,7 +82,8 @@ struct tile
     std::vector<std::size_t> inner{};
     std::vector<std::size_t> outer{};
     MIGRAPHX_GPU_EXPORT static std::size_t compute_factor(std::size_t r, std::size_t max_size = 64);
-    static tile elements(const std::vector<shape>& inputs, std::size_t noutputs);
+    MIGRAPHX_GPU_EXPORT static tile elements(const std::vector<shape>& inputs,
+                                             std::size_t noutputs);
     // bool is_preloading() const;
     std::string str() const;
 };

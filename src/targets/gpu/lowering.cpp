@@ -54,7 +54,6 @@
 #include <migraphx/gpu/hipblaslt.hpp>
 #include <migraphx/gpu/compiler.hpp>
 #include <migraphx/gpu/compile_hip_code_object.hpp>
-#include <migraphx/bit.hpp>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -770,27 +769,22 @@ struct miopen_apply
         });
     }
 
-    // The topk kernel selects through lds, which holds about 8192 pairs, and each lane reads at
-    // most 255 elements of a row, so a larger topk runs on the host
-    bool topk_fits_kernel(instruction_ref ins) const
+    // A topk that does not fit the kernel runs on the host
+    bool runs_in_topk_kernel(instruction_ref ins) const
     {
         const auto& input = ins->inputs().front()->get_shape();
         if(input.dynamic())
             return true;
         auto v = ins->normalized_operator().to_value();
-        auto k = v.at("k").to<std::size_t>();
-        auto n = input.lens().at(v.at("axis").to<std::size_t>());
-        // The kernel selects as many elements as the output has, at most n
-        if(bit_ceil(std::uint64_t{std::min(k, n)}) > 8192)
-            return false;
-        auto block_size = compute_topk_block_size(get_context(), k, n / 4);
-        return (n + block_size - 1) / block_size < 256;
+        return gpu::topk_fits_kernel(get_context(),
+                                     v.at("k").to<std::size_t>(),
+                                     input.lens().at(v.at("axis").to<std::size_t>()));
     }
 
     void add_topk_op()
     {
         apply_map.emplace("topk", [=](instruction_ref ins) {
-            if(not topk_fits_kernel(ins))
+            if(not runs_in_topk_kernel(ins))
                 return lower_tuple_op_to_ref(ins);
             auto preop = insert_precompile_op(ins);
             return insert_dynamic_code_object_op(preop);

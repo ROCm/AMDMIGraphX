@@ -29,6 +29,7 @@
 #include <migraphx/pass_manager.hpp>
 #include <migraphx/op/common.hpp>
 #include <migraphx/program.hpp>
+#include <migraphx/iterator_for.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/param_utils.hpp>
 #include <basic_ops.hpp>
@@ -36,6 +37,7 @@
 #include <test.hpp>
 #include <pointwise.hpp>
 #include <reduce.hpp>
+#include <tuple>
 #include <utility>
 
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_ENABLE_MLIR_INPUT_FUSION);
@@ -143,6 +145,73 @@ TEST_CASE(dot_reshapes_add)
                 return std::make_tuple(dot->get_operator(), add);
             });
         mm->add_return({fused});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
+TEST_CASE(dot_outer_strided_view_in_if_branches)
+{
+    // Each branch multiplies a strided view of the main module; the fused dot reads it after a
+    // contiguous, which has to be in the branch
+    migraphx::shape xs{migraphx::shape::float_type, {1, 2, 16}};
+    migraphx::shape ws{migraphx::shape::float_type, {1, 8, 16}};
+    auto add_inputs = [&](migraphx::module& m) {
+        auto cond = m.add_parameter("cond", migraphx::shape{migraphx::shape::bool_type});
+        auto x    = m.add_parameter("x", xs);
+        auto w    = m.add_parameter("w", ws);
+        auto view =
+            m.add_instruction(migraphx::make_op("step", {{"axes", {2}}, {"steps", {2}}}), x);
+        return std::make_tuple(cond, view, w);
+    };
+    auto add_if = [](migraphx::module& m,
+                     migraphx::instruction_ref cond,
+                     migraphx::module_ref then_mod,
+                     migraphx::module_ref else_mod) {
+        auto ret = m.add_instruction(migraphx::make_op("if"), {cond}, {then_mod, else_mod});
+        m.add_return({m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), ret)});
+    };
+
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        migraphx::instruction_ref cond;
+        migraphx::instruction_ref view;
+        migraphx::instruction_ref w;
+        std::tie(cond, view, w) = add_inputs(*mm);
+        auto branch             = [&](const std::string& name) {
+            auto* bm = p1.create_module(name);
+            bm->add_return({bm->add_instruction(migraphx::make_op("dot"), view, w)});
+            return bm;
+        };
+        add_if(*mm, cond, branch("then"), branch("else"));
+    }
+    run_pass(p1);
+
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        migraphx::instruction_ref cond;
+        migraphx::instruction_ref view;
+        migraphx::instruction_ref w;
+        std::tie(cond, view, w) = add_inputs(*mm);
+        auto branch             = [&](const std::string& name) {
+            auto* bm = p2.create_module(name);
+            auto* pm = p2.create_module(name + ":mlir_dot0");
+            pm->set_bypass();
+            auto y0  = pm->add_parameter("y0", view->get_shape().as_standard());
+            auto y1  = pm->add_parameter("y1", ws);
+            auto dot = pm->add_instruction(migraphx::make_op("dot"), y0, y1);
+            pm->add_return({dot});
+            auto packed = bm->add_instruction(migraphx::make_op("contiguous"), view);
+            bm->add_return({bm->add_instruction(
+                migraphx::make_op(
+                    "gpu::mlir_op",
+                    {{"op", migraphx::to_value(dot->get_operator())}, {"tag", "standalone_dot"}}),
+                {packed, w},
+                {pm})});
+            return bm;
+        };
+        add_if(*mm, cond, branch("then"), branch("else"));
     }
     EXPECT(p1.sort() == p2.sort());
 }
@@ -3391,6 +3460,118 @@ TEST_CASE(dyn_conv)
             },
             "standalone_convolution");
         mm->add_return({conv});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
+// A kv-cache flash-decoding group keeps its tag and returns {O', LSE}. The MLIR
+// matcher has to take that group and leave the tuple elements on main.
+TEST_CASE(kv_flash_decoding_group)
+{
+    migraphx::shape s{migraphx::shape::half_type, {1, 2, 2, 1, 4}};
+    migraphx::program p;
+    {
+        auto* mm = p.get_main_module();
+        auto x   = mm->add_parameter("x", s);
+        auto group =
+            add_group(p,
+                      "attn0_kv_flash_decoding",
+                      "kv_cache_attention",
+                      {x},
+                      [=](auto* gm, const auto& inputs) {
+                          auto reduced = gm->add_instruction(
+                              migraphx::make_op("reduce_max", {{"axes", {2}}}), inputs[0]);
+                          return std::vector<migraphx::instruction_ref>{inputs[0], reduced};
+                      });
+        auto output =
+            mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), group);
+        auto lse = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), group);
+        mm->add_return({output, lse});
+    }
+    run_pass(p);
+
+    migraphx::program expected;
+    {
+        auto* mm   = expected.get_main_module();
+        auto x     = mm->add_parameter("x", s);
+        auto fused = add_mlir(
+            expected, "mlir_attn0_kv_flash_decoding", {x}, [](auto* gm, const auto& inputs) {
+                auto reduced = gm->add_instruction(migraphx::make_op("reduce_max", {{"axes", {2}}}),
+                                                   inputs[0]);
+                return std::make_tuple(migraphx::make_op("group", {{"tag", "kv_cache_attention"}}),
+                                       std::vector<migraphx::instruction_ref>{inputs[0], reduced});
+            });
+        auto output =
+            mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), fused);
+        auto lse = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), fused);
+        mm->add_return({output, lse});
+    }
+    EXPECT(p.sort() == expected.sort());
+}
+
+TEST_CASE(fp8_dot_large_k)
+{
+    migraphx::shape s1{migraphx::shape::fp8e4m3fn_type, {1, 2, 2048}};
+    migraphx::shape s2{migraphx::shape::fp8e4m3fn_type, {1, 2048, 2}};
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto a   = mm->add_parameter("a", s1);
+        auto b   = mm->add_parameter("b", s2);
+        auto dot = mm->add_instruction(migraphx::make_op("dot"), a, b);
+        mm->add_return({dot});
+    }
+    run_pass(p1);
+    migraphx::program p2;
+    {
+        auto* mm   = p2.get_main_module();
+        auto a     = mm->add_parameter("a", s1);
+        auto b     = mm->add_parameter("b", s2);
+        auto fused = add_mlir(
+            p2,
+            "mlir_dot0",
+            {a, b},
+            {"y0", "y1"},
+            [=](auto* pm, const auto& inputs) {
+                auto dot = pm->add_instruction(migraphx::make_op("dot"), inputs[0], inputs[1]);
+                return std::make_tuple(dot->get_operator(), dot);
+            },
+            "standalone_dot");
+        mm->add_return({fused});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
+TEST_CASE(fp8_quant_dot_large_k)
+{
+    migraphx::shape s1{migraphx::shape::fp8e4m3fn_type, {1, 2, 2048}};
+    migraphx::shape s2{migraphx::shape::fp8e4m3fn_type, {1, 2048, 2}};
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto a   = mm->add_parameter("a", s1);
+        auto b   = mm->add_parameter("b", s2);
+        auto dot = mm->add_instruction(migraphx::make_op("quant_dot"), a, b);
+        mm->add_return({dot});
+    }
+    run_pass(p1);
+    migraphx::program p2;
+    {
+        auto* mm   = p2.get_main_module();
+        auto a     = mm->add_parameter("a", s1);
+        auto b     = mm->add_parameter("b", s2);
+        auto fused = add_mlir(
+            p2,
+            "mlir_quant_dot0",
+            {a, b},
+            {"y0", "y1"},
+            [=](auto* pm, const auto& inputs) {
+                auto dot =
+                    pm->add_instruction(migraphx::make_op("quant_dot"), inputs[0], inputs[1]);
+                return std::make_tuple(dot->get_operator(), dot);
+            },
+            "standalone_quant_dot");
+        mm->add_return({fused});
     }
     EXPECT(p1.sort() == p2.sort());
 }

@@ -50,7 +50,10 @@
 #include <migraphx/compile_options.hpp>
 #include <migraphx/convert_to_json.hpp>
 #include <migraphx/load_save.hpp>
+#include <migraphx/external_data.hpp>
+#include <migraphx/instruction.hpp>
 #include <migraphx/json.hpp>
+#include <migraphx/serialize.hpp>
 #include <migraphx/version.h>
 #include <migraphx/env.hpp>
 #include <migraphx/logger.hpp>
@@ -70,10 +73,14 @@
 #include <migraphx/time.hpp>
 #include <migraphx/netron_output.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <set>
 #include <sstream>
+#include <system_error>
 
 namespace {
 
@@ -215,10 +222,17 @@ struct loader
     std::string output;
     std::string default_dyn_dim;
     std::vector<std::string> param_dims;
+    std::vector<std::string> param_values;
     std::vector<std::string> dim_params;
     std::vector<std::string> dyn_param_dims;
     std::vector<std::string> output_names;
     std::vector<std::string> passes;
+
+    std::optional<std::size_t> external_weights;
+    std::string external_weights_file;
+    bool reuse_external_data     = false;
+    bool verify_external_weights = false;
+    std::vector<std::string> external_data_allow;
 
     void parse(argument_parser& ap)
     {
@@ -265,6 +279,12 @@ struct loader
         ap(param_dims,
            {"--input-dim"},
            ap.help("Dim of a parameter (format: \"@name d1 d2 dn\")"),
+           ap.append(),
+           ap.nargs(2));
+        ap(param_values,
+           {"--input-value"},
+           ap.help(
+               "Use these values for an input instead of a parameter (format: \"@name v1 v2 vn\")"),
            ap.append(),
            ap.nargs(2));
         ap(dim_params,
@@ -339,6 +359,72 @@ struct loader
            ap.help("Print out program as ONNX protobuf binary viewable in Netron."),
            ap.set_value("netron"));
         ap(output, {"--output", "-o"}, ap.help("Output to file."));
+        ap(external_weights,
+           {"--external-weights"},
+           ap.help("Save literals of at least N bytes to an external weights file (default N: "
+                   "128K; K, M and G suffixes are accepted). Requires binary or json output to a "
+                   "file. Without N, follow the flag with another flag or put it last, since the "
+                   "next value is taken as N."),
+           ap.write_action([](auto&, auto& x, const auto& params) {
+               x = params.empty() ? default_external_data_threshold
+                                  : parse_external_weights_size(params.back());
+           }));
+        ap(external_weights_file,
+           {"--external-weights-file"},
+           ap.help("Base name of the weights file written by --external-weights; each save "
+                   "writes a new <stem>.<id><extension> beside it (default: <output>.data)"));
+        ap(reuse_external_data,
+           {"--reuse-external-data"},
+           ap.help("Save a reference to the weights file each literal of a loaded MIGraphX "
+                   "program was read from instead of its data. Weights changed by compilation "
+                   "(layout, quantization) are saved inline, or to the weights file with "
+                   "--external-weights."),
+           ap.set_value(true));
+        ap(verify_external_weights,
+           {"--verify-external-weights"},
+           ap.help("Check the checksum of each external literal when loading a MIGraphX program"),
+           ap.set_value(true));
+        ap(external_data_allow,
+           {"--external-data-allow"},
+           ap.help("Directory outside the program file's directory that the external data of a "
+                   "loaded MIGraphX program may be read from; repeat for several"),
+           ap.append());
+    }
+
+    // The flag's optional value precedes the input file, which would otherwise be taken as it
+    static std::size_t parse_external_weights_size(const std::string& s)
+    {
+        std::error_code ec;
+        if(fs::is_regular_file(s, ec))
+            throw std::runtime_error("Invalid size: " + s +
+                                     " (--external-weights takes the next value as its size; put "
+                                     "it after the input file)");
+        return parse_byte_size(s);
+    }
+
+    // Bytes with an optional K, M or G suffix (base 1024)
+    static std::size_t parse_byte_size(const std::string& s)
+    {
+        std::size_t multiplier = 1;
+        if(not s.empty())
+        {
+            switch(std::toupper(static_cast<unsigned char>(s.back())))
+            {
+            case 'K': multiplier = std::size_t{1024}; break;
+            case 'M': multiplier = std::size_t{1024} * 1024; break;
+            case 'G': multiplier = std::size_t{1024} * 1024 * 1024; break;
+            default: break;
+            }
+        }
+        auto digits = multiplier == 1 ? s : s.substr(0, s.size() - 1);
+        if(digits.empty() or not std::all_of(digits.begin(), digits.end(), [](unsigned char c) {
+               return std::isdigit(c);
+           }))
+            throw std::runtime_error("Invalid size: " + s);
+        auto n = std::stoull(digits);
+        if(n > std::numeric_limits<std::size_t>::max() / multiplier)
+            throw std::runtime_error("Size too large: " + s);
+        return n * multiplier;
     }
 
     static auto parse_param_dims(const std::vector<std::string>& param_dims_info)
@@ -440,6 +526,20 @@ struct loader
         return map_dim_params;
     }
 
+    static auto parse_param_values(const std::vector<std::string>& param_values_info)
+    {
+        std::unordered_map<std::string, std::vector<double>> map_input_values;
+        std::string name = "";
+        for(auto&& x : param_values_info)
+        {
+            if(x[0] == '@')
+                name = x.substr(1);
+            else
+                map_input_values[name].push_back(value_parser<double>::apply(x));
+        }
+        return map_input_values;
+    }
+
     static auto parse_output_names(const std::vector<std::string>& output_names_info)
     {
         std::vector<std::string> output_node_names;
@@ -488,6 +588,7 @@ struct loader
         options.use_symbolic_shapes    = use_symbolic;
         options.map_input_dims         = map_input_dims;
         options.map_dyn_input_dims     = map_dyn_input_dims;
+        options.map_input_values       = parse_param_values(param_values);
         options.dim_params             = map_dim_params;
         return options;
     }
@@ -529,7 +630,12 @@ struct loader
             log::info() << "Reading: " << file;
             if(file_type == "json")
             {
-                p = migraphx::load(file, {.format = "json", .finalize = finalize});
+                file_options options;
+                options.format                      = "json";
+                options.finalize                    = finalize;
+                options.verify_external_weights     = verify_external_weights;
+                options.external_data_allowed_paths = external_data_allow;
+                p                                   = migraphx::load(file, options);
             }
 #ifdef MIGRAPHX_ENABLE_ONNX
             else if(file_type == "onnx")
@@ -551,7 +657,11 @@ struct loader
 #endif
             else if(file_type == "migraphx")
             {
-                p = migraphx::load(file, {.finalize = finalize});
+                file_options options;
+                options.verify_external_weights     = verify_external_weights;
+                options.external_data_allowed_paths = external_data_allow;
+                options.finalize                    = finalize;
+                p                                   = migraphx::load(file, options);
             }
         }
         if(trim > 0)
@@ -595,20 +705,42 @@ struct loader
         os.write(buffer.data(), buffer.size());
     }
 
+    std::string get_output_type() const
+    {
+        if(not output_type.empty())
+            return output_type;
+        return output.empty() ? "text" : "binary";
+    }
+
+    // Whether save() writes a program file that can be loaded back, the only output that can
+    // keep weights in external files
+    bool writes_program_file() const
+    {
+        auto type = get_output_type();
+        return not output.empty() and (type == "binary" or type == "json");
+    }
+
     void save(const program& p) const
     {
-        std::string type = output_type;
-        if(type.empty())
-        {
-            if(output.empty())
-                type = "text";
-            else
-                type = "binary";
-        }
+        std::string type = get_output_type();
 
-        if(output.empty() and type == "text")
+        if(output.empty() and type == "text" and not external_weights.has_value())
         {
             std::cout << p << std::endl;
+            return;
+        }
+
+        bool file_format = writes_program_file();
+        if(external_weights.has_value() and not file_format)
+            MIGRAPHX_THROW("--external-weights requires binary or json output to a file (-o)");
+        if(external_weights.has_value() or (reuse_external_data and file_format))
+        {
+            file_options options;
+            options.format                     = type == "json" ? "json" : "msgpack";
+            options.external_weights_threshold = external_weights;
+            options.external_weights_file      = external_weights_file;
+            options.reuse_external_data        = reuse_external_data;
+            migraphx::save(p, output, options);
             return;
         }
 
@@ -885,7 +1017,8 @@ struct compiler
         ap(co.recompilable,
            {"--recompilable"},
            ap.help("Keep each kernel's compile recipe, so the recompile command can recompile "
-                   "the program for another GPU, of a newer or an older generation"),
+                   "the program for another GPU, of a newer or an older generation. Fails if "
+                   "an instruction uses an external library such as MIOpen or rocBLAS"),
            ap.set_value(true));
         ap(co.compile_mode,
            {"--compile-mode"},
@@ -997,6 +1130,30 @@ struct read : command<read>
     }
 };
 
+MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_RECOMPILE_INLINE_MXR)
+
+// Whether a literal of p keeps its data in an external file, including the literals that
+// lowering moved into operators such as gpu::literal
+static bool has_external_literals(const program& p)
+{
+    // Serializing an operator hands each literal it holds to the writer, which records whether
+    // any of them has a reference it could reuse
+    external_data_save_options options;
+    options.reuse_external_data = true;
+    external_data_writer writer{options};
+    serialize_context sctx;
+    sctx.writer = &writer;
+    auto mods   = p.get_modules();
+    return std::any_of(mods.begin(), mods.end(), [&](const module* m) {
+        return std::any_of(m->begin(), m->end(), [&](const instruction& ins) {
+            if(ins.name() == "@literal")
+                return ins.get_literal().is_external();
+            ins.get_operator().to_value(sctx);
+            return writer.has_references();
+        });
+    });
+}
+
 struct recompile_cmd : command<recompile_cmd>
 {
     loader l;
@@ -1028,11 +1185,22 @@ struct recompile_cmd : command<recompile_cmd>
         auto p     = l.load();
         if(not p.is_compiled())
             MIGRAPHX_THROW("recompile: " + l.file + " is not a compiled program");
+        bool has_external_data = has_external_literals(p);
         apply_backend_options(co, backend_options);
         log::info() << "Recompiling ...";
         timer t{};
         p.recompile(ct.get_target(), co);
         log::info() << "Recompile time: " << t.record<std::chrono::milliseconds>() << "ms";
+        // Rather than copy every weight into the output, keep referencing the weights files of
+        // the input and put other large weights in a weights file beside the output
+        if(has_external_data and l.writes_program_file() and
+           not enabled(MIGRAPHX_RECOMPILE_INLINE_MXR{}))
+        {
+            log::info() << "recompile: keeping the external weights of " << l.file;
+            if(not l.external_weights.has_value())
+                l.external_weights = default_external_data_threshold;
+            l.reuse_external_data = true;
+        }
         l.save(p);
     }
 };
@@ -1086,7 +1254,7 @@ struct verify : command<verify>
         ap(vo.compiled_model, {"--compiled-model", "-c"}, ap.help("Compiled model to use"));
     }
 
-    void run()
+    int run()
     {
         auto p = c.l.load();
         c.l.save(p);
@@ -1114,26 +1282,28 @@ struct verify : command<verify>
         log::info() << "atol: " << tols.atol;
         log::info() << "rtol: " << tols.rtol;
 
+        bool passed = false;
         if(per_instruction)
         {
-            verify_instructions(p, t, c.co, vo, tols);
+            passed = verify_instructions(p, t, c.co, vo, tols);
         }
         else if(reduce)
         {
-            verify_reduced_program(p, t, c.co, vo, m, tols);
+            passed = verify_reduced_program(p, t, c.co, vo, m, tols);
         }
         else if(bisect)
         {
-            verify_bisected_program(p, t, c.co, vo, m, tols);
+            passed = verify_bisected_program(p, t, c.co, vo, m, tols);
         }
         else if(layerwise)
         {
-            verify_layerwise_program(p, t, c.co, vo, m, tols);
+            passed = verify_layerwise_program(p, t, c.co, vo, m, tols);
         }
         else
         {
-            verify_program(c.l.file, p, t, c.co, vo, m, tols);
+            passed = verify_program(c.l.file, p, t, c.co, vo, m, tols);
         }
+        return passed ? 0 : 1;
     }
 };
 
@@ -1416,7 +1586,7 @@ int main(int argc, const char* argv[], const char* envp[])
 
         auto start_time = std::chrono::system_clock::now();
 
-        m.at(cmd)(ap, {args.begin() + 1, args.end()});
+        const int result = m.at(cmd)(ap, {args.begin() + 1, args.end()});
 
         // Dump all the MIGraphX (consumed) Environment Variables:
         const auto mgx_env_map = migraphx::get_all_envs();
@@ -1435,11 +1605,8 @@ int main(int argc, const char* argv[], const char* envp[])
             std::chrono::duration_cast<std::chrono::duration<double>>(end_time - start_time);
         migraphx::log::info() << "[ " << get_version() << " ] Complete(" << duration.count()
                               << "s): " << driver_invocation;
-    }
-    else
-    {
-        run_command<main_command>(ap, args);
+        return result;
     }
 
-    return 0;
+    return run_command<main_command>(ap, args);
 }

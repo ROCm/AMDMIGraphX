@@ -2172,6 +2172,152 @@ void specialize_blocks(module_pass_manager& mpm,
     m.sort();
 }
 
+bool is_fixed_symbolic(const shape& s)
+{
+    return s.symbolic() and s.is_fixed() and s.has_fixed_strides();
+}
+
+// Ops that carry their output dims get the static form of their fixed shape
+instruction_ref emit_static(module& m, instruction_ref ins, std::vector<instruction_ref> args)
+{
+    const auto& s    = ins->get_shape();
+    const auto& name = ins->name();
+    if(is_fixed_symbolic(s))
+    {
+        auto lens = s.to_static().lens();
+        if(contains({"multibroadcast", "broadcast_with_dims"}, name))
+            return m.insert_instruction(
+                ins, make_op("multibroadcast", {{"out_lens", lens}}), args.front());
+        if(name == "broadcast")
+            return m.insert_instruction(
+                ins,
+                make_op("broadcast",
+                        {{"axis", ins->get_operator().to_value().at("axis")}, {"out_lens", lens}}),
+                args.front());
+        if(name == "allocate")
+            return m.insert_instruction(ins,
+                                        make_op("allocate", {{"shape", to_value(s.to_static())}}));
+    }
+    return m.insert_instruction(ins, ins->get_operator(), args, ins->module_inputs());
+}
+
+std::size_t tuple_index(instruction_ref elem)
+{
+    return elem->get_operator().to_value().at("index").to<std::size_t>();
+}
+
+// Re-emits the code after the blocks, whose shapes are fixed but symbolic, in static form.
+struct static_code_after_blocks
+{
+    module* m = nullptr;
+    std::unordered_map<instruction_ref, instruction_ref> mapped;
+    std::unordered_map<instruction_ref, bool> reaches;
+
+    bool reaches_select(instruction_ref ins)
+    {
+        auto found = reaches.find(ins);
+        if(found != reaches.end())
+            return found->second;
+        reaches[ins] = false;
+        bool result  = any_of(ins->outputs(), [&](auto output) {
+            return output->name() == "select_module" or reaches_select(output);
+        });
+        reaches[ins] = result;
+        return result;
+    }
+
+    void record(instruction_ref ins, instruction_ref result)
+    {
+        mapped[ins]    = result;
+        mapped[result] = result;
+        if(result != ins and not ins->get_debug_symbols().empty())
+            m->add_debug_symbols(result, ins->get_debug_symbols());
+    }
+
+    // Every use of the output has to move to the new select_module, or the block runs twice
+    bool replaceable(instruction_ref output)
+    {
+        return output->name() == "get_tuple_elem" and is_fixed_symbolic(output->get_shape()) and
+               not reaches_select(output) and all_of(output->outputs(), [](auto user) {
+                   return user->name() == "@return" or is_fixed_symbolic(user->get_shape());
+               });
+    }
+
+    // A select_module whose outputs are all fixed is re-emitted with static outputs
+    void restate_select(instruction_ref ins)
+    {
+        auto outputs = ins->outputs();
+        if(outputs.empty() or not all_of(outputs, [&](auto output) { return replaceable(output); }))
+            return;
+        auto subs = ins->get_shape().sub_shapes();
+        std::transform(subs.begin(), subs.end(), subs.begin(), [](const shape& s) {
+            return is_fixed_symbolic(s) ? s.to_static() : s;
+        });
+        auto v                 = ins->get_operator().to_value();
+        v["output_dyn_shapes"] = to_value(shape{subs});
+        auto select            = m->insert_instruction(
+            std::next(ins), make_op("select_module", v), ins->inputs(), ins->module_inputs());
+        record(ins, select);
+        for(auto output : outputs)
+        {
+            auto elem = m->insert_instruction(std::next(select), output->get_operator(), select);
+            record(output, elem);
+        }
+    }
+
+    instruction_ref copy_to_static(instruction_ref ins)
+    {
+        return m->insert_instruction(std::next(ins), make_op("fixed_pad"), ins);
+    }
+
+    // The static form of a fixed value. One that cannot be re-emitted, such as a parameter or an
+    // output of a block that also feeds another block, is copied to a static shape.
+    instruction_ref static_value(instruction_ref ins)
+    {
+        auto found = mapped.find(ins);
+        if(found != mapped.end())
+            return found->second;
+        if(not is_fixed_symbolic(ins->get_shape()))
+            return ins;
+        std::optional<instruction_ref> result;
+        if(not ins->inputs().empty() and ins->name() != "get_tuple_elem")
+        {
+            std::vector<instruction_ref> args;
+            std::transform(ins->inputs().begin(),
+                           ins->inputs().end(),
+                           std::back_inserter(args),
+                           [&](auto input) { return static_value(input); });
+            if(none_of(args, [](auto arg) { return arg->get_shape().dynamic(); }))
+                result = emit_static(*m, ins, std::move(args));
+        }
+        if(not result.has_value() or (*result)->get_shape().dynamic())
+            result = copy_to_static(ins);
+        record(ins, *result);
+        return *result;
+    }
+
+    void apply()
+    {
+        for(auto ins : iterator_for(*m))
+        {
+            if(contains(mapped, ins))
+                continue;
+            if(ins->name() == "select_module")
+                restate_select(ins);
+            else if(not starts_with(ins->name(), "@") and
+                    any_of(ins->inputs(), [&](auto input) { return contains(mapped, input); }))
+                static_value(ins);
+        }
+        if(mapped.empty())
+            return;
+        auto returns = m->get_returns();
+        std::transform(returns.begin(), returns.end(), returns.begin(), [&](auto r) {
+            return contains(mapped, r) ? mapped.at(r) : r;
+        });
+        m->replace_return(returns);
+    }
+};
+
 } // namespace
 
 void split_sym_dim::apply(module_pass_manager& mpm) const
@@ -2233,6 +2379,8 @@ void split_sym_dim::apply(module_pass_manager& mpm) const
     // Materialize one clone for each target combination, dispatch through select_module, which
     // trims outputs to their runtime extents, and rewire uses outside each block.
     specialize_blocks(mpm, graph, plans, root_sources);
+    run_passes(m, {dead_code_elimination{}});
+    static_code_after_blocks{&m}.apply();
     run_passes(m, {dead_code_elimination{}});
 }
 

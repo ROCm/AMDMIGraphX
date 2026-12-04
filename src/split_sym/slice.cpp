@@ -38,6 +38,15 @@ struct dyn_slice_bounds
     std::vector<sym::expr> ends;
 };
 
+// The symbolic value of a bound input, or the attribute when the input has none
+std::vector<sym::expr> slice_bounds(instruction_ref input, const value& attribute)
+{
+    auto bounds = input->sym_eval();
+    if(bounds.empty())
+        return from_value<std::vector<sym::expr>>(attribute);
+    return bounds.get().to_vector();
+}
+
 // Prefix bounds remain valid when inputs are padded to a larger specialization target.
 std::optional<dyn_slice_bounds> prefix_stable_dyn_slice_bounds(instruction_ref ins)
 {
@@ -47,13 +56,9 @@ std::optional<dyn_slice_bounds> prefix_stable_dyn_slice_bounds(instruction_ref i
     auto attributes = ins->get_operator().to_value();
     if(not attributes.contains("axes"))
         return std::nullopt;
-    auto starts_value = inputs.at(1)->sym_eval();
-    auto ends_value   = inputs.at(2)->sym_eval();
-    if(starts_value.empty() or ends_value.empty())
-        return std::nullopt;
     auto axes   = attributes.at("axes").to_vector<int64_t>();
-    auto starts = starts_value.get().to_vector();
-    auto ends   = ends_value.get().to_vector();
+    auto starts = slice_bounds(inputs.at(1), attributes.at("starts"));
+    auto ends   = slice_bounds(inputs.at(2), attributes.at("ends"));
     if(axes.size() != starts.size() or axes.size() != ends.size())
         return std::nullopt;
 

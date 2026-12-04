@@ -66,7 +66,8 @@ struct test_split_sym_dim_loop_reads_outer_value : verify_program<test_split_sym
             body->add_instruction(migraphx::make_op("gather", {{"axis", 0}}), source, idx);
         auto padded =
             body->add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), gathered);
-        body->add_return({cond, padded});
+        // A return of the fixed_pad itself needs #5538 on the GPU
+        body->add_return({cond, body->add_instruction(migraphx::make_op("neg"), padded)});
 
         auto loop = mm->add_instruction(
             migraphx::make_op("loop", {{"max_iterations", 2}}), {in_iter, in_cond}, {body});

@@ -1916,9 +1916,9 @@ module module::with_static_shapes(const std::unordered_map<std::string, shape>& 
     assert(param_names.size() == input_shapes.size());
 
     std::unordered_map<sym::expr, std::size_t> roots;
-    std::unordered_map<sym::expr, std::size_t> derived;
     if(specialize_symbolic_broadcasts)
     {
+        std::unordered_map<sym::expr, std::size_t> derived;
         for(const auto& [name, expected] : this->get_parameter_shapes())
         {
             const auto& input = input_shapes.at(name);

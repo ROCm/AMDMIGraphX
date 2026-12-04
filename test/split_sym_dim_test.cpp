@@ -4953,14 +4953,14 @@ TEST_CASE(split_sym_dim_data_dependent_nonzero_root)
     EXPECT(matches_expected(p, expected));
 }
 
-TEST_CASE(split_sym_dim_flattens_nested_nonzero_output)
+static migraphx::program make_nonzero_boundary_program(const se& width,
+                                                       const se& count,
+                                                       std::size_t rows,
+                                                       bool duplicate_projection = false)
 {
-    auto width = var("width", {0, 1});
-    auto count = var("count", {0, 2});
-
     migraphx::program p;
     auto& m      = *p.get_main_module();
-    auto x       = m.add_parameter("x", {migraphx::shape::float_type, {dd{lit(2)}, dd{width}}});
+    auto x       = m.add_parameter("x", {migraphx::shape::float_type, {dd{lit(rows)}, dd{width}}});
     auto nonzero = m.add_instruction(migraphx::make_op("nonzero"), x);
     auto indices = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), nonzero);
     auto size    = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), nonzero);
@@ -4990,8 +4990,22 @@ TEST_CASE(split_sym_dim_flattens_nested_nonzero_output)
         indices,
         starts,
         size);
-    m.add_return({prefix, selected});
+    std::vector<migraphx::instruction_ref> outputs{prefix, selected};
+    if(duplicate_projection)
+    {
+        outputs.push_back(size);
+        outputs.push_back(
+            m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), nonzero));
+    }
+    m.add_return(outputs);
+    return p;
+}
 
+static bool flattens_nested_nonzero_output(bool duplicate_projection)
+{
+    auto width = var("width", {0, 1});
+    auto count = var("count", {0, 2});
+    auto p     = make_nonzero_boundary_program(width, count, 2, duplicate_projection);
     run_pass(p);
 
     migraphx::program expected;
@@ -5037,9 +5051,54 @@ TEST_CASE(split_sym_dim_flattens_nested_nonzero_output)
         expected_indices,
         expected_starts,
         expected_size);
-    expected_main.add_return({expected_prefix, expected_selected});
+    std::vector<migraphx::instruction_ref> expected_outputs{expected_prefix, expected_selected};
+    if(duplicate_projection)
+    {
+        expected_outputs.push_back(expected_size);
+        expected_outputs.push_back(expected_size);
+    }
+    expected_main.add_return(expected_outputs);
 
-    EXPECT(matches_expected(p, expected));
+    return matches_expected(p, expected);
+}
+
+TEST_CASE(split_sym_dim_flattens_nested_nonzero_output)
+{
+    EXPECT(flattens_nested_nonzero_output(false));
+}
+
+TEST_CASE(split_sym_dim_flattens_duplicate_nonzero_projections)
+{
+    EXPECT(flattens_nested_nonzero_output(true));
+}
+
+TEST_CASE(split_sym_dim_preserves_nonzero_capacity_across_buckets)
+{
+    auto width = var("width", {1, 100});
+    auto count = var("count", {0, 100});
+    auto p     = make_nonzero_boundary_program(width, count, 1);
+    run_pass(p);
+
+    auto& m         = *p.get_main_module();
+    auto selections = migraphx::find_all(migraphx::iterator_for(m),
+                                         [](auto ins) { return ins->name() == "select_module"; });
+    EXPECT(selections.size() == 1);
+    if(selections.size() != 1)
+        return;
+    const auto& clones = selections.front()->module_inputs();
+    EXPECT(clones.size() > 1);
+    EXPECT(migraphx::any_of(clones, [](auto clone) {
+        return migraphx::any_of(*clone, [](const auto& ins) { return ins.name() == "pad"; });
+    }));
+    for(auto* clone : clones)
+    {
+        const auto shapes = clone->get_output_shapes();
+        EXPECT(shapes.size() == 3);
+        if(shapes.size() != 3)
+            continue;
+        EXPECT(shapes[1] == migraphx::shape(migraphx::shape::int64_type, {2, 100}));
+        EXPECT(shapes[2] == migraphx::shape(migraphx::shape::int64_type, {1}));
+    }
 }
 
 TEST_CASE(split_sym_dim_specializes_nonnegative_cross_root_gather)

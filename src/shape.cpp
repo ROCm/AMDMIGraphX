@@ -694,7 +694,7 @@ std::vector<sym::expr> shape::sym_dims() const { return impl->sym_dims(); }
 
 std::size_t shape::bytes() const
 {
-    if(this->sub_shapes().empty())
+    if(type() != tuple_type)
     {
         std::size_t n = 0;
         if(type() == fp4x2_type)
@@ -719,7 +719,7 @@ std::size_t shape::bytes() const
 std::size_t shape::type_size() const
 {
     std::size_t n = 0;
-    if(this->sub_shapes().empty())
+    if(type() != tuple_type)
     {
         if(this->computable())
         {

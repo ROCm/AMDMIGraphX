@@ -2220,6 +2220,8 @@ struct cloned_values
 
     instruction_ref at(instruction_ref source) const { return full.at(source); }
 
+    bool has_full(instruction_ref source) const { return contains(full, source); }
+
     instruction_ref at(const sliced_value& source) const
     {
         if(source.slice_axes.empty())
@@ -2457,6 +2459,8 @@ struct block_frame
     std::map<std::string, std::size_t> params;
     std::vector<std::size_t> literals;
     std::vector<std::size_t> extent_sources;
+    std::vector<std::pair<instruction_ref, instruction_ref>> output_aliases;
+    std::unordered_set<instruction_ref> nonzero_projections;
     bool force_static_parameters = false;
 
     void add_input(sliced_value clone_value)
@@ -2493,6 +2497,58 @@ struct block_frame
             output = plans.full_output_for(output.source);
         if(not contains(outputs, output))
             outputs.push_back(std::move(output));
+    }
+
+    // NonZero's GPU host fallback copies the two tensor results separately and
+    // requires every consumer to be a projection. Keep the tuple inside the clone.
+    void flatten_nonzero_outputs(const symbolic_op_plans& plans)
+    {
+        auto boundary_outputs = std::move(outputs);
+        outputs.clear();
+        using projection_map = std::map<std::size_t, instruction_ref>;
+        std::vector<std::pair<instruction_ref, projection_map>> nonzero_outputs;
+        auto add_projection = [&](instruction_ref use) {
+            auto source = use->inputs().front();
+            auto group  = std::find_if(nonzero_outputs.begin(),
+                                       nonzero_outputs.end(),
+                                       [&](const auto& entry) { return entry.first == source; });
+            if(group == nonzero_outputs.end())
+                group = nonzero_outputs.emplace(nonzero_outputs.end(), source, projection_map{});
+            auto index          = use->get_operator().to_value().at("index").to<std::size_t>();
+            auto [it, inserted] = group->second.emplace(index, use);
+            if(not inserted and it->second != use and
+               not contains(output_aliases, std::make_pair(use, it->second)))
+                output_aliases.emplace_back(use, it->second);
+        };
+
+        for(const auto& output : boundary_outputs)
+        {
+            if(output.slice_axes.empty() and output.source->name() == "get_tuple_elem" and
+               output.source->inputs().front()->name() == "nonzero")
+            {
+                add_projection(output.source);
+                continue;
+            }
+            const auto& uses = output.source->outputs();
+            if(output.source->name() != "nonzero" or not output.slice_axes.empty() or
+               uses.empty() or
+               not all_of(uses, [](auto use) { return use->name() == "get_tuple_elem"; }))
+            {
+                add_required_output(plans, output);
+                continue;
+            }
+
+            for(auto use : uses)
+                add_projection(use);
+        }
+        for(const auto& group : nonzero_outputs)
+        {
+            for(const auto& entry : group.second)
+            {
+                add_required_output(plans, {{}, entry.second, {}});
+                nonzero_projections.insert(entry.second);
+            }
+        }
     }
 
     void collect_outputs(const module& m,
@@ -2702,6 +2758,7 @@ struct block_frame
                             result.inputs.end());
 
         result.collect_outputs(m, graph, plans, planned_instructions, body_instructions);
+        result.flatten_nonzero_outputs(plans);
         if(result.outputs.empty())
             return std::optional<block_frame>{};
 
@@ -2720,6 +2777,38 @@ struct block_frame
                 instruction::replace(
                     parameter, parameter->get_operator(), s.to_static(), parameter->inputs());
         });
+    }
+
+    instruction_ref
+    clone_output(module& m, const cloned_values& values, instruction_ref source) const
+    {
+        if(not contains(nonzero_projections, source))
+            return values.at(source);
+
+        auto result = [&] {
+            if(values.has_full(source))
+                return values.at(source);
+            auto tuple      = values.at(source->inputs().front());
+            const auto& op  = source->get_operator();
+            auto projection = std::find_if(tuple->outputs().begin(),
+                                           tuple->outputs().end(),
+                                           [&](auto use) { return use->get_operator() == op; });
+            return projection == tuple->outputs().end() ? m.add_instruction(op, tuple)
+                                                        : *projection;
+        }();
+
+        // NonZero reserves space for the maximum input size and zero-fills the
+        // unused indices. Restore that capacity on export from a narrower bucket.
+        const auto& expected = source->get_shape();
+        const auto& actual   = result->get_shape();
+        if(expected.lens() == actual.lens())
+            return result;
+        if(expected.ndim() != 2 or actual.ndim() != 2 or
+           expected.lens().front() != actual.lens().front() or
+           expected.lens().back() < actual.lens().back())
+            MIGRAPHX_THROW("SPLIT_SYM_DIM: incompatible NonZero projection at clone boundary");
+        auto tail = expected.lens().back() - actual.lens().back();
+        return m.add_instruction(make_op("pad", {{"pads", {0, 0, 0, tail}}}), result);
     }
 
     // Materialize one block specialization. Parameters retain the runtime subrange accepted by
@@ -2794,10 +2883,11 @@ struct block_frame
             fold_fixed_clone_evaluations{.fixed_runtime_values = &fixed_runtime_values});
 
         std::vector<instruction_ref> clone_outputs;
-        std::transform(outputs.begin(),
-                       outputs.end(),
-                       std::back_inserter(clone_outputs),
-                       [&](const sliced_value& output) { return values.at(output.source); });
+        std::transform(
+            outputs.begin(),
+            outputs.end(),
+            std::back_inserter(clone_outputs),
+            [&](const auto& output) { return clone_output(clone_module, values, output.source); });
         clone_module.add_return(clone_outputs);
         run_passes(clone_module, {dead_code_elimination{}});
         clone_outputs = clone_module.get_returns();
@@ -2893,6 +2983,13 @@ struct block_frame
             const auto* plan = plans.find(output.source);
             if(plan == nullptr or output == plans.full_output_for(output.source))
                 replacements.insert(output.source, selected_output);
+        }
+        for(const auto& [alias, projection] : output_aliases)
+        {
+            auto selected = replacements.values.at(projection);
+            replacements.insert(alias, selected);
+            if(plans.contains(alias))
+                output_values.emplace_back(plans.full_output_for(alias), selected);
         }
     }
 };

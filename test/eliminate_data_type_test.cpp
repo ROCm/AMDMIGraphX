@@ -93,6 +93,23 @@ TEST_CASE(quant)
     EXPECT(mm1 == mm2);
 }
 
+TEST_CASE(skip_convert_as_shape_view)
+{
+    using migraphx::shape;
+    migraphx::module m;
+    const shape scalar{shape::int64_type, {1}};
+    const shape view{shape::int64_type, {1}, {0}};
+    auto x = m.add_parameter("x", scalar);
+    auto y =
+        m.add_instruction(migraphx::make_op("as_shape", {{"shape", migraphx::to_value(view)}}), x);
+    m.add_return({y});
+
+    const auto expected = m;
+    migraphx::run_passes(m,
+                         {migraphx::eliminate_data_type{{shape::int64_type}, shape::int32_type}});
+    EXPECT(m == expected);
+}
+
 TEST_CASE(skip_convert_eval_expr_from_shape)
 {
     auto n = migraphx::sym::var("n", {1, 4});

@@ -48,7 +48,7 @@ struct flatten : op_builder<flatten>
     insert(module& m, instruction_ref ins, const std::vector<instruction_ref>& args) const
     {
         const auto& s = args.at(0)->get_shape();
-        auto rank     = static_cast<int64_t>(s.ndim());
+        int64_t rank  = s.ndim();
         auto n_axis   = axis < 0 ? axis + rank : axis;
         if(n_axis < 0 or n_axis > rank)
             MIGRAPHX_THROW("flatten op-builder: axis " + std::to_string(axis) +

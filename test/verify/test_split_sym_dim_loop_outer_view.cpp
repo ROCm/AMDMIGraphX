@@ -37,7 +37,7 @@ struct test_split_sym_dim_loop_outer_view : verify_program<test_split_sym_dim_lo
         migraphx::program p;
         auto* mm  = p.get_main_module();
         auto data = mm->add_parameter("data", migraphx::shape{migraphx::shape::bool_type, {4}});
-        auto x = mm->add_parameter("x", migraphx::shape{migraphx::shape::float_type, {4, 2}});
+        auto x    = mm->add_parameter("x", migraphx::shape{migraphx::shape::float_type, {4, 2}});
         auto source =
             mm->add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), x);
         auto in_iter = mm->add_literal(migraphx::literal(si, {1}));
@@ -57,8 +57,8 @@ struct test_split_sym_dim_loop_outer_view : verify_program<test_split_sym_dim_lo
                               {{"axes", {1}},
                                {"starts", {0}},
                                {"ends",
-                                migraphx::value::array{
-                                    migraphx::to_value(migraphx::sym::var("nonzero_count", {0, 4}))}}}),
+                                migraphx::value::array{migraphx::to_value(
+                                    migraphx::sym::var("nonzero_count", {0, 4}))}}}),
             indices,
             starts,
             count);
@@ -72,7 +72,8 @@ struct test_split_sym_dim_loop_outer_view : verify_program<test_split_sym_dim_lo
 
         auto loop = mm->add_instruction(
             migraphx::make_op("loop", {{"max_iterations", 1}}), {in_iter, in_cond}, {body});
-        mm->add_return({mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), loop)});
+        mm->add_return(
+            {mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), loop)});
         return p;
     }
 };

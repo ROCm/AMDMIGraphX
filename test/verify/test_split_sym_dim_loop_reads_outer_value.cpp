@@ -28,17 +28,18 @@
 #include <migraphx/sym.hpp>
 
 // A loop body splits on a nonzero count and gathers from a value computed in the main module
-struct test_split_sym_dim_loop_reads_outer_value : verify_program<test_split_sym_dim_loop_reads_outer_value>
+struct test_split_sym_dim_loop_reads_outer_value
+    : verify_program<test_split_sym_dim_loop_reads_outer_value>
 {
     migraphx::program create_program() const
     {
         migraphx::shape si{migraphx::shape::int64_type, {1}};
         migraphx::shape sc{migraphx::shape::bool_type, {1}};
         migraphx::program p;
-        auto* mm  = p.get_main_module();
-        auto data = mm->add_parameter("data", migraphx::shape{migraphx::shape::bool_type, {4}});
-        auto b = mm->add_parameter("b", migraphx::shape{migraphx::shape::float_type, {4}});
-        auto source = mm->add_instruction(migraphx::make_op("relu"), b);
+        auto* mm     = p.get_main_module();
+        auto data    = mm->add_parameter("data", migraphx::shape{migraphx::shape::bool_type, {4}});
+        auto b       = mm->add_parameter("b", migraphx::shape{migraphx::shape::float_type, {4}});
+        auto source  = mm->add_instruction(migraphx::make_op("relu"), b);
         auto in_iter = mm->add_literal(migraphx::literal(si, {2}));
         auto in_cond = mm->add_literal(migraphx::literal(sc, {true}));
 
@@ -56,8 +57,8 @@ struct test_split_sym_dim_loop_reads_outer_value : verify_program<test_split_sym
                               {{"axes", {1}},
                                {"starts", {0}},
                                {"ends",
-                                migraphx::value::array{
-                                    migraphx::to_value(migraphx::sym::var("nonzero_count", {0, 4}))}}}),
+                                migraphx::value::array{migraphx::to_value(
+                                    migraphx::sym::var("nonzero_count", {0, 4}))}}}),
             indices,
             starts,
             count);
@@ -71,7 +72,8 @@ struct test_split_sym_dim_loop_reads_outer_value : verify_program<test_split_sym
 
         auto loop = mm->add_instruction(
             migraphx::make_op("loop", {{"max_iterations", 2}}), {in_iter, in_cond}, {body});
-        mm->add_return({mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), loop)});
+        mm->add_return(
+            {mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), loop)});
         return p;
     }
 };

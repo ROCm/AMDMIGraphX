@@ -47,9 +47,10 @@ TEST_CASE(select_module_lowering_copies_input_to_parameter_layout)
     auto* sub  = p.create_module("sub");
     auto sdata = sub->add_parameter("data", s);
     sub->add_return({sub->add_instruction(migraphx::make_op("neg"), sdata)});
-    auto select_op = migraphx::make_op(
-        "select_module",
-        {{"output_dyn_shapes", migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{s}})}});
+    auto select_op =
+        migraphx::make_op("select_module",
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{s}})}});
 
     migraphx::module m1;
     {
@@ -71,7 +72,8 @@ TEST_CASE(select_module_lowering_copies_input_to_parameter_layout)
             m2.add_instruction(migraphx::make_op("allocate", {{"shape", migraphx::to_value(s)}}));
         auto copy_buffer =
             m2.add_instruction(migraphx::make_op("allocate", {{"shape", migraphx::to_value(s)}}));
-        auto copy = m2.add_instruction(migraphx::make_op("gpu::contiguous"), transposed, copy_buffer);
+        auto copy =
+            m2.add_instruction(migraphx::make_op("gpu::contiguous"), transposed, copy_buffer);
         auto select = m2.add_instruction(select_op, {copy, output}, {sub});
         m2.add_return(
             {m2.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select)});

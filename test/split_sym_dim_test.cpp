@@ -5011,9 +5011,9 @@ migraphx::program expected_loop_over_nonzero(bool view_input,
         std::vector<migraphx::module_ref> modules;
         std::transform(
             clones.begin(), clones.end(), std::back_inserter(modules), [&](const auto& clone) {
-                auto* sm = p.create_module("loop_body:split_sym_dim_0_" +
-                                           std::to_string(clone.min == 0 ? 0 : 1));
-                auto clone_source = sm->add_parameter("#split_sym_dim_input_0_1", source_shape);
+                auto* sm            = p.create_module("loop_body:split_sym_dim_0_" +
+                                                      std::to_string(clone.min == 0 ? 0 : 1));
+                auto clone_source   = sm->add_parameter("#split_sym_dim_input_0_1", source_shape);
                 auto clone_selected = sm->add_parameter(
                     "#split_sym_dim_input_0_0",
                     migraphx::shape{migraphx::shape::int64_type,
@@ -5034,7 +5034,8 @@ migraphx::program expected_loop_over_nonzero(bool view_input,
                                     migraphx::shape{std::vector<migraphx::shape>{output_shape}})}}),
             {selected, source},
             modules);
-        auto out = body.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
+        auto out =
+            body.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
         return body.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), out);
     });
 }

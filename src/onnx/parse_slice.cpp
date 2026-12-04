@@ -69,8 +69,16 @@ struct parse_slice : op_parser<parse_slice>
         }
     };
 
-    // A static input sliced by bounds computed from symbolic dims, such as a causal mask cut to the
-    // key length, keeps the symbolic length of the slice
+    // Whether a value computed from symbolic dims has an element that is not a constant
+    static bool has_symbolic_value(const sym_argument& a)
+    {
+        auto values = a.get().to_vector();
+        return std::any_of(values.begin(), values.end(), [](const sym::expr& e) {
+            return not sym::fixed_value(e).has_value();
+        });
+    }
+
+    // A static input sliced by bounds computed from symbolic dims keeps the symbolic length
     static bool
     has_symbolic_bounds(instruction_ref data, instruction_ref starts, instruction_ref ends)
     {
@@ -80,13 +88,7 @@ struct parse_slice : op_parser<parse_slice>
         const auto ends_value   = ends->sym_eval();
         if(starts_value.empty() or ends_value.empty())
             return false;
-        auto symbolic = [](const sym_argument& a) {
-            auto values = a.get().to_vector();
-            return std::any_of(values.begin(), values.end(), [](const sym::expr& e) {
-                return not sym::fixed_value(e).has_value();
-            });
-        };
-        return symbolic(starts_value) or symbolic(ends_value);
+        return has_symbolic_value(starts_value) or has_symbolic_value(ends_value);
     }
 
     /**

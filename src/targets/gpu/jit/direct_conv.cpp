@@ -32,6 +32,7 @@
 #include <migraphx/math.hpp>
 #include <migraphx/reflect.hpp>
 #include <migraphx/serialize.hpp>
+#include <migraphx/stringutils.hpp>
 #include <numeric>
 #include <set>
 
@@ -58,7 +59,7 @@ extern "C" {
 MIGRAPHX_GLOBAL void ${kernel}(${params})
 {
     transform_args(make_tensors(), rotate_last())(${args})([](auto output, auto x, auto w, auto... inputs) {
-        direct_conv<index_ints<${tile}>, ${noutputs}, ${tile_k}, ${nrows}, ${kvec}, ${tile_c}, ${csplit}>(index_ints<${tile}>{}, index_ints<${padding}>{}, index_ints<${stride}>{}, index_ints<${dilation}>{}, ${post}, output, x, w, inputs...);
+        direct_conv<index_ints<${tile}>, ${noutputs}, ${tile_k}, ${nrows}, ${kvec}, ${tile_c}, ${csplit}, ${direct_input}, ${scalar_weights}>(index_ints<${tile}>{}, index_ints<${padding}>{}, index_ints<${stride}>{}, index_ints<${dilation}>{}, ${post}, output, x, w, inputs...);
     });
 }
 
@@ -89,7 +90,8 @@ static const std::size_t max_block_size = 1024;
 // columns spaced tile_w apart; a block covers tile_k output channels over a
 // (tile_h * nrows, tile_w * noutputs) spatial tile. It holds csplit copies of the tile's
 // lanes, each accumulating its own tile_c of the tile_c * csplit input channels staged at a
-// time.
+// time. With direct_input only the weights are staged and the lanes read the input from
+// global memory.
 struct direct_conv_config
 {
     std::size_t tile_h   = 1;
@@ -100,6 +102,10 @@ struct direct_conv_config
     std::size_t kvec     = 1;
     std::size_t tile_c   = 1;
     std::size_t csplit   = 1;
+    bool direct_input    = false;
+    // Nothing is staged: each wave reads the weights of its one lane vector of output
+    // channels from global memory
+    bool scalar_weights = false;
 
     template <class Self, class F>
     static auto reflect(Self& self, F f)
@@ -111,7 +117,9 @@ struct direct_conv_config
                     f(self.tile_k, "tile_k"),
                     f(self.kvec, "kvec"),
                     f(self.tile_c, "tile_c"),
-                    f(self.csplit, "csplit"));
+                    f(self.csplit, "csplit"),
+                    f(self.direct_input, "direct_input"),
+                    f(self.scalar_weights, "scalar_weights"));
     }
 
     std::size_t lanes() const { return tile_h * tile_w * (tile_k / kvec); }
@@ -130,9 +138,14 @@ struct direct_conv_problem
     // Begin padding per spatial dim followed by end padding
     std::vector<std::size_t> padding;
     std::size_t max_lds_bytes = 0;
+    // Whether the device zero-fills out-of-range buffer loads in the format the kernel
+    // builds, which the direct input reads rely on for the padding
+    bool buffer_loads = false;
 
-    static direct_conv_problem
-    from_value(const std::vector<shape>& inputs, const value& v, std::size_t max_lds_bytes)
+    static direct_conv_problem from_value(const std::vector<shape>& inputs,
+                                          const value& v,
+                                          std::size_t max_lds_bytes,
+                                          bool buffer_loads)
     {
         auto num_spatial = inputs.front().ndim() - 2;
         auto stride      = v.at("stride").to_vector<std::size_t>();
@@ -152,7 +165,18 @@ struct direct_conv_problem
                 std::move(stride),
                 std::move(dilation),
                 std::move(padding),
-                max_lds_bytes};
+                max_lds_bytes,
+                buffer_loads};
+    }
+
+    static direct_conv_problem
+    from_value(const context& ctx, const std::vector<shape>& inputs, const value& v)
+    {
+        const auto& device = ctx.get_current_device();
+        return from_value(inputs,
+                          v,
+                          device.get_max_shared_memory_per_block(),
+                          starts_with(device.get_gfx_name(), "gfx12"));
     }
 
     // Tuning cache key: stride, dilation and padding change the halo and indexing
@@ -219,24 +243,51 @@ struct direct_conv_problem
         return result;
     }
 
+    // Shared-memory halo elements of one input channel: none when the lanes read the input
+    // from global memory
+    std::size_t halo_elements(const direct_conv_config& c) const
+    {
+        if(c.direct_input)
+            return 0;
+        auto tile = output_tile(c);
+        auto dims = range(num_spatial);
+        return transform_accumulate(
+            dims.begin(), dims.end(), std::size_t{1}, std::multiplies<>{}, [&](auto i) {
+                return (tile[i] - 1) * stride[i] + reach(i);
+            });
+    }
+
     // Shared memory for the halo of the staged input channels plus their weights. The
     // partial sums of the lane copies reuse the halo's memory. The buffers align to 16
     // bytes, or to a lane's weight vector when it is a wider power of two.
     std::size_t lds_bytes(const direct_conv_config& c) const
     {
-        auto tile = output_tile(c);
-        auto dims = range(num_spatial);
-        auto halo = transform_accumulate(
-            dims.begin(), dims.end(), std::size_t{1}, std::multiplies<>{}, [&](auto i) {
-                return (tile[i] - 1) * stride[i] + reach(i);
-            });
         std::size_t dot_size =
             inputs.front().type() == shape::half_type and c.tile_c % 2 == 0 ? 2 : 1;
         auto w_vec        = c.kvec * dot_size * type_size();
         std::size_t align = w_vec > 16 and is_power_of_2(w_vec) ? w_vec : 16;
+        auto halo         = std::max(halo_elements(c) * c.stage_c(), std::size_t{1}) * type_size();
         auto partials     = (c.csplit - 1) * c.accumulators() * c.lanes() * sizeof(float);
-        return ceil_mul_of(std::max(halo * c.stage_c() * type_size(), partials), align) +
-               ceil_mul_of(c.tile_k * taps() * c.stage_c() * type_size(), align);
+        auto weights      = c.scalar_weights ? 1 : c.tile_k * taps() * c.stage_c();
+        return ceil_mul_of(std::max(halo, partials), align) +
+               ceil_mul_of(weights * type_size(), align);
+    }
+
+    // Whether the waves can read the weights from global memory: every lane of a block
+    // computes the same whole vector of output channels, the lanes read the input directly
+    // so nothing waits on shared memory, and the type has no channel pairs
+    bool supports_scalar_weights(const direct_conv_config& c) const
+    {
+        return c.direct_input and c.tile_k == c.kvec and out_channels() % c.kvec == 0 and
+               inputs.front().type() == shape::float_type;
+    }
+
+    // Whether the lanes can read the input from global memory: the kernel needs a row and a
+    // column dim, and its padding offsets need the input to fit in 2^30 bytes
+    bool supports_direct_input() const
+    {
+        return buffer_loads and num_spatial > 1 and
+               inputs.front().bytes() <= (std::size_t{1} << 30);
     }
 
     std::size_t num_blocks(const direct_conv_config& c) const
@@ -263,9 +314,15 @@ struct direct_conv_problem
             return false;
         if(in_channels() % c.stage_c() != 0)
             return false;
-        // Power-of-two channel vectors load as one vector, which shared memory only aligns
-        // up to 16 bytes; other widths load element by element
-        if(c.kvec > 8 or (is_power_of_2(c.kvec) and c.kvec * type_size() > 16))
+        if(c.direct_input and not supports_direct_input())
+            return false;
+        if(c.scalar_weights and not supports_scalar_weights(c))
+            return false;
+        // Power-of-two channel vectors staged in shared memory load as one vector, which it
+        // only aligns up to 16 bytes; other widths load element by element
+        if(c.kvec > 8)
+            return false;
+        if(not c.scalar_weights and is_power_of_2(c.kvec) and c.kvec * type_size() > 16)
             return false;
         if(c.accumulators() > 64 or c.noutputs * halo_rows(c.nrows) > 64)
             return false;
@@ -447,12 +504,105 @@ struct direct_conv_solutions
         }
     }
 
+    // Lanes that read the input from global memory, for inputs whose rows are contiguous
+    // there. The weights are read from global memory too when the waves can share them;
+    // otherwise only the weights are staged, so every channel of a lane copy fits one stage
+    // and blocks stay small: all the output channels when they are few, else one or two lane
+    // vectors. On gfx1201 fp32 channels-first, with staged weights, these beat the staged
+    // halo at any stride (3x3 stride 2 1.3-2.8x, 48->3 5x5 and 64->3 7x7 at 64x64 1.7-1.9x);
+    // channels-last they lose with few output channels (48->3 5x5 0.6-0.9x).
+    // Output channels per lane for blocks whose waves read their weights from global memory:
+    // all of them when they are few, else 4 or 8 when they divide the output channels. A
+    // lane vector's filters are held in scalar registers, measured up to 147 weights (64->3
+    // 7x7). A filter must load as a few wide runs: its taps are adjacent in standard weights,
+    // and one load per weight was slower than staged weights, which rules out few taps.
+    std::vector<std::size_t> scalar_kvecs() const
+    {
+        if(problem.inputs.front().type() != shape::float_type)
+            return {};
+        if(not problem.inputs[1].standard() or problem.taps() < 9)
+            return {};
+        std::vector<std::size_t> candidates = {4, 8};
+        if(problem.out_channels() <= 8)
+            candidates = {problem.out_channels()};
+        std::vector<std::size_t> result;
+        std::copy_if(
+            candidates.begin(), candidates.end(), std::back_inserter(result), [&](auto kvec) {
+                return problem.out_channels() % kvec == 0 and kvec * problem.taps() <= 150;
+            });
+        return result;
+    }
+
+    // Lanes that read the input and the weights from global memory, so nothing is staged:
+    // blocks of one lane vector of output channels over tiles of one or two waves. On gfx1201
+    // fp32 channels-first these beat staged weights on all 18 shapes tuned (3x3 stride 2
+    // 1.2-1.4x, 48->3 5x5 1.1-1.5x, 64->3 7x7 1.1x).
+    void add_scalar_weights(const std::vector<std::size_t>& kvecs,
+                            const std::vector<std::size_t>& row_runs)
+    {
+        std::vector<std::pair<std::size_t, std::size_t>> tiles = {{2, 32}, {4, 16}, {8, 8}};
+        // Few output channels leave room for one-row tiles (64->3 7x7 at 64x64 1.1x)
+        if(problem.out_channels() <= 8)
+            tiles.emplace_back(1, 32);
+        for(auto kvec : kvecs)
+        {
+            for(auto [tile_h, tile_w] : tiles)
+            {
+                for(auto nrows : row_runs)
+                    add_channel_tiles({tile_h, tile_w, 1, nrows, kvec, kvec, 1, 1, true, true},
+                                      {problem.in_channels()});
+            }
+        }
+    }
+
+    void add_direct_input()
+    {
+        if(not problem.supports_direct_input() or problem.inputs.front().strides().back() != 1)
+            return;
+        std::vector<std::size_t> row_runs = {1};
+        if(problem.row_taps() > 1)
+            row_runs = {2, 4};
+        auto scalar = scalar_kvecs();
+        if(not scalar.empty())
+        {
+            add_scalar_weights(scalar, row_runs);
+            return;
+        }
+        std::vector<std::pair<std::size_t, std::size_t>> channel_tiles;
+        if(problem.out_channels() <= 8)
+        {
+            auto k    = problem.out_channels();
+            auto kvec = k;
+            if(is_power_of_2(k) and k * problem.type_size() > 16)
+                kvec = 16 / problem.type_size();
+            channel_tiles.emplace_back(k, kvec);
+        }
+        else
+        {
+            for(auto kvec : kvecs(8))
+            {
+                channel_tiles.emplace_back(kvec, kvec);
+                channel_tiles.emplace_back(2 * kvec, kvec);
+            }
+        }
+        for(auto [tile_k, kvec] : channel_tiles)
+        {
+            for(auto [tile_h, tile_w] : {std::pair<std::size_t, std::size_t>{2, 32}, {4, 16}})
+            {
+                for(auto nrows : row_runs)
+                    add_channel_tiles({tile_h, tile_w, 1, nrows, tile_k, kvec, 1, 1, true},
+                                      {problem.in_channels()});
+            }
+        }
+    }
+
     void add_default()
     {
         if(problem.out_channels() <= 8)
             add_few_outputs();
         else
             add_many_outputs();
+        add_direct_input();
         add_fallback();
     }
 
@@ -490,6 +640,7 @@ struct direct_conv_solutions
                 }
             }
         }
+        add_direct_input();
         add_fallback();
     }
 };
@@ -507,9 +658,8 @@ struct direct_conv_compiler : compiler<direct_conv_compiler>
 
     operation compile_op(context& ctx, const std::vector<shape>& inputs, const value& v) const
     {
-        auto problem = direct_conv_problem::from_value(
-            inputs, v, ctx.get_current_device().get_max_shared_memory_per_block());
-        auto wave = ctx.get_current_device().get_wavefront_size();
+        auto problem = direct_conv_problem::from_value(ctx, inputs, v);
+        auto wave    = ctx.get_current_device().get_wavefront_size();
 
         direct_conv_config config;
         if(v.contains("tile_k"))
@@ -543,6 +693,8 @@ struct direct_conv_compiler : compiler<direct_conv_compiler>
                                        {"kvec", std::to_string(config.kvec)},
                                        {"tile_c", std::to_string(config.tile_c)},
                                        {"csplit", std::to_string(config.csplit)},
+                                       {"direct_input", config.direct_input ? "true" : "false"},
+                                       {"scalar_weights", config.scalar_weights ? "true" : "false"},
                                        {"padding", to_string_range(problem.padding)},
                                        {"stride", to_string_range(problem.stride)},
                                        {"dilation", to_string_range(problem.dilation)},
@@ -577,10 +729,7 @@ struct direct_conv_compiler : compiler<direct_conv_compiler>
                                               bool exhaustive) const
     {
         direct_conv_solutions solutions{
-            direct_conv_problem::from_value(
-                to_shapes(ins->inputs()),
-                op.to_value(),
-                ctx.get_current_device().get_max_shared_memory_per_block()),
+            direct_conv_problem::from_value(ctx, to_shapes(ins->inputs()), op.to_value()),
             ctx.get_current_device().get_wavefront_size(),
             device_threads(ctx)};
         tuning_config tc;

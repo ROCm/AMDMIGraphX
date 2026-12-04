@@ -30,3 +30,12 @@ exclude_dirs:
   - dist
   - node_modules
   - __pycache__
+
+# Test code asserts by design (B101 would otherwise flag ~200 lines). The
+# patterns are fnmatch globs where `*` also crosses `/`, so they cover
+# test/, test_*.py and test tooling such as tools/model_zoo/test_generator/.
+# Asserts in examples and other tools are still reported.
+assert_used:
+  skips:
+    - "*/test/*"
+    - "*/test_*.py"

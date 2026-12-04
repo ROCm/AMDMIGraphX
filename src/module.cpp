@@ -1901,12 +1901,13 @@ std::vector<module_ref> module::get_sub_modules(bool shallow) const
 
 module module::with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes) const
 {
-    return with_static_shapes(input_shapes, false);
+    return with_static_shapes(input_shapes, {});
 }
 
 module module::with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes,
-                                  bool specialize_symbolic_broadcasts) const
+                                  static_shape_options options) const
 {
+    const bool specialize_symbolic_broadcasts = options.symbolic_broadcasts;
     // This routine creates a new module with the same instructions but with different input shapes.
     // The sequence of instructions (operators and interconnectivity) is copied, but all input
     // parameter shapes are replaced with new "input_shapes".

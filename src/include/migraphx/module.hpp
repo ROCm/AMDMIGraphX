@@ -354,12 +354,18 @@ struct MIGRAPHX_EXPORT module
 
     std::vector<module_ref> get_sub_modules(bool shallow = false) const;
 
+    // symbolic_broadcasts rewrites a one-input symbolic broadcast from the concrete lengths.
+    struct static_shape_options
+    {
+        bool symbolic_broadcasts = false;
+    };
+
     /* Creates a new module with the same instructions but with different input parameter shapes.
      Returns the new module by value without modifying the original.
     */
     module with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes) const;
     module with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes,
-                              bool specialize_symbolic_broadcasts) const;
+                              static_shape_options options) const;
 
     /* sorts the module in topological order aka reverse-post order (RPO) DFS order
        it takes last instruction or @return as the root and walks back the graph and moves inputs

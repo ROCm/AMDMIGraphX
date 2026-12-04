@@ -136,7 +136,8 @@ struct fused_reduce
             std::unordered_map<std::string, shape> concrete;
             for(auto i : range(inputs.size()))
                 concrete.emplace(names[i], inputs[i]);
-            outputs = sm->with_static_shapes(concrete, true).get_output_shapes();
+            outputs =
+                sm->with_static_shapes(concrete, {.symbolic_broadcasts = true}).get_output_shapes();
             if(std::any_of(outputs.begin(), outputs.end(), is_dynamic))
                 MIGRAPHX_THROW("fused_reduce: output remained symbolic after specialization");
         }

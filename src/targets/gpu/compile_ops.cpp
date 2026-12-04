@@ -362,7 +362,8 @@ struct dynamic_code_object_op
                            [&](const auto& name, const auto& arg) {
                                return std::make_pair(name, arg.get_shape());
                            });
-            static_submod = module_args.front()->with_static_shapes(mod_arg_shapes, fused_reduce);
+            static_submod = module_args.front()->with_static_shapes(
+                mod_arg_shapes, {.symbolic_broadcasts = fused_reduce});
             static_submod.set_bypass(true);
             runtime_mod_name = "runtime_mod:" + module_args.front()->name();
         }

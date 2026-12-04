@@ -134,9 +134,10 @@ struct analyze_gather : analyzer<analyze_gather>
         auto normalized          = wrap_negative_indices(m, indices, runtime_extent);
         auto result              = m.add_instruction(source->get_operator(), data, normalized);
         const auto& result_shape = result->get_shape();
+        // A fixed symbolic Gather has a packed result. With no padding to add,
+        // fixed_pad just gives the clone a static result without reinterpreting it.
         if(result_shape.symbolic() and result_shape.is_fixed() and result_shape.has_fixed_strides())
-            result = m.add_instruction(
-                make_op("as_shape", {{"shape", to_value(result_shape.to_static())}}), result);
+            result = m.add_instruction(make_op("fixed_pad"), result);
         return result;
     }
 };

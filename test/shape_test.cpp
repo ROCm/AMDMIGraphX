@@ -988,17 +988,6 @@ TEST_CASE(tuple)
     EXPECT(test::throws([&] { s.visit_type([](auto) {}); }));
 }
 
-TEST_CASE(empty_tuple_storage_size)
-{
-    const migraphx::shape empty_tuple{std::vector<migraphx::shape>{}};
-    const migraphx::shape value{migraphx::shape::int32_type, {2, 3}};
-    const migraphx::shape nested{std::vector<migraphx::shape>{empty_tuple, value}};
-    EXPECT(empty_tuple.type() == migraphx::shape::tuple_type);
-    EXPECT(empty_tuple.bytes() == 0);
-    EXPECT(empty_tuple.type_size() == 0);
-    EXPECT(nested.bytes() == value.bytes());
-}
-
 TEST_CASE(tuple_copy)
 {
     migraphx::shape s1{{migraphx::shape{migraphx::shape::float_type},

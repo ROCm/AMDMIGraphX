@@ -164,7 +164,7 @@ struct allocation_segment
 
     static std::size_t compute_shape_alignment(const shape& s)
     {
-        auto alignment = std::max(std::size_t{1}, max_type_size(s));
+        auto alignment = max_type_size(s);
         // A rough estimate for the total number of elements
         auto n = s.bytes() / alignment;
         // Check for vectorized alignment

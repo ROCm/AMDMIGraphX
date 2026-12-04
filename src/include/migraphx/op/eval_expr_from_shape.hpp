@@ -46,11 +46,14 @@ struct eval_expr_from_shape
 {
     std::vector<sym::expr> expressions{};
     std::vector<shape> input_shapes{};
+    bool scalar = false;
 
     template <class Self, class F>
     static auto reflect(Self& self, F f)
     {
-        return pack(f(self.expressions, "expressions"), f(self.input_shapes, "input_shapes"));
+        return pack(f(self.expressions, "expressions"),
+                    f(self.input_shapes, "input_shapes"),
+                    f(self.scalar, "scalar"));
     }
 
     std::string name() const { return "eval_expr_from_shape"; }
@@ -64,6 +67,12 @@ struct eval_expr_from_shape
             MIGRAPHX_THROW("EVAL_EXPR_FROM_SHAPE: Expression '" + unresolved->to_string() +
                            "' cannot be resolved from the input dimensions");
 
+        if(scalar)
+        {
+            if(expressions.size() != 1)
+                MIGRAPHX_THROW("EVAL_EXPR_FROM_SHAPE: Scalar output requires one expression");
+            return shape{shape::int64_type};
+        }
         return shape{shape::int64_type, {expressions.size()}};
     }
 
@@ -77,7 +86,7 @@ struct eval_expr_from_shape
         input_shapes = inputs;
     }
 
-    argument compute(const shape&, std::vector<argument> args) const
+    argument compute(const shape& output_shape, std::vector<argument> args) const
     {
         if(input_shapes.empty() or input_shapes.size() != args.size())
             MIGRAPHX_THROW("EVAL_EXPR_FROM_SHAPE: input shapes not captured; op was not finalized");
@@ -104,7 +113,7 @@ struct eval_expr_from_shape
             }
         }
 
-        argument result{shape{shape::int64_type, {expressions.size()}}};
+        argument result{output_shape};
         result.visit([&](auto output) {
             std::transform(expressions.begin(),
                            expressions.end(),

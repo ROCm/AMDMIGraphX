@@ -642,13 +642,20 @@ struct simplify_select_module_output_shape : match::supports_dynamic_shapes
                        sm_module_inputs.end(),
                        all_output_shapes.begin(),
                        [](auto submod) { return submod->get_output_shapes(); });
-        if(all_output_shapes.empty())
+        // check that all of the submodules have the same number of outputs and all respective
+        // outputs have the same rank and type
+        auto shapes_ndim  = get_shapes_ndim(all_output_shapes.front());
+        auto shapes_types = get_shapes_types(all_output_shapes.front());
+        if(std::any_of(
+               all_output_shapes.begin() + 1, all_output_shapes.end(), [&](const auto& out_shapes) {
+                   bool same_types = get_shapes_types(out_shapes) == shapes_types;
+                   bool same_ndim  = get_shapes_ndim(out_shapes) == shapes_ndim;
+                   return not same_types or not same_ndim;
+               }))
+        {
             return;
-        const auto num_out_shapes = all_output_shapes.front().size();
-        if(not all_of(all_output_shapes,
-                      [&](const auto& outputs) { return outputs.size() == num_out_shapes; }))
-            return;
-
+        }
+        auto num_out_shapes = shapes_ndim.size();
         std::vector<shape> dyn_shapes(num_out_shapes);
         const auto& current_shapes = sm_ins->get_shape().sub_shapes();
         auto num_submod            = sm_module_inputs.size();
@@ -659,57 +666,42 @@ struct simplify_select_module_output_shape : match::supports_dynamic_shapes
             std::transform(all_output_shapes.begin(),
                            all_output_shapes.end(),
                            shapes_at_index.begin(),
-                           [&](const auto& output_shapes) { return output_shapes.at(i); });
-            const auto* current =
-                current_shapes.size() == num_out_shapes ? &current_shapes.at(i) : nullptr;
-            auto inferred = infer_output_shape(shapes_at_index, current);
-            if(not inferred)
-                return;
-            dyn_shapes.at(i) = *inferred;
+                           [&](auto output_shapes) { return output_shapes.at(i); });
+            if(current_shapes.size() == num_out_shapes and current_shapes.at(i).symbolic() and
+               std::all_of(
+                   shapes_at_index.begin(), shapes_at_index.end(), [&](const auto& output_shape) {
+                       return shape::is_compatible_type_and_lens(output_shape,
+                                                                 current_shapes.at(i));
+                   }))
+            {
+                dyn_shapes.at(i) = current_shapes.at(i);
+            }
+            else
+            {
+                dyn_shapes.at(i) = dyn_shape_from_shapes(shapes_at_index);
+            }
         }
-        auto tuple_shape                = shape{dyn_shapes};
+        auto tuple_shape = shape{dyn_shapes};
         auto attributes                 = sm_ins->get_operator().to_value();
         attributes["output_dyn_shapes"] = to_value(tuple_shape);
         m.replace_instruction(
             sm_ins, make_op("select_module", attributes), sm_ins->inputs(), sm_module_inputs);
     }
 
-    optional<shape> infer_output_shape(const std::vector<shape>& candidates,
-                                       const shape* current) const
+    std::vector<std::size_t> get_shapes_ndim(const std::vector<shape>& shapes) const
     {
-        const auto& first = candidates.front();
-        if(not all_of(candidates, [&](const shape& s) {
-               return s.type() == first.type() and s.ndim() == first.ndim() and
-                      s.sub_shapes().size() == first.sub_shapes().size();
-           }))
-            return nullopt;
-        if(first.type() != shape::tuple_type)
-        {
-            if(current != nullptr and current->symbolic() and
-               all_of(candidates, [&](const shape& s) {
-                   return shape::is_compatible_type_and_lens(s, *current);
-               }))
-                return *current;
-            return dyn_shape_from_shapes(candidates);
-        }
+        std::vector<std::size_t> ret(shapes.size());
+        std::transform(
+            shapes.cbegin(), shapes.cend(), ret.begin(), [](auto s) { return s.ndim(); });
+        return ret;
+    }
 
-        std::vector<shape> sub_shapes;
-        for(auto index : range(first.sub_shapes().size()))
-        {
-            std::vector<shape> children;
-            std::transform(candidates.begin(),
-                           candidates.end(),
-                           std::back_inserter(children),
-                           [&](const shape& s) { return s.sub_shapes().at(index); });
-            const auto* current_child = current != nullptr and index < current->sub_shapes().size()
-                                            ? &current->sub_shapes().at(index)
-                                            : nullptr;
-            auto child                = infer_output_shape(children, current_child);
-            if(not child)
-                return nullopt;
-            sub_shapes.push_back(*child);
-        }
-        return shape{sub_shapes};
+    std::vector<shape::type_t> get_shapes_types(const std::vector<shape>& shapes) const
+    {
+        std::vector<shape::type_t> ret(shapes.size());
+        std::transform(
+            shapes.cbegin(), shapes.cend(), ret.begin(), [](auto s) { return s.type(); });
+        return ret;
     }
 
     /**

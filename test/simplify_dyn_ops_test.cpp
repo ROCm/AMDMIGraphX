@@ -1028,42 +1028,6 @@ TEST_CASE(select_module_preserves_symbolic_output_shape)
     EXPECT(p0 == expected);
 }
 
-TEST_CASE(select_module_preserves_tuple_output_structure)
-{
-    using migraphx::shape;
-    using dd = shape::dynamic_dimension;
-    const shape count{shape::int64_type, {1}};
-    migraphx::program p;
-    auto add_candidate = [&](const std::string& name, std::size_t n) {
-        auto* candidate = p.create_module(name);
-        const shape leaf{shape::float_type, {n, 4}};
-        const shape inner{std::vector<shape>{leaf, count}};
-        const shape outer{std::vector<shape>{inner, count}};
-        candidate->add_return({candidate->add_parameter("data", outer)});
-        return candidate;
-    };
-    auto* a = add_candidate("a", 1);
-    auto* b = add_candidate("b", 4);
-    const shape symbolic{shape::float_type,
-                         {dd{migraphx::sym::var("n", {1, 4})}, dd{migraphx::sym::lit(4)}}};
-    const shape inner{std::vector<shape>{symbolic, count}};
-    const shape outer{std::vector<shape>{inner, count}};
-    const shape outputs{std::vector<shape>{outer}};
-    const shape count_range{shape::int64_type, {dd{1, 2}}};
-    const shape declared_outer{std::vector<shape>{inner, count_range}};
-    const shape declared_outputs{std::vector<shape>{declared_outer}};
-    auto* m     = p.get_main_module();
-    auto data   = m->add_parameter("data", outer);
-    auto result = m->add_instruction(
-        migraphx::make_op("select_module",
-                          {{"output_dyn_shapes", migraphx::to_value(declared_outputs)}}),
-        {data},
-        {a, b});
-    m->add_return({result});
-    migraphx::run_passes(p, {migraphx::simplify_dyn_ops{}});
-    EXPECT(m->get_output_shapes() == std::vector<shape>{outputs});
-}
-
 // Test case with static output shape in the submodules (look at `sm_shape`)
 TEST_CASE(select_module_update0)
 {
@@ -1094,9 +1058,9 @@ TEST_CASE(select_module_update0)
         auto* dim3 = create_submodule(3, "dim_3");
         auto* dim4 = create_submodule(4, "dim_4");
 
-        migraphx::shape s = logical_output;
-        auto input0       = mm0->add_parameter("data", s);
-        auto sm_ins       = mm0->add_instruction(
+        migraphx::shape s                       = logical_output;
+        auto input0                             = mm0->add_parameter("data", s);
+        auto sm_ins                             = mm0->add_instruction(
             migraphx::make_op("select_module",
                               {{"output_dyn_shapes",
                                 migraphx::to_value(migraphx::shape{
@@ -1133,9 +1097,9 @@ TEST_CASE(select_module_update0)
         auto* dim3 = create_submodule(3, "dim_3");
         auto* dim4 = create_submodule(4, "dim_4");
 
-        migraphx::shape s = logical_output;
-        auto input0       = mm1->add_parameter("data", s);
-        auto sm_ins       = mm1->add_instruction(
+        migraphx::shape s                       = logical_output;
+        auto input0                             = mm1->add_parameter("data", s);
+        auto sm_ins                             = mm1->add_instruction(
             migraphx::make_op("select_module",
                               {{"output_dyn_shapes",
                                 migraphx::to_value(migraphx::shape{

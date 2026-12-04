@@ -496,9 +496,9 @@ struct find_eval_expr_from_intermediate_ins : match::supports_dynamic_shapes
 
     void apply(module& m, const match::matcher_result& mr) const
     {
-        auto ins = mr.result;
-        auto expressions =
-            from_value<std::vector<sym::expr>>(ins->get_operator().to_value().at("expressions"));
+        auto ins                = mr.result;
+        const auto attributes   = ins->get_operator().to_value();
+        auto expressions        = from_value<std::vector<sym::expr>>(attributes.at("expressions"));
         auto expression_sources = find_expression_sources(expressions, root_sources, sources);
         if(not expression_sources.has_value() or expression_sources->empty() or
            any_of(*expression_sources,
@@ -506,7 +506,8 @@ struct find_eval_expr_from_intermediate_ins : match::supports_dynamic_shapes
             return;
         m.replace_instruction(
             ins,
-            make_op("eval_expr_from_shape", {{"expressions", to_value(expressions)}}),
+            make_op("eval_expr_from_shape",
+                    {{"expressions", to_value(expressions)}, {"scalar", attributes.at("scalar")}}),
             *expression_sources);
     }
 };
@@ -521,6 +522,7 @@ struct deduplicate_eval_expr_from_shape : match::supports_dynamic_shapes
         auto expressions = ins->get_operator().to_value().at("expressions");
         auto candidates  = find_all(iterator_for(m), [&](instruction_ref candidate) {
             return candidate->name() == "eval_expr_from_shape" and
+                   candidate->get_shape() == ins->get_shape() and
                    candidate->get_operator().to_value().at("expressions") == expressions and
                    has_only_parameter_inputs(candidate);
         });
@@ -601,7 +603,11 @@ struct fold_eval_expr_projection : match::supports_dynamic_shapes
             indices.resize(ends.front() - starts.front());
             std::iota(indices.begin(), indices.end(), starts.front());
         }
-        if(ins->get_shape().lens() != std::vector<std::size_t>{indices.size()})
+        const auto& output_shape = ins->get_shape();
+        const shape vector_shape{shape::int64_type, {indices.size()}};
+        const shape scalar_shape{shape::int64_type};
+        const bool scalar = indices.size() == 1 and output_shape == scalar_shape;
+        if(not scalar and output_shape != vector_shape)
             return;
 
         std::vector<sym::expr> projected;
@@ -620,8 +626,7 @@ struct fold_eval_expr_projection : match::supports_dynamic_shapes
                            [](const auto& expression) {
                                return static_cast<int64_t>(expression.eval_uint({}));
                            });
-            replacement =
-                m.insert_literal(ins, literal{shape{shape::int64_type, {values.size()}}, values});
+            replacement = m.insert_literal(ins, literal{output_shape, values});
         }
         else
         {
@@ -630,12 +635,10 @@ struct fold_eval_expr_projection : match::supports_dynamic_shapes
                 return;
             replacement = m.insert_instruction(
                 ins,
-                make_op("eval_expr_from_shape", {{"expressions", to_value(projected)}}),
+                make_op("eval_expr_from_shape",
+                        {{"expressions", to_value(projected)}, {"scalar", scalar}}),
                 *expression_sources);
         }
-        if(replacement->get_shape() != ins->get_shape())
-            replacement = m.insert_instruction(
-                ins, make_op("as_shape", {{"shape", to_value(ins->get_shape())}}), replacement);
         m.replace_instruction(ins, replacement);
     }
 };
@@ -2439,8 +2442,7 @@ struct fold_fixed_clone_evaluations : match::supports_dynamic_shapes
                        [&](const auto& expression) {
                            return static_cast<int64_t>(expression.eval_uint(*fixed_runtime_values));
                        });
-        m.replace_instruction(
-            ins, m.add_literal(literal{shape{shape::int64_type, {values.size()}}, values}));
+        m.replace_instruction(ins, m.add_literal(literal{ins->get_shape(), values}));
     }
 };
 

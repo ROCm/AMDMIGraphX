@@ -3998,6 +3998,46 @@ TEST_CASE(split_sym_dim_resolves_symbolic_shape_queries_without_model_compute)
     EXPECT(matches_expected(p, expected));
 }
 
+TEST_CASE(split_sym_dim_folds_scalar_shape_projections)
+{
+    const auto n = var("n", {1, 4}, {2});
+    const migraphx::shape input_shape{migraphx::shape::float_type, {dd{n}, dd{lit(81)}}};
+    const migraphx::shape scalar_shape{migraphx::shape::int64_type};
+    const auto gather = migraphx::make_op("gather", {{"axis", 0}});
+
+    migraphx::program p;
+    auto& m    = *p.get_main_module();
+    auto input = m.add_parameter("input", input_shape);
+    auto dims =
+        m.add_instruction(migraphx::make_op("dimensions_of", {{"start", 0}, {"end", 2}}), input);
+    auto n_index        = m.add_literal(migraphx::literal{int64_t{0}});
+    auto channels_index = m.add_literal(migraphx::literal{int64_t{1}});
+    auto n_dim          = m.add_instruction(gather, dims, n_index);
+    auto channels_dim   = m.add_instruction(gather, dims, channels_index);
+    auto n_vector       = m.add_instruction(
+        migraphx::make_op("slice", {{"axes", {0}}, {"starts", {0}}, {"ends", {1}}}), dims);
+    m.add_return({n_dim, channels_dim, n_vector});
+
+    run_pass(p);
+
+    migraphx::program expected;
+    auto& em    = *expected.get_main_module();
+    auto x      = em.add_parameter("input", input_shape);
+    auto scalar = em.add_instruction(
+        migraphx::make_op(
+            "eval_expr_from_shape",
+            {{"expressions", migraphx::to_value(std::vector<se>{n})}, {"scalar", true}}),
+        x);
+    auto literal = em.add_literal(migraphx::literal{scalar_shape, {int64_t{81}}});
+    auto vector  = em.add_instruction(
+        migraphx::make_op("eval_expr_from_shape",
+                          {{"expressions", migraphx::to_value(std::vector<se>{n})}}),
+        x);
+    em.add_return({scalar, literal, vector});
+
+    EXPECT(matches_expected(p, expected));
+}
+
 TEST_CASE(split_sym_dim_resolves_eval_expr_from_intermediate_instruction)
 {
     auto n = var("n", {1, 4}, {2});
@@ -5801,10 +5841,9 @@ TEST_CASE(split_sym_dim_absorbs_gather_with_compound_data_extent)
             sm.add_instruction(migraphx::make_op("where"), negative, normalized, clone_index);
         auto clone_gather = sm.add_instruction(
             migraphx::make_op("gather", {{"axis", 0}}), clone_weights, normalized);
-        clone_gather = sm.add_instruction(
-            migraphx::make_op(
-                "as_shape", {{"shape", migraphx::to_value(clone_gather->get_shape().to_static())}}),
-            clone_gather);
+        const auto gathered_shape = clone_gather->get_shape().to_static();
+        clone_gather = sm.add_instruction(migraphx::make_op("fixed_pad"), clone_gather);
+        EXPECT(clone_gather->get_shape() == gathered_shape);
         clone_input =
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_input);
         auto clone_output = sm.add_instruction(

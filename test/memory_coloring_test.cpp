@@ -130,22 +130,6 @@ TEST_CASE(test1)
     CHECK(is_disjoint({a1, a2}));
 }
 
-TEST_CASE(empty_tuple_allocation)
-{
-    migraphx::module m;
-    const migraphx::shape empty_tuple{std::vector<migraphx::shape>{}};
-    auto tuple = add_alloc(m, empty_tuple);
-    auto data  = add_alloc(m, {migraphx::shape::float_type, {8}});
-    m.add_return({tuple, data});
-
-    run_pass(m);
-
-    CHECK(no_allocate(m));
-    CHECK(m.get_parameter_shape("scratch").bytes() == 32);
-    CHECK(get_load_interval(tuple) == std::make_pair(std::size_t{0}, std::size_t{0}));
-    CHECK(tuple->get_shape() == empty_tuple);
-}
-
 TEST_CASE(test2)
 {
     migraphx::module m;

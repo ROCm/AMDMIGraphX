@@ -413,8 +413,16 @@ parse_inputs(onnx_parser& parser,
     for(auto&& input : graph.input())
     {
         const std::string& name = input.name();
-        // input not in initializer_data, so it is a real input
-        if(not contains(mod_insts, name))
+        // An input with an initializer has a default value, which a given value replaces
+        bool has_default = contains(mod_insts, name);
+        if(has_default and not contains(parser.map_input_values, name))
+            continue;
+        shape s;
+        if(has_default)
+        {
+            s = mod_insts.at(name)->get_shape();
+        }
+        else
         {
             if(contains(parser.instructions, name))
             {
@@ -422,7 +430,6 @@ parse_inputs(onnx_parser& parser,
                                "\" existing in parent graph!");
             }
 
-            shape s;
             if(parser.map_input_dims.count(name) > 0)
             {
                 std::vector<std::size_t> dims = parser.map_input_dims.at(name);
@@ -447,8 +454,21 @@ parse_inputs(onnx_parser& parser,
             {
                 s = parser.parse_param_shape(input.type(), name);
             }
-            mod_insts[name] = mod->add_parameter(name, s);
         }
+        if(contains(parser.map_input_values, name))
+        {
+            const auto& values = parser.map_input_values.at(name);
+            if(s.dynamic())
+                MIGRAPHX_THROW("PARSE_INPUTS: input \"" + name +
+                               "\" with given values must have a static shape");
+            if(values.size() != s.elements())
+                MIGRAPHX_THROW("PARSE_INPUTS: input \"" + name + "\" has " +
+                               std::to_string(s.elements()) + " elements, but " +
+                               std::to_string(values.size()) + " values are given");
+            mod_insts[name] = mod->add_literal(literal{s, values});
+            continue;
+        }
+        mod_insts[name] = mod->add_parameter(name, s);
     }
     return mod_insts;
 }
@@ -689,6 +709,9 @@ static void log_node_parse_exception(const onnx::NodeProto& node,
 std::vector<instruction_ref>
 onnx_parser::parse_graph(module* mod, const onnx::GraphProto& graph, bool inlining)
 {
+    // Save/restore parent_input_nodes so sibling subgraphs can't see each other's inputs.
+    auto saved_parent_inputs = parent_input_nodes;
+
     std::vector<size_t> node_indices(graph.node_size());
 
     if(check_sorted(graph, parent_input_nodes))
@@ -813,6 +836,7 @@ onnx_parser::parse_graph(module* mod, const onnx::GraphProto& graph, bool inlini
         erase_if(instructions, [&](auto&& p) { return mod->has_instruction(p.second); });
     }
 
+    parent_input_nodes = std::move(saved_parent_inputs);
     return output_ins;
 }
 
@@ -901,6 +925,22 @@ literal onnx_parser::parse_tensor(const onnx::TensorProto& t) const
     const auto& dims          = tensor_shape.lens();
     auto type                 = tensor_shape.type();
     const auto& external_data = t.external_data();
+
+    auto initializer = external_initializers.find(t.name());
+    if(initializer != external_initializers.end())
+    {
+        const auto& [data, nbytes] = initializer->second;
+        // onnx scalars have no dims, but create_literal stores them as one element
+        auto expected_shape = dims.empty() ? shape{type} : tensor_shape;
+        if(nbytes != expected_shape.bytes())
+            MIGRAPHX_THROW("PARSE_TENSOR: external initializer \"" + t.name() + "\" has " +
+                           std::to_string(nbytes) + " bytes, expected " +
+                           std::to_string(expected_shape.bytes()) + " bytes for shape " +
+                           migraphx::to_string(expected_shape));
+        if(data == nullptr and nbytes != 0)
+            MIGRAPHX_THROW("PARSE_TENSOR: external initializer \"" + t.name() + "\" has no data");
+        return create_literal(type, dims, data, nbytes);
+    }
 
     if(not external_data.empty())
     {

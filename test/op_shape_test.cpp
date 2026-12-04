@@ -8206,9 +8206,10 @@ TEST_CASE(loop_fixed_symbolic_outputs)
 {
     // Fixed symbolic dims become static lens, for a loop-carried value and a scan output
     const migraphx::shape fixed{migraphx::shape::float_type, {dd{lit(8)}}};
-    auto result = loop_output_shape({fixed, fixed}, 1);
-    EXPECT(result.sub_shapes().at(0) == migraphx::shape{migraphx::shape::float_type, {8}});
-    EXPECT(result.sub_shapes().at(1) == migraphx::shape{migraphx::shape::float_type, {4, 8}});
+    EXPECT(loop_output_shape({fixed, fixed}, 1) ==
+           migraphx::shape{
+               std::vector<migraphx::shape>{migraphx::shape{migraphx::shape::float_type, {8}},
+                                            migraphx::shape{migraphx::shape::float_type, {4, 8}}}});
 }
 
 TEST_CASE(loop_fixed_symbolic_strided_output)
@@ -8216,16 +8217,17 @@ TEST_CASE(loop_fixed_symbolic_strided_output)
     // A view with fixed dims can keep symbolic strides, as a slice of a symbolic input does
     const migraphx::shape view{
         migraphx::shape::float_type, {dd{lit(8)}, dd{lit(2)}}, {var("K", {2, 16}), lit(1)}};
-    auto result = loop_output_shape({view}, 0);
-    EXPECT(result.sub_shapes().at(0) == migraphx::shape{migraphx::shape::float_type, {4, 8, 2}});
+    EXPECT(loop_output_shape({view}, 0) ==
+           migraphx::shape{std::vector<migraphx::shape>{
+               migraphx::shape{migraphx::shape::float_type, {4, 8, 2}}}});
 }
 
 TEST_CASE(loop_dynamic_carried_output)
 {
     // A loop-carried value that is not fixed keeps its dynamic shape
     const migraphx::shape dynamic{migraphx::shape::float_type, {dd{var("K", {1, 8})}}};
-    auto result = loop_output_shape({dynamic}, 1);
-    EXPECT(result.sub_shapes().at(0) == dynamic);
+    EXPECT(loop_output_shape({dynamic}, 1) ==
+           migraphx::shape{std::vector<migraphx::shape>{dynamic}});
 }
 
 TEST_CASE(loop_dynamic_scan_output)

@@ -59,8 +59,8 @@ struct parse_if : op_parser<parse_if>
     // that differs gets a new symbol covering both; each pair of lengths gets one symbol.
     struct branch_output_shapes
     {
-        onnx_parser* parser                    = nullptr;
-        const onnx_parser::node_info* info     = nullptr;
+        onnx_parser* parser                                                             = nullptr;
+        const onnx_parser::node_info* info                                              = nullptr;
         std::map<std::pair<std::string, std::string>, shape::dynamic_dimension> symbols = {};
 
         shape::dynamic_dimension merge(const shape::dynamic_dimension& t,
@@ -74,9 +74,9 @@ struct parse_if : op_parser<parse_if>
                 return found->second;
             auto ti = t.get_interval();
             auto ei = e.get_interval();
-            shape::dynamic_dimension result{sym::var(parser->symbol_names.allocate(info->name),
-                                                     {std::min(ti.min, ei.min),
-                                                      std::max(ti.max, ei.max)})};
+            shape::dynamic_dimension result{
+                sym::var(parser->symbol_names.allocate(info->name),
+                         {std::min(ti.min, ei.min), std::max(ti.max, ei.max)})};
             symbols.emplace(key, result);
             return result;
         }

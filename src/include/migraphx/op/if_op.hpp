@@ -53,13 +53,13 @@ struct if_op
 
     static bool matches_outputs(const std::vector<shape>& branch, const std::vector<shape>& outputs)
     {
-        return branch.size() == outputs.size() and
-               std::equal(branch.begin(),
-                          branch.end(),
-                          outputs.begin(),
-                          [](const shape& b, const shape& o) {
-                              return b.type() == o.type() and b.ndim() == o.ndim();
-                          });
+        return branch.size() == outputs.size() and std::equal(branch.begin(),
+                                                              branch.end(),
+                                                              outputs.begin(),
+                                                              [](const shape& b, const shape& o) {
+                                                                  return b.type() == o.type() and
+                                                                         b.ndim() == o.ndim();
+                                                              });
     }
 
     shape compute_shape(const std::vector<shape>& inputs, std::vector<module_ref> mods) const

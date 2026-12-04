@@ -36,11 +36,14 @@ TEST_CASE(if_symbolic_branch_shapes_parse_test)
     migraphx::program p;
     auto* mm  = p.get_main_module();
     auto cond = mm->add_parameter("cond", migraphx::shape{migraphx::shape::bool_type, {1}});
-    auto x = mm->add_parameter("x", migraphx::shape{migraphx::shape::float_type, sym_dims({n, lit(4)})});
-    auto y = mm->add_parameter("y", migraphx::shape{migraphx::shape::float_type, sym_dims({m, lit(4)})});
+    auto x =
+        mm->add_parameter("x", migraphx::shape{migraphx::shape::float_type, sym_dims({n, lit(4)})});
+    auto y =
+        mm->add_parameter("y", migraphx::shape{migraphx::shape::float_type, sym_dims({m, lit(4)})});
     auto branch = [&](const std::string& name, migraphx::instruction_ref input) {
         auto* sm = p.create_module(name);
-        auto t   = sm->add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), input);
+        auto t =
+            sm->add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), input);
         auto dims = sm->add_instruction(migraphx::make_op("dimensions_of", {{"end", 2}}), t);
         sm->add_return({sm->add_instruction(migraphx::make_op("contiguous"), t), dims});
         return sm;
@@ -61,6 +64,6 @@ TEST_CASE(if_symbolic_branch_shapes_parse_test)
     options.use_symbolic_shapes = true;
     options.dim_params          = {{"N", migraphx::shape::dynamic_dimension{1, 8}},
                                    {"M", migraphx::shape::dynamic_dimension{1, 8}}};
-    auto prog = read_onnx("if_symbolic_branch_shapes_test.onnx", options);
+    auto prog                   = read_onnx("if_symbolic_branch_shapes_test.onnx", options);
     EXPECT(p.sort() == prog.sort());
 }

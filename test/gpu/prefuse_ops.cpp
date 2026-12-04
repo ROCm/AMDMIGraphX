@@ -358,12 +358,17 @@ static migraphx::shape nhwc(migraphx::shape::type_t t, const std::vector<std::si
     return migraphx::shape::from_permutation(t, lens, {0, 2, 3, 1});
 }
 
+static migraphx::gpu::device_description device(const std::string& arch, std::size_t num_cu)
+{
+    return {.arch = arch, .num_cu = num_cu};
+}
+
 // 32 wave32 workgroup processors, which are 64 compute units: fp32 has no matrix
 // instructions and fp16 has WMMA
-static migraphx::gpu::device_description gfx1201() { return {"gfx1201", 32}; }
+static migraphx::gpu::device_description gfx1201() { return device("gfx1201", 32); }
 
 // 304 compute units with MFMA for fp32 and fp16
-static migraphx::gpu::device_description gfx942() { return {"gfx942", 304}; }
+static migraphx::gpu::device_description gfx942() { return device("gfx942", 304); }
 
 // Without matrix instructions: fp32 5x5 filters, fp32 channels-last 3x3 filters and strided
 // 4x4 filters with up to 16 output channels. With WMMA: fp16 filters of at least 25 taps in
@@ -502,13 +507,13 @@ TEST_CASE(direct_conv_heuristic_compute_units)
     auto x32 = nhwc(f32, {1, 64, 224, 224});
     auto w32 = nhwc(f32, {3, 64, 7, 7});
     EXPECT(not offloads_direct_conv(gfx1201(), x32, w32, {{"padding", {3, 3}}}));
-    EXPECT(offloads_direct_conv({"gfx1201", 20}, x32, w32, {{"padding", {3, 3}}}));
+    EXPECT(offloads_direct_conv(device("gfx1201", 20), x32, w32, {{"padding", {3, 3}}}));
 
     auto f16 = migraphx::shape::half_type;
     auto x16 = nhwc(f16, {1, 16, 480, 480});
     auto w16 = nhwc(f16, {1, 16, 3, 3});
     EXPECT(not offloads_direct_conv(gfx942(), x16, w16, {{"padding", {1, 1}}}));
-    EXPECT(offloads_direct_conv({"gfx942", 256}, x16, w16, {{"padding", {1, 1}}}));
+    EXPECT(offloads_direct_conv(device("gfx942", 256), x16, w16, {{"padding", {1, 1}}}));
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

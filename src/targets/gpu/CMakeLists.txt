@@ -271,6 +271,7 @@ add_library(migraphx_gpu
     analyze_streams.cpp
     allocation_model.cpp
     binary_cache.cpp
+    check_external_libraries.cpp
     check_recompiled_memory.cpp
     code_object_op.cpp
     compiled_code.cpp
@@ -284,6 +285,7 @@ add_library(migraphx_gpu
     compiler.cpp
     device_description.cpp
     device_name.cpp
+    dyn_concat.cpp
     eliminate_data_type_for_gpu.cpp
     eliminate_device_copy.cpp
     eliminate_recompile_anchors.cpp
@@ -351,6 +353,7 @@ function(register_migraphx_gpu_ops PREFIX)
 endfunction()
 
 register_migraphx_gpu_ops(hip_
+    dyn_concat
     fixed_pad
     loop
     topk

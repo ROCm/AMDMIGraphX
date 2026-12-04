@@ -51,17 +51,21 @@ Prerequisites
 * An ``.mxr`` file compiled with ``--recompilable`` by the same MIGraphX build that runs ``recompile``. Files
   compiled without it, or by an older build, are refused and must be compiled again from the model.
 
-``--recompilable`` also changes how the model is compiled, so that as many kernels as possible are ones that
-recompile can rebuild. It does this on its own. You do not need to set any environment variables.
+``--recompilable`` also changes how the model is compiled, so that the kernels are ones that recompile can rebuild.
+It does this on its own. You do not need to set any environment variables.
 
 * Dot, convolution, and fused versions of them are compiled with rocMLIR instead of rocBLAS, hipBLASLt, or MIOpen,
   because rocMLIR kernels have recipes. This can change the performance of these operators.
 * LRN is rewritten into MIGraphX operators instead of calling the MIOpen LRN, so it also gets a recipe.
 
+If an instruction still uses an external library (MIOpen, rocBLAS, hipBLASLt, or Composable Kernel), the
+compile stops with an error that names the instruction and the library, and no file is written. See
+:ref:`recompile-limitations`.
+
 .. note::
 
-   rocMLIR must be enabled in the build. Without it, dot and convolution stay library calls with no recipe, and
-   they can be recompiled on the same GPU only. See :ref:`recompile-limitations`.
+   rocMLIR must be enabled in the build. Without it, dot and convolution stay library calls, and a
+   ``--recompilable`` compile of a model that has them is refused.
 
 Recompile a model
 ====================================================================
@@ -75,6 +79,15 @@ Step 1: Compile the model with ``--recompilable``
 
 This compiles for the GPU in the machine. To compile for a different GPU, add ``--gpu-arch <arch>``, for example
 ``--gpu-arch gfx90a``. Pass the same input options that you normally use, for example ``--input-dim`` or ``--fp16``.
+
+To keep the weights in a separate file, add ``--external-weights``:
+
+.. code-block:: shell
+
+   migraphx-driver compile model.onnx --gpu --recompilable -o model.mxr --external-weights
+
+This writes ``model.mxr`` and a weights file beside it, named like ``model.mxr.<id>.data``. Put ``--external-weights``
+last: it takes an optional size, and the next value on the command line is read as that size.
 
 Step 2: Check what the file contains
 --------------------------------------------------------------------
@@ -109,21 +122,18 @@ Or cross-compile for a GPU that is not in the machine:
 
 The ``-o`` option is required. If the recompile fails, nothing is written and the input file is not changed.
 
+If ``model.mxr`` was compiled with ``--external-weights``, the recompiled file references its weights file instead of
+copying the weights, so keep that file next to it.
+
 The command prints a short report:
 
 .. code-block:: text
 
    [INFO] Recompiling ...
    [INFO] recompile: recompiling 57 kernels for gfx1151
-   [INFO] recompile: left as compiled: gpu::hip_gemm
    [INFO] note: graph decisions were made for gfx90a; compile the model again for best performance on gfx1151.
 
 * ``recompiling N kernels``: the number of kernels that have a recipe and are rebuilt.
-* ``left as compiled``: instructions that have no recipe, so recompile cannot rebuild them. These are library calls
-  such as rocBLAS, hipBLASLt or MIOpen, CK kernels, and any kernel that has no recipe link. This line only appears
-  for a recompile on the same GPU. They were built for this GPU, so they are still valid, and recompile keeps them
-  unchanged while it rebuilds the other kernels. On a different GPU they cannot be reused, so recompile stops
-  instead. See :ref:`recompile-limitations` for when a file can have them.
 * ``note: graph decisions ...``: printed when the GPU generation changes. See :ref:`recompile-limitations`.
 
 These options change how the recompile runs:
@@ -207,8 +217,8 @@ with. Each kernel names its recipe. This is the output for a one-kernel model co
   you can always tell what a file is compiled for.
 * ``@comment[gpu_compile_options]`` records the options that the file was compiled with, so that you know how to
   compile the model the same way again. Recompile does not read or change it.
-* ``[main:recipeN]`` at the end of a ``gpu::code_object`` links the kernel to its recipe. Kernels without this link,
-  such as rocBLAS, MIOpen, and Composable Kernel kernels, cannot be rebuilt for another GPU.
+* ``[main:recipeN]`` at the end of a ``gpu::code_object`` links the kernel to its recipe. Kernels without this link
+  cannot be rebuilt for another GPU.
 * ``gpu::precompile_op[op=...]`` inside the recipe is the operation that the kernel was compiled from. Recompile
   compiles it again for the new GPU.
 * A fused rocMLIR kernel also references its fusion module, here ``[main:pointwise0]``, which holds the operators that
@@ -225,8 +235,7 @@ What happens in each situation
    * - Recompile to
      - Result
    * - The same GPU that the file was compiled for
-     - Every kernel with a recipe is rebuilt and tuned again. Instructions without a recipe, such as library calls,
-       are kept as they are, because they are still valid on this GPU.
+     - Every kernel with a recipe is rebuilt and tuned again.
    * - A different GPU of the same generation, a newer one, or an older one
      - Every kernel is rebuilt for the new GPU, if all of them have a recipe. If one has not, recompile stops. Going to
        an older generation prints a warning.
@@ -280,26 +289,27 @@ Kernels that cannot be rebuilt
 Only the kernels that MIGraphX generates itself, which are JIT and rocMLIR kernels, have recipes. These do not:
 
 * rocBLAS and hipBLASLt gemms
-* MIOpen convolutions
+* MIOpen convolutions, pooling, and LRN
 * Composable Kernel (CK) kernels
 * Operations whose compile did not produce a single kernel
 
-On the same GPU, these are kept as compiled. Each was built for that GPU, so it is still valid, and recompile keeps it
-and rebuilds the other kernels. On a different GPU such an instruction cannot be reused, so any one of them stops the
-whole recompile. If any remain, compile the model from the source for the new GPU.
-
-Compiling with ``--recompilable`` avoids most of these kernels, as described in :ref:`recompile-prerequisites`, but not
-all of them. A file can still have kernels with no recipe when:
+The first three use an external library, and a ``--recompilable`` compile refuses them. Compiling with
+``--recompilable`` avoids these libraries, as described in :ref:`recompile-prerequisites`. If an instruction still
+uses one, the compile stops with ``a recompilable program cannot use external libraries`` and lists each instruction
+with its library, for example ``gpu::convolution (MIOpen)``. This happens when:
 
 * rocMLIR is not part of the build, or ``MIGRAPHX_DISABLE_MLIR`` is set.
-* ``MIGRAPHX_ENABLE_CK`` is set, which selects CK kernels.
+* An operation is kept away from rocMLIR, for example with ``!dot`` in ``MIGRAPHX_MLIR_USE_SPECIFIC_OPS`` or, except
+  on ``gfx11`` and ``gfx12``, in the ``mlir_use_specific_ops`` backend option.
+* ``MIGRAPHX_ENABLE_CK`` is set, which selects CK kernels, or ``MIGRAPHX_ENABLE_MIOPEN_POOLING`` is set.
 * rocMLIR does not support the operation even when it is forced, for example a dot whose output is fp8.
-* The operation does not compile to a single kernel, or its inputs cannot be traced back from the kernel.
+
+Remove the setting that selects the library, or compile the model without ``--recompilable``.
 
 Graph decisions are not revisited
 --------------------------------------------------------------------
 
-Fusions, layouts, which library runs a gemm or convolution, the memory plan, and the stream schedule are chosen for the
+Fusions, layouts, the memory plan, and the stream schedule are chosen for the
 original GPU and stay as they are. Across generations, a direct compile from the model can be faster.
 
 No new memory
@@ -342,6 +352,10 @@ Troubleshoot
 
    * - Message (shortened)
      - What to do
+   * - ``compile: a recompilable program cannot use external libraries, and these instructions do: ...``
+     - Printed by ``compile --recompilable``. The listed instructions call MIOpen, rocBLAS, hipBLASLt, or CK.
+       Remove the setting that selects the library, or compile without ``--recompilable``. See
+       :ref:`recompile-limitations`.
    * - ``the program does not record the device it was compiled for``
      - The file was compiled without ``--recompilable``, or by an older build. Compile the model again with
        ``--recompilable``.
@@ -352,9 +366,6 @@ Troubleshoot
    * - Warning: ``retargeting from gfx11 (gfx1100) to the older gfx9 (gfx942); kernels that use features the older arch
        lacks may fail to compile``
      - Not an error. If a kernel then fails to compile, compile the model from the source for that GPU.
-   * - ``cannot retarget to gfxXXXX: these instructions ... cannot be regenerated (CK, hipBLASLt / rocBLAS, MIOpen, or
-       kernels without a recipe)``
-     - The model uses library kernels. Compile it from the model for the new GPU.
    * - ``the recompiled kernels need memory that the compiled program does not have``
      - Compile the model again for the new GPU.
    * - ``an output file is required (-o <out.mxr>)``

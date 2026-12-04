@@ -214,6 +214,22 @@ argument to_gpu(const argument& arg, bool host)
 
 struct copy_cache
 {
+    std::shared_ptr<argument> get(const std::string& key)
+    {
+        std::lock_guard<std::mutex> lock(m);
+        auto it = cache.find(key);
+        if(it != cache.end())
+            return it->second.lock();
+        return nullptr;
+    }
+
+    void put(const std::string& key, const std::shared_ptr<argument>& arg)
+    {
+        std::lock_guard<std::mutex> lock(m);
+        cache[key] = arg;
+    }
+
+    private:
     std::unordered_map<std::string, std::weak_ptr<argument>> cache;
     std::mutex m;
 };
@@ -239,15 +255,11 @@ static argument share_owner(const argument& arg, const std::shared_ptr<argument>
 
 argument cache_copy(const std::string& key, const std::function<argument()>& loader)
 {
-    auto& c = get_copy_cache();
-    // Held while loading so that a key requested from several threads is loaded once
-    std::lock_guard<std::mutex> lock(c.m);
-    auto it   = c.cache.find(key);
-    auto data = it == c.cache.end() ? nullptr : it->second.lock();
+    auto data = get_copy_cache().get(key);
     if(data == nullptr)
     {
-        data         = std::make_shared<argument>(to_gpu(loader()));
-        c.cache[key] = data;
+        data = std::make_shared<argument>(to_gpu(loader()));
+        get_copy_cache().put(key, data);
     }
     return share_owner(*data, data);
 }

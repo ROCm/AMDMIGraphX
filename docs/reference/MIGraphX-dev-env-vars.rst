@@ -844,3 +844,11 @@ Advanced settings
 
       | Default: Benchmarking is not skipped.
 
+  * - | ``MIGRAPHX_RECOMPILE_INLINE_MXR``
+      | When set, ``migraphx-driver recompile`` doesn't turn on ``--external-weights`` and ``--reuse-external-data`` for a program with external weights, so the weights are saved as the given options say.
+
+    - | ``1``: The weights are saved inline unless ``--external-weights`` or ``--reuse-external-data`` is given.
+      | ``0``: Returns to default behavior.
+
+      | Default: The recompiled program references the weights files of the program it was recompiled from.
+

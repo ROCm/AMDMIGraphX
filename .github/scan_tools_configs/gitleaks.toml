@@ -80,3 +80,25 @@ regexes = [
   '''[A-Z][A-Z0-9_]*SHA512\s*[=:]''',
   '''[A-Z][A-Z0-9_]*MD5\s*[=:]''',
 ]
+
+[[allowlists]]
+description = "MLIR compile-cache key strings checked in GPU tests"
+# Tests assert on substrings of the generated MLIR compile key
+# (`migraphx::contains(key_default, "rock.float16_accumulation")`). The
+# `key_*` identifier trips generic-api-key; the value is an MLIR attribute.
+regexTarget = "line"
+regexes = [
+  '''migraphx::contains\(key_\w+,\s*"''',
+]
+
+[[allowlists]]
+description = "Historic Codecov upload token (removed from the tree by #5171)"
+# ci.yaml and the old Jenkinsfile carried a literal Codecov upload token
+# until #5171 switched to `${{ secrets.CODECOV_TOKEN }}`. It stays in git
+# history, and shallow PR checkouts scan the boundary commit's whole tree,
+# so any boundary commit predating #5171 reports it again. A fingerprint
+# list cannot cover those boundaries, so match the assignment instead.
+regexTarget = "line"
+regexes = [
+  '''CODECOV_TOKEN\s*[:=]\s*"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"''',
+]

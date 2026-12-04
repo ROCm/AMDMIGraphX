@@ -41,10 +41,10 @@ struct test_if_branch_reads_parent_symbols : verify_program<test_if_branch_reads
         migraphx::program p;
         auto* mm  = p.get_main_module();
         auto cond = mm->add_parameter("cond", migraphx::shape{migraphx::shape::bool_type, {1}});
-        auto x =
-            mm->add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{lit(1)}, dd{n}}});
-        auto y =
-            mm->add_parameter("y", migraphx::shape{migraphx::shape::float_type, {dd{lit(1)}, dd{m}}});
+        auto x    = mm->add_parameter(
+            "x", migraphx::shape{migraphx::shape::float_type, {dd{lit(1)}, dd{n}}});
+        auto y = mm->add_parameter(
+            "y", migraphx::shape{migraphx::shape::float_type, {dd{lit(1)}, dd{m}}});
         auto* then_mod = p.create_module("then");
         auto sum       = then_mod->add_instruction(migraphx::make_op("add"), x, y);
         then_mod->add_return({sum});

@@ -829,20 +829,18 @@ TEST_CASE(simplify_symbolic_dimensions_reads_parent_values)
 
     auto* expected = p.create_module("expected");
     auto y_as_n    = expected->add_instruction(
-        migraphx::make_op(
-            "as_shape",
-            {{"shape",
-              migraphx::to_value(migraphx::shape{
-                  migraphx::shape::float_type,
-                  std::vector<migraphx::shape::dynamic_dimension>{{lit(1)}, {n}}})}}),
+        migraphx::make_op("as_shape",
+                          {{"shape",
+                            migraphx::to_value(migraphx::shape{
+                                migraphx::shape::float_type,
+                                std::vector<migraphx::shape::dynamic_dimension>{{lit(1)}, {n}}})}}),
         y);
-    auto expected_sum = expected->add_instruction(migraphx::make_op("add"), x, y_as_n);
-    auto expected_length =
-        expected->add_instruction(migraphx::make_op("eval_expr_from_shape",
-                                                    {{"expressions",
-                                                      migraphx::to_value(
-                                                          std::vector<migraphx::sym::expr>{n})}}),
-                                  y_as_n);
+    auto expected_sum    = expected->add_instruction(migraphx::make_op("add"), x, y_as_n);
+    auto expected_length = expected->add_instruction(
+        migraphx::make_op(
+            "eval_expr_from_shape",
+            {{"expressions", migraphx::to_value(std::vector<migraphx::sym::expr>{n})}}),
+        y_as_n);
     expected->add_return({expected_sum, expected_length});
     EXPECT(*branch == *expected);
 }

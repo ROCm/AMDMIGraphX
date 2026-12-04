@@ -826,13 +826,25 @@ TEST_CASE(simplify_symbolic_dimensions_reads_parent_values)
     branch->add_return({sum, length});
 
     run_pass(*branch);
-    EXPECT(branch->validate() == branch->end());
-    EXPECT(migraphx::any_of(migraphx::iterator_for(*branch), [&](auto ins) {
-        return ins->name() == "as_shape" and ins->inputs().front() == y;
-    }));
-    auto returned = branch->get_returns();
-    EXPECT(returned.front()->get_shape().dyn_dims().back() ==
-           migraphx::shape::dynamic_dimension{n});
+
+    auto* expected = p.create_module("expected");
+    auto y_as_n    = expected->add_instruction(
+        migraphx::make_op(
+            "as_shape",
+            {{"shape",
+              migraphx::to_value(migraphx::shape{
+                  migraphx::shape::float_type,
+                  std::vector<migraphx::shape::dynamic_dimension>{{lit(1)}, {n}}})}}),
+        y);
+    auto expected_sum = expected->add_instruction(migraphx::make_op("add"), x, y_as_n);
+    auto expected_length =
+        expected->add_instruction(migraphx::make_op("eval_expr_from_shape",
+                                                    {{"expressions",
+                                                      migraphx::to_value(
+                                                          std::vector<migraphx::sym::expr>{n})}}),
+                                  y_as_n);
+    expected->add_return({expected_sum, expected_length});
+    EXPECT(*branch == *expected);
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

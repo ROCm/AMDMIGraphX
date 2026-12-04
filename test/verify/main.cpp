@@ -71,7 +71,8 @@ int main(int argc, const char* argv[])
                              {migraphx::compile_modes::eager, migraphx::compile_modes::balanced});
     rv.disable_test_for(
         "cpu",
-        {"test_if_lp",
+        {"test_if_branch_reads_parent_symbols",
+         "test_if_lp",
          "test_if_param",
          "test_if_literal",
          "test_select_module_add",

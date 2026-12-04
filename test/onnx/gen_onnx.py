@@ -9494,6 +9494,45 @@ def loop_test():
 
 
 @onnx_test()
+def loop_sibling_test():
+    # Sibling Loop bodies that use the same parameter names
+    def make_body():
+        return helper.make_graph([
+            helper.make_node("Identity", ["keep_going_inp"], ["keep_going"]),
+            helper.make_node("Add", ["a", "b_in"], ["my_local"]),
+        ], "body", [
+            helper.make_tensor_value_info('iteration_num', TensorProto.INT64,
+                                          [1]),
+            helper.make_tensor_value_info('keep_going_inp', TensorProto.BOOL,
+                                          [1]),
+            helper.make_tensor_value_info('b_in', TensorProto.FLOAT, [1])
+        ], [
+            helper.make_tensor_value_info('keep_going', TensorProto.BOOL, [1]),
+            helper.make_tensor_value_info('my_local', TensorProto.FLOAT, [1]),
+        ])
+
+    node1 = helper.make_node("Loop",
+                             inputs=["max_trip_count", "keep_going_cond", "b"],
+                             outputs=["b_loop1"],
+                             body=make_body())
+    node2 = helper.make_node(
+        "Loop",
+        inputs=["max_trip_count", "keep_going_cond", "b_loop1"],
+        outputs=["b_loop2"],
+        body=make_body())
+
+    iter = helper.make_tensor_value_info('max_trip_count', TensorProto.INT64,
+                                         [1])
+    cond = helper.make_tensor_value_info('keep_going_cond', TensorProto.BOOL,
+                                         [1])
+    a = helper.make_tensor_value_info('a', TensorProto.FLOAT, [1])
+    b = helper.make_tensor_value_info('b', TensorProto.FLOAT, [1])
+    b_loop2 = helper.make_tensor_value_info('b_loop2', TensorProto.FLOAT, [1])
+
+    return ([node1, node2], [iter, cond, a, b], [b_loop2])
+
+
+@onnx_test()
 def loop_outer_scope_unordered_test():
     # The Loop node comes before the Add that produces a2, which its body reads from the outer
     # scope without taking it as an input
@@ -19302,6 +19341,26 @@ def slice_var_input_steps_error():
         outputs=['output'])
 
     return ([arg_step, node], [data, starts, ends, axes], [output])
+
+
+@onnx_test()
+def slice_var_ends_twice_test():
+    data = helper.make_tensor_value_info('data', TensorProto.FLOAT, [10, 4])
+    ends = helper.make_tensor_value_info('ends', TensorProto.INT64, [1])
+    output = helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                           [None, 4])
+    starts = helper.make_tensor('starts', TensorProto.INT64, [1], [0])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
+
+    # The second Slice takes the first one's run-time-length output.
+    slice0 = onnx.helper.make_node('Slice',
+                                   inputs=['data', 'starts', 'ends', 'axes'],
+                                   outputs=['sliced'])
+    slice1 = onnx.helper.make_node('Slice',
+                                   inputs=['sliced', 'starts', 'ends', 'axes'],
+                                   outputs=['output'])
+
+    return ([slice0, slice1], [data, ends], [output], [starts, axes])
 
 
 @onnx_test()

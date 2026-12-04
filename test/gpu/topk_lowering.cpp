@@ -42,9 +42,9 @@ static void run_lowering(migraphx::module& m)
 static migraphx::instruction_ref
 add_output_copy(migraphx::module& m, migraphx::instruction_ref r, std::size_t i)
 {
-    auto out = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", i}}), r);
-    auto buffer =
-        m.add_instruction(migraphx::make_op("allocate", {{"shape", migraphx::to_value(out->get_shape())}}));
+    auto out    = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", i}}), r);
+    auto buffer = m.add_instruction(
+        migraphx::make_op("allocate", {{"shape", migraphx::to_value(out->get_shape())}}));
     return m.add_instruction(migraphx::make_op("hip::copy_to_gpu"), out, buffer);
 }
 
@@ -66,9 +66,9 @@ TEST_CASE(topk_lowering_too_large_for_kernel)
 
     migraphx::module m2;
     {
-        auto x    = m2.add_parameter("x", s);
-        auto copy = m2.add_instruction(migraphx::make_op("hip::copy_from_gpu"), x);
-        auto r    = m2.add_instruction(topk, copy);
+        auto x      = m2.add_parameter("x", s);
+        auto copy   = m2.add_instruction(migraphx::make_op("hip::copy_from_gpu"), x);
+        auto r      = m2.add_instruction(topk, copy);
         auto values = add_output_copy(m2, r, 0);
         m2.add_return({values, add_output_copy(m2, r, 1)});
     }

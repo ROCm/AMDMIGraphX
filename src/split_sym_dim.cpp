@@ -178,9 +178,9 @@ struct symbolic_op_plan
     std::vector<clone_input_plan> clone_inputs;
     shape dispatch_output;
 
-    bool is_shape_input(std::size_t index) const
+    bool is_shape_metadata_input(std::size_t index) const
     {
-        return info.freezer and contains(info.shape_input_indices, index);
+        return info.freezer and contains(info.shape_metadata_indices, index);
     }
 };
 
@@ -259,7 +259,7 @@ struct symbolic_op_plans
         auto inputs        = ins->inputs();
         auto input_indices = range(inputs.size());
         for(auto&& [index, input] : views::zip(input_indices, inputs))
-            if(plan == nullptr or not plan->is_shape_input(index))
+            if(plan == nullptr or not plan->is_shape_metadata_input(index))
                 result.push_back({{}, input, {}});
         return result;
     }
@@ -1283,7 +1283,7 @@ struct block_plan
             assert(args.size() == info.operands.size());
             for(std::size_t index = 0; index < args.size(); ++index)
             {
-                if(contains(info.shape_input_indices, index))
+                if(contains(info.shape_metadata_indices, index))
                     continue;
                 auto source         = args.at(index);
                 const auto& operand = info.operands.at(index);
@@ -1401,7 +1401,7 @@ bool is_data_input(instruction_ref source, instruction_ref consumer, const symbo
     auto indices     = range(consumer->inputs().size());
     return any_of(indices, [&](auto index) {
         return consumer->inputs().at(index) == source and
-               (plan == nullptr or not contains(plan->info.shape_input_indices, index));
+               (plan == nullptr or not contains(plan->info.shape_metadata_indices, index));
     });
 }
 
@@ -1882,7 +1882,7 @@ struct block_dependency_graph
             plan.clone_inputs.reserve(args.size());
             for(auto input_index : range(args.size()))
             {
-                if(contains(info.shape_input_indices, input_index))
+                if(contains(info.shape_metadata_indices, input_index))
                     continue;
                 auto operand                                = info.operands.at(input_index);
                 const resolved_input_padding_plan* resolved = nullptr;
@@ -2303,7 +2303,7 @@ struct clone_context
         std::copy_if(input_indices.begin(),
                      input_indices.end(),
                      std::back_inserter(data_input_indices),
-                     [&](auto index) { return not clone_info.is_shape_input(index); });
+                     [&](auto index) { return not clone_info.is_shape_metadata_input(index); });
         assert(data_input_indices.size() == clone_inputs.size());
 
         const padding_variant_step* variant = nullptr;
@@ -2489,7 +2489,7 @@ struct block_frame
 
     void add_required_output(const symbolic_op_plans& plans, sliced_value output)
     {
-        if(output.slice_axes.empty())
+        if(output.slice_axes.empty() and plans.contains(output.source))
             output = plans.full_output_for(output.source);
         if(not contains(outputs, output))
             outputs.push_back(std::move(output));
@@ -2511,6 +2511,18 @@ struct block_frame
                }))
                 add_required_output(plans, {{}, source, {}});
         });
+        for(auto source : iterator_for(m))
+        {
+            bool is_tuple_projection =
+                contains(body_instructions, source) and not plans.contains(source) and
+                source->name() == "get_tuple_elem" and source->inputs().size() == 1 and
+                contains(body_instructions, source->inputs().front());
+            if(is_tuple_projection and any_of(source->outputs(), [&](auto consumer) {
+                   return not contains(body_instructions, consumer) and
+                          not graph.is_planned(consumer);
+               }))
+                add_required_output(plans, {{}, source, {}});
+        }
 
         std::vector<instruction_ref> external_consumers;
         for(auto source : body_instructions)
@@ -2618,6 +2630,13 @@ struct block_frame
                 collect_body(input.source, graph, plans, planned_instructions, body_instructions);
         for(auto input : ins_inputs)
             add_input(std::move(input));
+        // Keep projections of a cloned tuple in the body so select_module exposes flat outputs.
+        if(ins->get_shape().type() == shape::tuple_type)
+        {
+            for(auto output : ins->outputs())
+                if(output->name() == "get_tuple_elem" and not graph.is_planned(output))
+                    collect_body(output, graph, plans, planned_instructions, body_instructions);
+        }
     }
 
     void resolve_inputs(replacement_context& replacements,
@@ -2847,18 +2866,20 @@ struct block_frame
 
         std::vector<shape> selected_output_shapes;
         auto output_indices = range(outputs.size());
-        std::transform(
-            output_indices.begin(),
-            output_indices.end(),
-            std::back_inserter(selected_output_shapes),
-            [&](auto output_index) {
-                const auto& output = outputs.at(output_index);
-                const auto& plan   = plans.at(output.source);
-                return make_select_output_shape(
-                    dispatch_shape_for_clones(plan.dispatch_output, clone_outputs, output_index),
-                    output,
-                    plan.info);
-            });
+        std::transform(output_indices.begin(),
+                       output_indices.end(),
+                       std::back_inserter(selected_output_shapes),
+                       [&](auto output_index) {
+                           const auto& output = outputs.at(output_index);
+                           const auto* plan   = plans.find(output.source);
+                           auto dispatch      = dispatch_shape_for_clones(
+                               plan == nullptr ? output.source->get_shape() : plan->dispatch_output,
+                               clone_outputs,
+                               output_index);
+                           if(plan == nullptr)
+                               return dispatch;
+                           return make_select_output_shape(dispatch, output, plan->info);
+                       });
         auto selected_outputs = insert_select_module(
             mpm, m, selection_inputs, std::move(clones), selected_output_shapes);
 
@@ -2869,7 +2890,8 @@ struct block_frame
             if(not output.source->get_debug_symbols().empty())
                 m.add_debug_symbols(selected_output, output.source->get_debug_symbols());
             output_values.emplace_back(output, selected_output);
-            if(output == plans.full_output_for(output.source))
+            const auto* plan = plans.find(output.source);
+            if(plan == nullptr or output == plans.full_output_for(output.source))
                 replacements.insert(output.source, selected_output);
         }
     }

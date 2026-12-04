@@ -63,7 +63,7 @@ struct analyze_shape_transform : analyzer<analyze_shape_transform>
         auto inputs        = to_shapes(ins->inputs());
         auto descriptor_op = op;
         const auto& output = ins->get_shape();
-        std::vector<std::size_t> shape_input_indices;
+        std::vector<std::size_t> shape_metadata_indices;
         bool needs_freezer = false;
         if(op.name() == "reshape")
         {
@@ -78,8 +78,8 @@ struct analyze_shape_transform : analyzer<analyze_shape_transform>
                     return symbolic_op_info{ins};
                 if(target_reshape.compute_shape({inputs.front()}) != output)
                     return symbolic_op_info{ins};
-                shape_input_indices = {1};
-                needs_freezer       = true;
+                shape_metadata_indices = {1};
+                needs_freezer          = true;
             }
             else if(inputs.size() == 1)
             {
@@ -91,7 +91,7 @@ struct analyze_shape_transform : analyzer<analyze_shape_transform>
 
             if(non_unit_dims(inputs.front()) == non_unit_dims(output))
             {
-                auto result              = analyze_axes(ins, std::move(shape_input_indices));
+                auto result              = analyze_axes(ins, std::move(shape_metadata_indices));
                 result.propagate_padding = preserve_padding;
                 if(needs_freezer)
                     result.freezer = freeze;
@@ -109,7 +109,7 @@ struct analyze_shape_transform : analyzer<analyze_shape_transform>
         auto output_dims = output.to_symbolic().dyn_dims();
         auto result      = analyze_axes(
             ins,
-            std::move(shape_input_indices),
+            std::move(shape_metadata_indices),
             [&](std::size_t axis) {
                 auto source_axes = range(source_dims.size());
                 auto count =

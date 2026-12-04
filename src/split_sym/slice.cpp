@@ -46,6 +46,15 @@ std::optional<std::vector<sym::expr>> find_slice_expressions(instruction_ref ins
     return value.get().to_vector();
 }
 
+bool is_shape_metadata_source(instruction_ref ins)
+{
+    if(ins->name() == "@literal")
+        return true;
+    if(ins->name() != "eval_expr_from_shape")
+        return false;
+    return all_of(ins->inputs(), [](instruction_ref input) { return input->name() == "@param"; });
+}
+
 struct dyn_slice_bounds
 {
     std::vector<sym::expr> starts;
@@ -136,9 +145,10 @@ struct analyze_slice : analyzer<analyze_slice>
         auto bounds     = prefix_stable_dyn_slice_bounds(ins, attributes);
         if(not bounds.has_value())
             return symbolic_op_info{ins};
-        auto result = attributes.contains("starts") and attributes.contains("ends")
-                          ? analyze_axes(ins, {1, 2})
-                          : analyze_axes(ins);
+        const auto& args = ins->inputs();
+        bool has_shape_metadata =
+            is_shape_metadata_source(args.at(1)) and is_shape_metadata_source(args.at(2));
+        auto result = has_shape_metadata ? analyze_axes(ins, {1, 2}) : analyze_axes(ins);
         result.force_static_parameters = true;
         result.freezer                 = [bounds = std::move(*bounds),
                                           attributes](module& m,

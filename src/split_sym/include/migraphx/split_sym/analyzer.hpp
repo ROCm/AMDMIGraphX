@@ -174,8 +174,8 @@ struct symbolic_op_info
     std::vector<operand_plan> operands;
     op_freezer freezer;
     padding_propagator propagate_padding;
-    // Inputs that only carry shape metadata, such as allocate dims; they are not operands.
-    std::vector<std::size_t> shape_input_indices;
+    // Inputs that only carry reconstructable shape metadata and are not needed downstream.
+    std::vector<std::size_t> shape_metadata_indices;
     std::vector<sym::expr> runtime_extent_expressions;
     bool supported = false;
     // False keeps the operation in its own block so producers are not cloned per root combination.
@@ -263,12 +263,12 @@ bool windowed_zero_pad(const std::vector<std::size_t>& padding,
 template <class OutputRule, class InputRule>
 symbolic_op_info analyze_axes(instruction_ref ins,
                               const shape& output_shape,
-                              std::vector<std::size_t> shape_input_indices,
+                              std::vector<std::size_t> shape_metadata_indices,
                               const OutputRule& output_rule,
                               const InputRule& input_rule)
 {
     symbolic_op_info info{ins};
-    info.shape_input_indices = std::move(shape_input_indices);
+    info.shape_metadata_indices = std::move(shape_metadata_indices);
     if(output_shape.dynamic() and not output_shape.symbolic())
         return info;
     auto output_axes = range(output_shape.ndim());
@@ -282,14 +282,14 @@ symbolic_op_info analyze_axes(instruction_ref ins,
     info.supported = all_of(info.output_symbolic_axes, output_rule);
 
     auto input_shapes = info.get_input_shapes();
-    assert(
-        all_of(info.shape_input_indices, [&](auto index) { return index < input_shapes.size(); }));
+    assert(all_of(info.shape_metadata_indices,
+                  [&](auto index) { return index < input_shapes.size(); }));
 
     info.operands.resize(input_shapes.size());
     auto input_indices = range(input_shapes.size());
     for(auto&& [index, input, operand] : views::zip(input_indices, input_shapes, info.operands))
     {
-        if(contains(info.shape_input_indices, index))
+        if(contains(info.shape_metadata_indices, index))
             continue;
         if(not input.symbolic())
             continue;
@@ -333,12 +333,12 @@ symbolic_op_info analyze_axes(instruction_ref ins,
 
 template <class OutputRule, class InputRule>
 symbolic_op_info analyze_axes(instruction_ref ins,
-                              std::vector<std::size_t> shape_input_indices,
+                              std::vector<std::size_t> shape_metadata_indices,
                               const OutputRule& output_rule,
                               const InputRule& input_rule)
 {
     return analyze_axes(
-        ins, ins->get_shape(), std::move(shape_input_indices), output_rule, input_rule);
+        ins, ins->get_shape(), std::move(shape_metadata_indices), output_rule, input_rule);
 }
 
 template <class OutputRule, class InputRule>
@@ -355,7 +355,7 @@ symbolic_op_info analyze_axes(instruction_ref ins, const InputRule& input_rule)
 }
 
 symbolic_op_info analyze_axes(instruction_ref ins,
-                              std::vector<std::size_t> shape_input_indices = {});
+                              std::vector<std::size_t> shape_metadata_indices = {});
 
 struct symbolic_analyzer
 {

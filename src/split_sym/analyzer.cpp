@@ -293,11 +293,11 @@ bool windowed_zero_pad(const std::vector<std::size_t>& padding,
     return false;
 }
 
-symbolic_op_info analyze_axes(instruction_ref ins, std::vector<std::size_t> shape_input_indices)
+symbolic_op_info analyze_axes(instruction_ref ins, std::vector<std::size_t> shape_metadata_indices)
 {
     return analyze_axes(
         ins,
-        std::move(shape_input_indices),
+        std::move(shape_metadata_indices),
         [](std::size_t) { return true; },
         [](std::size_t, std::size_t) { return parallel_axis(); });
 }

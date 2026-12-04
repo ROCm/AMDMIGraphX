@@ -37,7 +37,7 @@
 #include <migraphx/compression.hpp>
 #include <migraphx/md5.hpp>
 #include <migraphx/optional.hpp>
-#include <migraphx/par_for.hpp>
+#include <migraphx/simple_par_for.hpp>
 #include <migraphx/sqlite.hpp>
 #include <migraphx/stringutils.hpp>
 #include <algorithm>
@@ -111,10 +111,9 @@ std::string weights_key(const literal& l)
 std::vector<std::string> weights_keys(const std::vector<instruction_ref>& literals)
 {
     std::vector<std::string> keys(literals.size());
-    // A grain of one literal, since a single large literal can be most of the work
-    par_for(literals.size(), 1, [&](std::size_t i) {
-        keys[i] = weights_key(literals[i]->get_literal());
-    });
+    // Each thread takes the next literal, since a single large literal can be most of the work
+    simple_par_for_dynamic(
+        literals.size(), [&](std::size_t i) { keys[i] = weights_key(literals[i]->get_literal()); });
     return keys;
 }
 
@@ -640,7 +639,10 @@ void write_literals::apply(module& m) const
     }
 
     auto literals = find_literals(m);
-    auto keys     = weights_keys(literals);
+    // The time to hash a literal follows its size. With the largest first the threads finish
+    // together, instead of one being left with a large literal at the end.
+    std::stable_sort(literals.begin(), literals.end(), by(std::greater<>{}, &literal_bytes));
+    auto keys = weights_keys(literals);
     // The writer is opened only for a module with literals, so one without them does not create
     // the file, and after the keys are hashed, so the file is not locked while hashing
     optional<weights_writer> writer;

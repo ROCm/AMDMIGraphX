@@ -132,12 +132,7 @@ struct analyze_gather : analyzer<analyze_gather>
         runtime_extent = m.add_instruction(
             make_op("multibroadcast", {{"out_lens", indices->get_shape().lens()}}), runtime_extent);
         auto normalized          = wrap_negative_indices(m, indices, runtime_extent);
-        auto result              = m.add_instruction(source->get_operator(), data, normalized);
-        const auto& result_shape = result->get_shape();
-        if(result_shape.symbolic() and result_shape.is_fixed() and result_shape.has_fixed_strides())
-            result = m.add_instruction(
-                make_op("as_shape", {{"shape", to_value(result_shape.to_static())}}), result);
-        return result;
+        return m.add_instruction(source->get_operator(), data, normalized);
     }
 };
 

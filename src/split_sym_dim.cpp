@@ -620,8 +620,7 @@ struct fold_eval_expr_projection : match::supports_dynamic_shapes
                            [](const auto& expression) {
                                return static_cast<int64_t>(expression.eval_uint({}));
                            });
-            replacement =
-                m.insert_literal(ins, literal{shape{shape::int64_type, {values.size()}}, values});
+            replacement = m.insert_literal(ins, literal{ins->get_shape(), values});
         }
         else
         {
@@ -634,8 +633,7 @@ struct fold_eval_expr_projection : match::supports_dynamic_shapes
                 *expression_sources);
         }
         if(replacement->get_shape() != ins->get_shape())
-            replacement = m.insert_instruction(
-                ins, make_op("as_shape", {{"shape", to_value(ins->get_shape())}}), replacement);
+            return;
         m.replace_instruction(ins, replacement);
     }
 };

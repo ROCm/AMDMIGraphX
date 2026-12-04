@@ -3998,6 +3998,37 @@ TEST_CASE(split_sym_dim_resolves_symbolic_shape_queries_without_model_compute)
     EXPECT(matches_expected(p, expected));
 }
 
+TEST_CASE(split_sym_dim_folds_constant_scalar_shape_projection_without_as_shape)
+{
+    auto n = var("n", {1, 4}, {2});
+    migraphx::program p;
+    auto& m    = *p.get_main_module();
+    auto input = m.add_parameter(
+        "input", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}});
+    auto dims = m.add_instruction(
+        migraphx::make_op(
+            "eval_expr_from_shape",
+            {{"expressions", migraphx::to_value(std::vector<se>{n, lit(81)})}}),
+        input);
+    auto index = m.add_literal(migraphx::literal{
+        migraphx::shape{migraphx::shape::int64_type, {1}, {0}}, {int64_t{1}}});
+    auto projection =
+        m.add_instruction(migraphx::make_op("gather", {{"axis", 0}}), dims, index);
+    m.add_return({projection});
+
+    run_pass(p);
+
+    migraphx::program expected;
+    auto& expected_main = *expected.get_main_module();
+    expected_main.add_parameter(
+        "input", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}});
+    auto expected_output = expected_main.add_literal(migraphx::literal{
+        migraphx::shape{migraphx::shape::int64_type, {1}, {0}}, {int64_t{81}}});
+    expected_main.add_return({expected_output});
+
+    EXPECT(matches_expected(p, expected));
+}
+
 TEST_CASE(split_sym_dim_resolves_eval_expr_from_intermediate_instruction)
 {
     auto n = var("n", {1, 4}, {2});
@@ -5742,10 +5773,6 @@ TEST_CASE(split_sym_dim_absorbs_gather_with_compound_data_extent)
             sm.add_instruction(migraphx::make_op("where"), negative, normalized, clone_index);
         auto clone_gather = sm.add_instruction(
             migraphx::make_op("gather", {{"axis", 0}}), clone_weights, normalized);
-        clone_gather = sm.add_instruction(
-            migraphx::make_op(
-                "as_shape", {{"shape", migraphx::to_value(clone_gather->get_shape().to_static())}}),
-            clone_gather);
         clone_input =
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_input);
         auto clone_output = sm.add_instruction(

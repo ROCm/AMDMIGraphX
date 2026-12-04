@@ -851,9 +851,12 @@ TEST_CASE(group_query_attention_batched_seqlens_verify_test)
         parameters["past_key_values_key"]   = past_key_values_key.get_argument();
         parameters["past_key_values_value"] = past_key_values_value.get_argument();
         parameters["seqlens_k"]             = seqlens_k.get_argument();
-        std::vector<std::vector<float>> outputs;
-        for(const auto& result : p.eval(parameters))
-            outputs.push_back(result.to_vector<float>());
+        const auto results                  = p.eval(parameters);
+        std::vector<std::vector<float>> outputs(results.size());
+        std::transform(results.begin(),
+                       results.end(),
+                       outputs.begin(),
+                       [](const migraphx::argument& a) { return a.to_vector<float>(); });
         return outputs;
     };
 

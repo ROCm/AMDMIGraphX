@@ -76,9 +76,11 @@ std::vector<std::vector<float>> run_gqa(const std::string& model,
     parameters["past_key_values_value"] = value_cache.get_argument();
     parameters["seqlens_k"]             = migraphx::argument(seqlens_shape, seqlens_data.data());
 
-    std::vector<std::vector<float>> result;
-    for(const auto& output : p.eval(parameters))
-        result.push_back(output.to_vector<float>());
+    const auto outputs = p.eval(parameters);
+    std::vector<std::vector<float>> result(outputs.size());
+    std::transform(outputs.begin(), outputs.end(), result.begin(), [](const migraphx::argument& a) {
+        return a.to_vector<float>();
+    });
     return result;
 }
 

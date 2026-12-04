@@ -1148,13 +1148,12 @@ struct padding_resolution
                 const auto& uses = found->second;
                 auto representatives =
                     find_representatives(uses, std::mem_fn(&padding_use::same_axis));
-                for(const auto* representative : representatives)
-                {
-                    if(not propagate_group(
+                if(not all_of(representatives, [&](const auto* representative) {
+                       return propagate_group(
                            plan->info.ins,
-                           find_group(uses, *representative, std::mem_fn(&padding_use::same_axis))))
-                        return false;
-                }
+                           find_group(uses, *representative, std::mem_fn(&padding_use::same_axis)));
+                   }))
+                    return false;
             }
             for(auto source : plan->info.ins->inputs())
             {
@@ -2503,9 +2502,8 @@ struct block_frame
     // requires every consumer to be a projection. Keep the tuple inside the clone.
     void flatten_nonzero_outputs(const symbolic_op_plans& plans)
     {
-        auto boundary_outputs = std::move(outputs);
-        outputs.clear();
-        using projection_map = std::map<std::size_t, instruction_ref>;
+        auto boundary_outputs = std::exchange(outputs, {});
+        using projection_map  = std::map<std::size_t, instruction_ref>;
         std::vector<std::pair<instruction_ref, projection_map>> nonzero_outputs;
         auto add_projection = [&](instruction_ref use) {
             auto source = use->inputs().front();

@@ -36,7 +36,7 @@ __attribute__((constructor)) void lookup_missing_symbol()
 {
     // Keep the result so dlsym() is not a tail call, glibc uses the return address to find the
     // calling object.
-    void* const symbol = dlsym(RTLD_DEFAULT, "migraphx_symbol_that_does_not_exist");
+    const void* const symbol = dlsym(RTLD_DEFAULT, "migraphx_symbol_that_does_not_exist");
     asm volatile("" : : "r"(symbol) : "memory");
 }
 #ifdef __clang__

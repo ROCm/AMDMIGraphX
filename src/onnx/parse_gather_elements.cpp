@@ -76,20 +76,24 @@ struct parse_gather_elements : op_parser<parse_gather_elements>
         {
             // The index into the flattened data is base + index * axis_stride, where base is
             // the offset of the other coordinates. It needs their lens, so only the axis may vary.
-            auto dds = ind_s.dyn_dims();
-            std::vector<std::size_t> base_lens(dds.size(), 1);
-            for(int i = 0; i < n_rank; i++)
-            {
+            const auto& dds = ind_s.dyn_dims();
+            auto axes       = range(n_rank);
+            if(std::any_of(axes.begin(), axes.end(), [&](auto i) {
+                   return i != tuned_axis and not dds[i].is_fixed();
+               }))
+                MIGRAPHX_THROW("PARSE_GATHER_ELEMENTS: index can only be dynamic on the axis");
+            std::vector<std::size_t> base_lens(n_rank);
+            std::transform(axes.begin(), axes.end(), base_lens.begin(), [&](auto i) -> std::size_t {
                 if(i == tuned_axis)
-                    continue;
-                if(not dds[i].is_fixed())
-                    MIGRAPHX_THROW("PARSE_GATHER_ELEMENTS: index can only be dynamic on the axis");
-                base_lens[i] = dds[i].get_interval().min;
-            }
+                    return 1;
+                return dds[i].get_interval().min;
+            });
             shape base_s{ind_s.type(), base_lens};
             std::vector<int64_t> base(base_s.elements());
-            for(std::size_t i = 0; i < base.size(); i++)
-                base[i] = data_s.index(base_s.multi(i));
+            auto positions = range(base.size());
+            std::transform(positions.begin(), positions.end(), base.begin(), [&](auto i) {
+                return data_s.index(base_s.multi(i));
+            });
             auto l_base   = info.add_literal(literal(base_s, base.begin(), base.end()));
             auto l_stride = info.add_literal(literal{{ind_s.type(), {1}}, {axis_stride}});
             auto delta    = info.add_common_op("mul", arg_ind, l_stride);

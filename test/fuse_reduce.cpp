@@ -21,6 +21,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  */
+#include <migraphx/errors.hpp>
 #include <migraphx/fuse_reduce.hpp>
 #include <migraphx/dead_code_elimination.hpp>
 #include <migraphx/instruction.hpp>
@@ -252,6 +253,30 @@ TEST_CASE(symbolic_reduce_specializes_broadcast_attributes)
     EXPECT(op.compute_shape({shape{shape::float_type, {2, 3}}, y->get_shape()}, {rm}) ==
            shape{shape::float_type, {2, 1}});
     EXPECT(bcast->get_shape().symbolic());
+}
+
+TEST_CASE(symbolic_reduce_rejects_output_that_stays_symbolic)
+{
+    using migraphx::shape;
+    using dim = shape::dynamic_dimension;
+    // broadcast_with_dims with no symbolic target reports a dynamic output even after its data
+    // input has been specialized, so the reduce refuses the shape.
+    const shape symbolic{
+        shape::float_type,
+        {dim{migraphx::sym::var("batch", {1, 3})}, dim{migraphx::sym::var("length", {4, 8})}}};
+    migraphx::program p;
+    auto* rm  = p.create_module("reduce");
+    auto x    = rm->add_parameter("x", symbolic);
+    auto dims = rm->add_literal(
+        migraphx::literal{shape{shape::int64_type, {2}}, {std::int64_t{2}, std::int64_t{6}}});
+    auto bcast = rm->add_instruction(migraphx::make_op("broadcast_with_dims"), x, dims);
+    rm->add_return({bcast});
+    rm->set_bypass();
+
+    const auto op = migraphx::make_op("fused_reduce", {{"axes", {1}}});
+    EXPECT(test::throws<migraphx::exception>(
+        [&] { std::ignore = op.compute_shape({shape{shape::float_type, {2, 6}}}, {rm}); },
+        "output remained symbolic after specialization"));
 }
 
 TEST_CASE(range_reduce_specializes_multi_input_broadcast)

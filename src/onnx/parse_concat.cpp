@@ -96,8 +96,7 @@ struct parse_concat : op_parser<parse_concat>
                                                       axis_expressions.end(),
                                                       sym::lit(int64_t{0}),
                                                       std::plus<sym::expr>{});
-        // The length is the sum of the input lengths, so that later shapes keep it in terms of
-        // them, such as a causal mask cut to the key length minus the query length
+        // The length is the sum of the input lengths, so later shapes keep it in terms of them
         const auto& output_dim = total_expression;
         auto starts = info.add_literal(literal{{shape::int64_type, {1}}, {0}});
         return info.add_instruction(

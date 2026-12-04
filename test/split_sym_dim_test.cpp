@@ -32,7 +32,6 @@
 #include <migraphx/pass_manager.hpp>
 #include <migraphx/program.hpp>
 #include <migraphx/ranges.hpp>
-#include <migraphx/register_target.hpp>
 #include <migraphx/split_sym_dim.hpp>
 #include <migraphx/sym.hpp>
 #include <migraphx/value.hpp>
@@ -4937,32 +4936,52 @@ TEST_CASE(split_sym_dim_output_slice_uses_parameter_and_data_root_sources)
     EXPECT(matches_expected(p, expected));
 }
 
-// A loop body splits on a nonzero count and gathers from a value computed in the main module. The
-// block keeps that value as an input instead of collecting the instruction that computes it.
-TEST_CASE(split_sym_dim_submodule_reads_outer_value)
+// A loop body that splits on a nonzero count and gathers from `source`, a value of the main
+// module. `body` is the loop body; the main module holds the source and the loop.
+struct loop_over_nonzero
+{
+    migraphx::program p;
+    migraphx::module_ref body = nullptr;
+    migraphx::instruction_ref data;
+    migraphx::instruction_ref source;
+    migraphx::instruction_ref selected;
+    migraphx::instruction_ref cond;
+};
+
+loop_over_nonzero make_loop_over_nonzero(bool view_input)
 {
     auto count = var("nonzero_count", {0, 4});
     migraphx::shape si{migraphx::shape::int64_type, {1}};
     migraphx::shape sc{migraphx::shape::bool_type, {1}};
-    migraphx::shape s{migraphx::shape::float_type, {4}};
-    migraphx::program p;
-    auto& m      = *p.get_main_module();
-    auto data    = m.add_parameter("data", migraphx::shape{migraphx::shape::bool_type, {4}});
-    auto b       = m.add_parameter("b", s);
-    auto y       = m.add_instruction(migraphx::make_op("relu"), b);
-    auto in_iter = m.add_literal(migraphx::literal(si, {2}));
-    auto in_cond = m.add_literal(migraphx::literal(sc, {true}));
+    loop_over_nonzero result;
+    auto& m     = *result.p.get_main_module();
+    result.data = m.add_parameter("data", migraphx::shape{migraphx::shape::bool_type, {4}});
+    if(view_input)
+    {
+        auto x = m.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {4, 2}});
+        result.source =
+            m.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), x);
+    }
+    else
+    {
+        auto b        = m.add_parameter("b", migraphx::shape{migraphx::shape::float_type, {4}});
+        result.source = m.add_instruction(migraphx::make_op("relu"), b);
+    }
+    auto iterations = view_input ? 1 : 2;
+    auto in_iter    = m.add_literal(migraphx::literal(si, {iterations}));
+    auto in_cond    = m.add_literal(migraphx::literal(sc, {true}));
 
-    auto* body = p.create_module("loop_body");
-    body->add_parameter("iter_num", si);
-    auto cond    = body->add_parameter("cond", sc);
-    auto nonzero = body->add_instruction(migraphx::make_op("nonzero"), data);
+    result.body = result.p.create_module("loop_body");
+    result.body->add_parameter("iter_num", si);
+    result.cond  = result.body->add_parameter("cond", sc);
+    auto nonzero = result.body->add_instruction(migraphx::make_op("nonzero"), result.data);
     auto indices =
-        body->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), nonzero);
+        result.body->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), nonzero);
     auto num_nonzero =
-        body->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), nonzero);
-    auto starts   = body->add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
-    auto selected = body->add_instruction(
+        result.body->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), nonzero);
+    auto starts =
+        result.body->add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+    result.selected = result.body->add_instruction(
         migraphx::make_op("dyn_slice",
                           {{"axes", {1}},
                            {"starts", {0}},
@@ -4970,105 +4989,97 @@ TEST_CASE(split_sym_dim_submodule_reads_outer_value)
         indices,
         starts,
         num_nonzero);
-    auto idx      = body->add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), selected);
-    auto gathered = body->add_instruction(migraphx::make_op("gather", {{"axis", 0}}), y, idx);
-    auto padded =
-        body->add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), gathered);
-    body->add_return({cond, padded});
-
     auto loop = m.add_instruction(
-        migraphx::make_op("loop", {{"max_iterations", 2}}), {in_iter, in_cond}, {body});
-    auto output = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), loop);
-    m.add_return({output});
-
-    run_pass(p);
-
-    EXPECT(migraphx::all_of(p.get_modules(),
-                            [](auto* module) { return module->validate() == module->end(); }));
-    // relu stays in the main module, and the block reads its result
-    EXPECT(m.has_instruction(y));
-    auto selections = migraphx::find_all(migraphx::iterator_for(*body),
-                                         [](auto ins) { return ins->name() == "select_module"; });
-    EXPECT(selections.size() == 1);
-    if(selections.size() == 1)
-        EXPECT(migraphx::contains(selections.front()->inputs(), y));
-
-    p.compile(migraphx::make_target("ref"));
-    std::vector<char> data_values = {0, 1, 1, 0};
-    std::vector<float> b_values   = {1.0f, -2.0f, 3.0f, 4.0f};
-    migraphx::parameter_map params;
-    params["data"] =
-        migraphx::argument{migraphx::shape{migraphx::shape::bool_type, {4}}, data_values.data()};
-    params["b"] = migraphx::argument{s, b_values.data()};
-    auto result = p.eval(params).back();
-    std::vector<float> values;
-    result.visit(
-        [&](auto output_values) { values.assign(output_values.begin(), output_values.end()); });
-    // relu(b) at indices 1 and 2, padded to 4, for each of the 2 iterations
-    EXPECT(values == std::vector<float>{0.0f, 3.0f, 0.0f, 0.0f, 0.0f, 3.0f, 0.0f, 0.0f});
+        migraphx::make_op("loop", {{"max_iterations", iterations}}), {in_iter, in_cond}, {result.body});
+    m.add_return({m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), loop)});
+    return result;
 }
 
-// A static block input that is a non-standard view gets a standard parameter: later passes may
-// still change the layout of the input, and lowering copies it into the parameter layout. The view
-// is computed in the main module, so it stays an input of the loop body's block.
+// Adds the gather of the source by the selected indices, padded, as the loop body's output
+migraphx::instruction_ref add_padded_gather(migraphx::module& m,
+                                            migraphx::instruction_ref source,
+                                            migraphx::instruction_ref selected,
+                                            int64_t axis)
+{
+    auto idx      = m.add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), selected);
+    auto gathered = m.add_instruction(migraphx::make_op("gather", {{"axis", axis}}), source, idx);
+    return m.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), gathered);
+}
+
+// The expected program of a loop over nonzero: the loop body dispatches the gather to a clone for
+// a count of 0 to 1 and one for 2 to 4. The source, a value of the main module, is an input of
+// the clones; `source_shape` is its parameter shape there.
+migraphx::program expected_loop_over_nonzero(bool view_input,
+                                             const migraphx::shape& source_shape,
+                                             const migraphx::shape& output_shape)
+{
+    auto expected = make_loop_over_nonzero(view_input);
+    int64_t axis  = view_input ? 1 : 0;
+    std::vector<clone_spec> clones = {{0, 1}, {2, 4}};
+    std::vector<migraphx::module_ref> modules;
+    std::transform(clones.begin(), clones.end(), std::back_inserter(modules), [&](auto clone) {
+        auto* sm = expected.p.create_module("loop_body:split_sym_dim_0_" +
+                                            std::to_string(modules.size()));
+        auto clone_source = sm->add_parameter("#split_sym_dim_input_0_1", source_shape);
+        auto clone_selected =
+            sm->add_parameter("#split_sym_dim_input_0_0",
+                              migraphx::shape{migraphx::shape::int64_type,
+                                              {dd{lit(1)}, dd{var("nonzero_count", {clone.min, clone.max})}},
+                                              {lit(4), lit(1)}});
+        auto padded =
+            sm->add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_selected);
+        auto idx = sm->add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), padded);
+        sm->add_return({sm->add_instruction(
+            migraphx::make_op("gather", {{"axis", axis}}), clone_source, idx)});
+        return sm;
+    });
+    auto& body   = *expected.body;
+    auto select  = body.add_instruction(
+        migraphx::make_op("select_module",
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(
+                                migraphx::shape{std::vector<migraphx::shape>{output_shape}})}}),
+        {expected.selected, expected.source},
+        modules);
+    auto out    = body.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
+    auto padded = body.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), out);
+    body.add_return({expected.cond, padded});
+    return std::move(expected.p);
+}
+
+TEST_CASE(split_sym_dim_submodule_reads_outer_value)
+{
+    // The relu stays in the main module and the block reads its result, instead of collecting
+    // the relu into the loop body's clones
+    auto count  = var("nonzero_count", {0, 4});
+    auto actual = make_loop_over_nonzero(false);
+    auto padded = add_padded_gather(*actual.body, actual.source, actual.selected, 0);
+    actual.body->add_return({actual.cond, padded});
+    run_pass(actual.p);
+
+    auto expected = expected_loop_over_nonzero(
+        false,
+        migraphx::shape{migraphx::shape::float_type, {4}},
+        migraphx::shape{migraphx::shape::float_type, {dd{count}}, {lit(1)}});
+    EXPECT(matches_expected(actual.p, expected));
+}
+
 TEST_CASE(split_sym_dim_view_input_standard_parameter)
 {
-    auto count = var("nonzero_count", {0, 4});
-    migraphx::shape si{migraphx::shape::int64_type, {1}};
-    migraphx::shape sc{migraphx::shape::bool_type, {1}};
-    migraphx::program p;
-    auto& m      = *p.get_main_module();
-    auto data    = m.add_parameter("data", migraphx::shape{migraphx::shape::bool_type, {4}});
-    auto x       = m.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {4, 2}});
-    auto view    = m.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), x);
-    auto in_iter = m.add_literal(migraphx::literal(si, {1}));
-    auto in_cond = m.add_literal(migraphx::literal(sc, {true}));
+    // The transposed view stays an input of the block, and the clones read it through a standard
+    // parameter
+    auto count  = var("nonzero_count", {0, 4});
+    auto target = var("split_sym_dim_nonzero_count_target", {0, 4}, {1, 4});
+    auto actual = make_loop_over_nonzero(true);
+    auto padded = add_padded_gather(*actual.body, actual.source, actual.selected, 1);
+    actual.body->add_return({actual.cond, padded});
+    run_pass(actual.p);
 
-    auto* body = p.create_module("loop_body");
-    body->add_parameter("iter_num", si);
-    auto cond    = body->add_parameter("cond", sc);
-    auto nonzero = body->add_instruction(migraphx::make_op("nonzero"), data);
-    auto indices =
-        body->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), nonzero);
-    auto num_nonzero =
-        body->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), nonzero);
-    auto starts   = body->add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
-    auto selected = body->add_instruction(
-        migraphx::make_op("dyn_slice",
-                          {{"axes", {1}},
-                           {"starts", {0}},
-                           {"ends", migraphx::value::array{migraphx::to_value(count)}}}),
-        indices,
-        starts,
-        num_nonzero);
-    auto idx      = body->add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), selected);
-    auto gathered = body->add_instruction(migraphx::make_op("gather", {{"axis", 1}}), view, idx);
-    auto padded =
-        body->add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), gathered);
-    body->add_return({cond, padded});
-
-    auto loop = m.add_instruction(
-        migraphx::make_op("loop", {{"max_iterations", 1}}), {in_iter, in_cond}, {body});
-    m.add_return({m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), loop)});
-
-    run_pass(p);
-
-    auto selections = migraphx::find_all(migraphx::iterator_for(*body),
-                                         [](auto ins) { return ins->name() == "select_module"; });
-    EXPECT(selections.size() == 1);
-    if(selections.size() != 1)
-        return;
-    EXPECT(migraphx::contains(selections.front()->inputs(), view));
-    for(auto* sub : selections.front()->module_inputs())
-    {
-        for(const auto& name : sub->get_parameter_names())
-        {
-            auto ps = sub->get_parameter_shape(name);
-            if(ps.dynamic())
-                continue;
-            EXPECT(ps.standard());
-        }
-    }
+    auto expected = expected_loop_over_nonzero(
+        true,
+        migraphx::shape{migraphx::shape::float_type, {2, 4}},
+        migraphx::shape{migraphx::shape::float_type, {dd{lit(2)}, dd{count}}, {target, lit(1)}});
+    EXPECT(matches_expected(actual.p, expected));
 }
 
 TEST_CASE(split_sym_dim_data_dependent_nonzero_root)

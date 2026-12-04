@@ -37,7 +37,8 @@ struct test_split_sym_dim_if_branches : verify_program<test_split_sym_dim_if_bra
         auto* mm  = p.get_main_module();
         auto cond = mm->add_parameter("cond", migraphx::shape{migraphx::shape::bool_type, {1}});
         auto x    = mm->add_parameter(
-            "x", migraphx::shape{migraphx::shape::float_type, {dd{migraphx::sym::var("n", {1, 8})}}});
+            "x",
+            migraphx::shape{migraphx::shape::float_type, {dd{migraphx::sym::var("n", {1, 8})}}});
         auto* then_mod = p.create_module("then");
         then_mod->add_return({then_mod->add_instruction(migraphx::make_op("relu"), x)});
         auto* else_mod = p.create_module("else");

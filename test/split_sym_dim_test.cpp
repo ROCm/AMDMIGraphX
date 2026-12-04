@@ -5323,11 +5323,12 @@ TEST_CASE(split_sym_dim_specializes_if_branches)
                                               std::to_string(modules.size()));
                 auto clone_x =
                     clone.min == clone.max
-                        ? sm->add_parameter("x",
-                                            migraphx::shape{migraphx::shape::float_type, {clone.min}})
-                        : sm->add_parameter("x",
-                                            migraphx::shape{migraphx::shape::float_type,
-                                                            {dd{var("n", {clone.min, clone.max})}}});
+                        ? sm->add_parameter(
+                              "x", migraphx::shape{migraphx::shape::float_type, {clone.min}})
+                        : sm->add_parameter(
+                              "x",
+                              migraphx::shape{migraphx::shape::float_type,
+                                              {dd{var("n", {clone.min, clone.max})}}});
                 auto padded =
                     sm->add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_x);
                 sm->add_return({sm->add_instruction(migraphx::make_op(op), padded)});

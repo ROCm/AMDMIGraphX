@@ -47,32 +47,38 @@ TEST_CASE(select_module_lowering_copies_input_to_parameter_layout)
     auto* sub  = p.create_module("sub");
     auto sdata = sub->add_parameter("data", s);
     sub->add_return({sub->add_instruction(migraphx::make_op("neg"), sdata)});
-
-    auto* mm = p.get_main_module();
-    auto x   = mm->add_parameter("x", migraphx::shape{migraphx::shape::float_type, {3, 2}});
-    auto transposed =
-        mm->add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), x);
-    auto select = mm->add_instruction(
+    auto select_op =
         migraphx::make_op("select_module",
                           {{"output_dyn_shapes",
-                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{s}})}}),
-        {transposed},
-        {sub});
-    mm->add_return(
-        {mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select)});
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{s}})}});
 
-    run_lowering(*mm);
+    migraphx::module m1;
+    {
+        auto x = m1.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {3, 2}});
+        auto transposed =
+            m1.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), x);
+        auto select = m1.add_instruction(select_op, {transposed}, {sub});
+        m1.add_return(
+            {m1.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select)});
+    }
+    run_lowering(m1);
 
-    auto selections = std::count_if(
-        mm->begin(), mm->end(), [](const auto& ins) { return ins.name() == "select_module"; });
-    EXPECT(selections == 1);
-    auto it = std::find_if(
-        mm->begin(), mm->end(), [](const auto& ins) { return ins.name() == "select_module"; });
-    if(it == mm->end())
-        return;
-    auto input = it->inputs().front();
-    EXPECT(input->name() == "gpu::contiguous");
-    EXPECT(input->get_shape().standard());
+    migraphx::module m2;
+    {
+        auto x = m2.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {3, 2}});
+        auto transposed =
+            m2.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), x);
+        auto output =
+            m2.add_instruction(migraphx::make_op("allocate", {{"shape", migraphx::to_value(s)}}));
+        auto copy_buffer =
+            m2.add_instruction(migraphx::make_op("allocate", {{"shape", migraphx::to_value(s)}}));
+        auto copy =
+            m2.add_instruction(migraphx::make_op("gpu::contiguous"), transposed, copy_buffer);
+        auto select = m2.add_instruction(select_op, {copy, output}, {sub});
+        m2.add_return(
+            {m2.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select)});
+    }
+    EXPECT(m1 == m2);
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

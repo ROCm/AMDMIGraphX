@@ -135,7 +135,15 @@ struct fused_reduce
         {
             std::unordered_map<std::string, shape> concrete;
             for(auto i : range(inputs.size()))
+            {
+                // same_lens does not compare types, so a static parameter can reach
+                // specialization with a different type. Reject that before cloning.
+                const auto& expected = shapes.at(names[i]);
+                if(inputs[i].dynamic() or
+                   not shape::is_compatible_type_and_lens(inputs[i], expected))
+                    MIGRAPHX_THROW("Cannot specialize incompatible parameter " + names[i]);
                 concrete.emplace(names[i], inputs[i]);
+            }
             outputs = sm->with_static_shapes(concrete).get_output_shapes();
             if(std::any_of(outputs.begin(), outputs.end(), is_dynamic))
                 MIGRAPHX_THROW("fused_reduce: output remained symbolic after specialization");

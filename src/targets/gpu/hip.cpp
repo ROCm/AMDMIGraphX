@@ -32,8 +32,12 @@
 #if MIGRAPHX_USE_MIOPEN
 #include <miopen/miopen.h>
 #endif
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace migraphx {
@@ -206,6 +210,46 @@ argument to_gpu(const argument& arg, bool host)
         result = {arg.get_shape(), p};
     }
     return result;
+}
+
+struct copy_cache
+{
+    std::unordered_map<std::string, std::weak_ptr<argument>> cache;
+    std::mutex m;
+};
+
+static copy_cache& get_copy_cache()
+{
+    static copy_cache cache;
+    return cache;
+}
+
+// An argument for the same data as arg that keeps the owner alive
+static argument share_owner(const argument& arg, const std::shared_ptr<argument>& owner)
+{
+    if(arg.get_shape().type() != shape::tuple_type)
+        return {arg.get_shape(), [arg, owner] { return arg.data(); }};
+    std::vector<argument> sub_objects = arg.get_sub_objects();
+    std::vector<argument> result;
+    migraphx::transform(sub_objects, std::back_inserter(result), [&](const argument& sub) {
+        return share_owner(sub, owner);
+    });
+    return {result};
+}
+
+argument cache_copy(const std::string& key, const std::function<argument()>& loader)
+{
+    auto& c = get_copy_cache();
+    // Held while loading so that a key requested from several threads is loaded once
+    std::lock_guard<std::mutex> lock(c.m);
+    auto it   = c.cache.find(key);
+    auto data = it == c.cache.end() ? nullptr : it->second.lock();
+    if(data == nullptr)
+    {
+        data         = std::make_shared<argument>(to_gpu(loader()));
+        c.cache[key] = data;
+    }
+    return share_owner(*data, data);
 }
 
 argument from_gpu(const argument& arg)

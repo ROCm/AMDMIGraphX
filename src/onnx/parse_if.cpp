@@ -55,60 +55,71 @@ struct parse_if : op_parser<parse_if>
         mm->replace_return(returns);
     }
 
-    // The output shapes when the branches return symbolic shapes that differ on some axes: such
-    // an axis gets a new symbol covering both. Nothing when the shapes are equal or not symbolic.
-    static std::optional<std::vector<shape>>
-    differing_output_shapes(onnx_parser& parser,
-                            const onnx_parser::node_info& info,
-                            const std::vector<shape>& then_shapes,
-                            const std::vector<shape>& else_shapes)
+    // The output shapes of branches that return symbolic shapes of different lengths. A length
+    // that differs gets a new symbol covering both; each pair of lengths gets one symbol.
+    struct branch_output_shapes
     {
-        if(then_shapes == else_shapes or then_shapes.size() != else_shapes.size())
-            return std::nullopt;
-        auto symbolic = [](const shape& s) { return s.symbolic(); };
-        if(not std::any_of(then_shapes.begin(), then_shapes.end(), symbolic) and
-           not std::any_of(else_shapes.begin(), else_shapes.end(), symbolic))
-            return std::nullopt;
-        std::vector<shape> result;
-        // Outputs of the same pair of lengths, such as every layer of a KV cache, share a symbol
-        std::map<std::pair<std::string, std::string>, shape::dynamic_dimension> symbols;
-        for(std::size_t i = 0; i < then_shapes.size(); ++i)
+        onnx_parser* parser                    = nullptr;
+        const onnx_parser::node_info* info     = nullptr;
+        std::map<std::pair<std::string, std::string>, shape::dynamic_dimension> symbols = {};
+
+        shape::dynamic_dimension merge(const shape::dynamic_dimension& t,
+                                       const shape::dynamic_dimension& e)
         {
-            const auto& t = then_shapes[i];
-            const auto& e = else_shapes[i];
+            if(t == e)
+                return t;
+            auto key   = std::make_pair(t.sym_expr.to_string(), e.sym_expr.to_string());
+            auto found = symbols.find(key);
+            if(found != symbols.end())
+                return found->second;
+            auto ti = t.get_interval();
+            auto ei = e.get_interval();
+            shape::dynamic_dimension result{sym::var(parser->symbol_names.allocate(info->name),
+                                                     {std::min(ti.min, ei.min),
+                                                      std::max(ti.max, ei.max)})};
+            symbols.emplace(key, result);
+            return result;
+        }
+
+        std::optional<shape> merge(const shape& t, const shape& e)
+        {
             if(t.type() != e.type() or t.ndim() != e.ndim() or (t.dynamic() and not t.symbolic()) or
                (e.dynamic() and not e.symbolic()))
                 return std::nullopt;
             auto t_dims = t.to_symbolic().dyn_dims();
             auto e_dims = e.to_symbolic().dyn_dims();
             std::vector<shape::dynamic_dimension> dims;
-            for(std::size_t axis = 0; axis < t_dims.size(); ++axis)
-            {
-                if(t_dims[axis] == e_dims[axis])
-                {
-                    dims.push_back(t_dims[axis]);
-                    continue;
-                }
-                auto key   = std::make_pair(t_dims[axis].sym_expr.to_string(),
-                                            e_dims[axis].sym_expr.to_string());
-                auto found = symbols.find(key);
-                if(found == symbols.end())
-                {
-                    auto ti = t_dims[axis].get_interval();
-                    auto ei = e_dims[axis].get_interval();
-                    found = symbols
-                                .emplace(key,
-                                         shape::dynamic_dimension{sym::var(
-                                             parser.symbol_names.allocate(info.name),
-                                             {std::min(ti.min, ei.min), std::max(ti.max, ei.max)})})
-                                .first;
-                }
-                dims.push_back(found->second);
-            }
-            result.emplace_back(t.type(), dims);
+            std::transform(t_dims.begin(),
+                           t_dims.end(),
+                           e_dims.begin(),
+                           std::back_inserter(dims),
+                           [&](const auto& td, const auto& ed) { return merge(td, ed); });
+            return shape{t.type(), dims};
         }
-        return result;
-    }
+
+        // Nothing when the shapes are equal or none is symbolic
+        std::optional<std::vector<shape>> merge(const std::vector<shape>& then_shapes,
+                                                const std::vector<shape>& else_shapes)
+        {
+            auto symbolic = [](const shape& s) { return s.symbolic(); };
+            if(then_shapes == else_shapes or then_shapes.size() != else_shapes.size() or
+               (none_of(then_shapes, symbolic) and none_of(else_shapes, symbolic)))
+                return std::nullopt;
+            std::vector<std::optional<shape>> merged;
+            std::transform(then_shapes.begin(),
+                           then_shapes.end(),
+                           else_shapes.begin(),
+                           std::back_inserter(merged),
+                           [&](const shape& t, const shape& e) { return merge(t, e); });
+            if(not all_of(merged, [](const auto& s) { return s.has_value(); }))
+                return std::nullopt;
+            std::vector<shape> result;
+            std::transform(merged.begin(), merged.end(), std::back_inserter(result), [](auto s) {
+                return *s;
+            });
+            return result;
+        }
+    };
 
     std::vector<instruction_ref> parse(const op_desc& /*opd*/,
                                        onnx_parser& parser,
@@ -156,9 +167,8 @@ struct parse_if : op_parser<parse_if>
 
         auto then_out_shapes = then_mdl->get_output_shapes();
         auto else_out_shapes = else_mdl->get_output_shapes();
-        // With symbolic shapes the branches may return different lengths, such as a KV cache
-        // with and without the past; the output then has a new symbol on such an axis
-        auto dyn_shapes = differing_output_shapes(parser, info, then_out_shapes, else_out_shapes);
+        auto dyn_shapes =
+            branch_output_shapes{&parser, &info}.merge(then_out_shapes, else_out_shapes);
         if(dyn_shapes.has_value())
         {
             make_standard_return(then_mdl);
@@ -167,10 +177,12 @@ struct parse_if : op_parser<parse_if>
                 make_op("if", {{"output_dyn_shapes", to_value(shape{*dyn_shapes})}}),
                 args,
                 {then_mdl, else_mdl});
+            auto indices = range(dyn_shapes->size());
             std::vector<instruction_ref> out_inss;
-            for(std::size_t i = 0; i < dyn_shapes->size(); ++i)
-                out_inss.push_back(
-                    info.add_instruction(make_op("get_tuple_elem", {{"index", i}}), if_ret));
+            std::transform(
+                indices.begin(), indices.end(), std::back_inserter(out_inss), [&](auto i) {
+                    return info.add_instruction(make_op("get_tuple_elem", {{"index", i}}), if_ret);
+                });
             return out_inss;
         }
         if(not std::equal(then_out_shapes.begin(),

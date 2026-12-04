@@ -51,6 +51,17 @@ struct if_op
 
     std::string name() const { return "if"; }
 
+    static bool matches_outputs(const std::vector<shape>& branch, const std::vector<shape>& outputs)
+    {
+        return branch.size() == outputs.size() and
+               std::equal(branch.begin(),
+                          branch.end(),
+                          outputs.begin(),
+                          [](const shape& b, const shape& o) {
+                              return b.type() == o.type() and b.ndim() == o.ndim();
+                          });
+    }
+
     shape compute_shape(const std::vector<shape>& inputs, std::vector<module_ref> mods) const
     {
         check_shapes{inputs, *this}.standard();
@@ -64,16 +75,8 @@ struct if_op
         if(output_dyn_shapes.type() == shape::tuple_type)
         {
             const auto& outputs = output_dyn_shapes.sub_shapes();
-            auto matches        = [&](const std::vector<shape>& branch) {
-                return branch.size() == outputs.size() and
-                       std::equal(branch.begin(),
-                                  branch.end(),
-                                  outputs.begin(),
-                                  [](const shape& b, const shape& o) {
-                                      return b.type() == o.type() and b.ndim() == o.ndim();
-                                  });
-            };
-            if(not matches(out_shapes0) or not matches(out_shapes1))
+            if(not matches_outputs(out_shapes0, outputs) or
+               not matches_outputs(out_shapes1, outputs))
                 MIGRAPHX_THROW("IF: submodule outputs do not match output_dyn_shapes.");
             return output_dyn_shapes;
         }

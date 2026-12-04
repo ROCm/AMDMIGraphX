@@ -26,7 +26,7 @@
 #include <migraphx/ranges.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/make_op.hpp>
-#include <limits>
+#include <migraphx/op/dynamic_range.hpp>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -71,11 +71,10 @@ struct parse_range : op_parser<parse_range>
                     }
                 }
             }
-            // A length only known at run time is a new symbol up to max int, the default
-            // max_output; simplify_symbolic_dimensions narrows both when it can bound the limit
+            // A length only known at run time is a new symbol up to the default max_output
             const shape::dynamic_dimension output_dim{
                 sym::var(parser.symbol_names.allocate(info.name),
-                         {0, int64_t{std::numeric_limits<int>::max()}})};
+                         {0, static_cast<int64_t>(op::dynamic_range{}.max_output)})};
             return info.add_instruction(
                 make_op("dynamic_range", {{"output_dim", to_value(output_dim)}}), args);
         }

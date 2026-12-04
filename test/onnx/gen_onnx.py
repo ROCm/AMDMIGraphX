@@ -18707,6 +18707,52 @@ def slice_select_less_symbolic_test():
 
 
 @onnx_test()
+def slice_clip_length_symbolic_test():
+    # The size of axis 0 is 100 when the length N is over 100 and N otherwise, with the arithmetic
+    # of tf2onnx's pad_or_clip
+    return slice_clip_symbolic_graph(
+        [helper.make_node('Identity', ['n'], ['keep_size'])])
+
+
+@onnx_test()
+def slice_clip_square_symbolic_test():
+    # The size of axis 0 is 100 when the length N is over 100 and N * N otherwise
+    return slice_clip_symbolic_graph(
+        [helper.make_node('Mul', ['n', 'n'], ['keep_size'])])
+
+
+def slice_clip_symbolic_graph(keep_nodes):
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, ['N', 91])
+    out = helper.make_tensor_value_info('out', TensorProto.FLOAT, ['M', 91])
+
+    zero = helper.make_tensor('zero', TensorProto.INT32, [], [0])
+    hundred = helper.make_tensor('hundred', TensorProto.INT32, [], [100])
+    zerof = helper.make_tensor('zerof', TensorProto.FLOAT, [], [0.0])
+    axes0 = helper.make_tensor('axes0', TensorProto.INT64, [1], [0])
+    begin = helper.make_tensor('begin', TensorProto.INT32, [1], [0])
+
+    nodes = [
+        helper.make_node('Shape', ['x'], ['shape64']),
+        helper.make_node('Cast', ['shape64'], ['shape'], to=TensorProto.INT32),
+        helper.make_node('Gather', ['shape', 'zero'], ['n'], axis=0),
+        helper.make_node('Sub', ['n', 'hundred'], ['over']),
+        helper.make_node('Cast', ['over'], ['overf'], to=TensorProto.FLOAT),
+        helper.make_node('Greater', ['overf', 'zerof'], ['clip']),
+        helper.make_node('Cast', ['clip'], ['clipi'], to=TensorProto.INT32),
+        helper.make_node('Mul', ['clipi', 'hundred'], ['a']),
+        helper.make_node('Not', ['clip'], ['keep']),
+        helper.make_node('Cast', ['keep'], ['keepi'], to=TensorProto.INT32),
+    ] + keep_nodes + [
+        helper.make_node('Mul', ['keepi', 'keep_size'], ['b']),
+        helper.make_node('Add', ['a', 'b'], ['size0']),
+        helper.make_node('Unsqueeze', ['size0', 'axes0'], ['end']),
+        helper.make_node('Slice', ['x', 'begin', 'end', 'axes0'], ['out']),
+    ]
+
+    return (nodes, [x], [out], [zero, hundred, zerof, axes0, begin])
+
+
+@onnx_test()
 def slice_pad_or_clip_symbolic_test():
     # TF pad_or_clip: the size of axis 0 is 100 when the length N is over 100 and -1 (to the end)
     # otherwise, and the size of axis 1 is -1; a size of -1 becomes INT_MAX before the end

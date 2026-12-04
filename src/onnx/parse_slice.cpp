@@ -115,22 +115,35 @@ static std::optional<affine_in_length> as_affine(const sym::expr& e, const sym::
     return std::nullopt;
 }
 
-// The lengths at which the extent of the bound or of a candidate can change, so a candidate that
-// matches the bound at each of them matches it at every length: the ends of the range, and the
-// lengths around the comparison threshold and around each length where a branch value crosses 0,
-// the length or its negative, where dyn_slice starts clipping it. Nothing when the comparison or
-// a branch is not affine in the length.
+// The length where `f` is 0, for a line that is not constant
+static std::optional<double> root_of(const affine_in_length& f)
+{
+    if(f.a == 0)
+        return std::nullopt;
+    return -f.b / f.a;
+}
+
+// With whole-number coefficients the extents are exactly affine between the lengths checked
+static bool has_whole_coefficients(const affine_in_length& f)
+{
+    return std::trunc(f.a) == f.a and std::trunc(f.b) == f.b;
+}
+
+static int64_t clamped_length(double x, int64_t lo, int64_t hi)
+{
+    return static_cast<int64_t>(std::clamp(x, static_cast<double>(lo), static_cast<double>(hi)));
+}
+
+// The lengths at which the extent of the bound or of a candidate can change: the ends of the
+// range, and the integers around the comparison threshold and around each length where a branch
+// value crosses 0, the length or its negative. Nothing when a branch or the comparison is not
+// affine in the length with whole-number coefficients.
 static std::optional<std::vector<int64_t>> critical_lengths(const sym::expr& len,
                                                             int64_t lo,
                                                             int64_t hi,
                                                             const sym::expr& comparison,
                                                             const std::vector<sym::expr>& branches)
 {
-    std::vector<double> roots;
-    auto add_root = [&](const affine_in_length& f) {
-        if(f.a != 0)
-            roots.push_back(-f.b / f.a);
-    };
     const auto& operands = comparison.children();
     if(operands.size() != 2)
         return std::nullopt;
@@ -138,23 +151,24 @@ static std::optional<std::vector<int64_t>> critical_lengths(const sym::expr& len
     const auto right = as_affine(operands.back(), len);
     if(not left.has_value() or not right.has_value())
         return std::nullopt;
-    add_root({left->a - right->a, left->b - right->b});
+    std::vector<affine_in_length> lines = {{left->a - right->a, left->b - right->b}};
     for(const auto& branch : branches)
     {
         const auto f = as_affine(branch, len);
         if(not f.has_value())
             return std::nullopt;
-        add_root(*f);
-        add_root({f->a - 1, f->b});
-        add_root({f->a + 1, f->b});
+        lines.insert(lines.end(), {*f, {f->a - 1, f->b}, {f->a + 1, f->b}});
     }
+    if(not std::all_of(lines.begin(), lines.end(), &has_whole_coefficients))
+        return std::nullopt;
     std::vector<int64_t> result = {lo, hi};
-    for(double root : roots)
+    for(const auto& line : lines)
     {
-        for(double x :
-            {std::floor(root) - 1, std::floor(root), std::ceil(root), std::ceil(root) + 1})
-            result.push_back(static_cast<int64_t>(
-                std::clamp(x, static_cast<double>(lo), static_cast<double>(hi))));
+        const auto root = root_of(line);
+        if(not root.has_value())
+            continue;
+        result.push_back(clamped_length(std::floor(*root), lo, hi));
+        result.push_back(clamped_length(std::ceil(*root), lo, hi));
     }
     std::sort(result.begin(), result.end());
     result.erase(std::unique(result.begin(), result.end()), result.end());

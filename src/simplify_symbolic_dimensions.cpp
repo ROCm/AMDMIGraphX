@@ -32,9 +32,11 @@
 #include <migraphx/sym.hpp>
 #include <migraphx/functional.hpp>
 #include <migraphx/ranges.hpp>
+#include <migraphx/sat_ops.hpp>
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -263,11 +265,6 @@ struct dynamic_range_replacement
         if(result == d)
             return std::nullopt;
         attributes["output_dim"] = to_value(result);
-        // A narrower length also narrows the most elements the range gives
-        auto bound = sym::to<int64_t>(result.get_interval().max);
-        if(bound >= 0 and
-           static_cast<std::size_t>(bound) < attributes.at("max_output").to<std::size_t>())
-            attributes["max_output"] = static_cast<std::size_t>(bound);
         return make_op(op.name(), attributes);
     }
 };
@@ -422,7 +419,8 @@ std::optional<sym::interval> binary_bounds(const std::string& name,
 std::size_t max_elements(const shape& s)
 {
     auto lens = s.max_lens();
-    return std::accumulate(lens.begin(), lens.end(), std::size_t{1}, std::multiplies<>{});
+    return std::accumulate(
+        lens.begin(), lens.end(), std::size_t{1}, [](auto x, auto y) { return mul_sat(x, y); });
 }
 
 // The range of a reduce_sum of values in the range `x`: a sum of up to n of them, n the most
@@ -444,7 +442,7 @@ std::optional<sym::interval> reduce_sum_bounds(instruction_ref ins,
 // values computed from data, such as a count of selected elements.
 struct value_bounds
 {
-    std::unordered_map<instruction_ref, std::optional<sym::interval>> cache = {};
+    std::unordered_map<instruction_ref, std::optional<sym::interval>> cache;
 
     std::optional<sym::interval> operator()(instruction_ref ins)
     {
@@ -532,7 +530,7 @@ std::optional<int64_t> range_length_bound(instruction_ref ins, value_bounds& bou
 {
     const auto start = single_fixed_value(ins->inputs().at(0));
     const auto delta = single_fixed_value(ins->inputs().at(2));
-    if(not start.has_value() or not delta.has_value() or sym::to<int64_t>(*delta) != 1)
+    if(not start.has_value() or not delta.has_value() or sym::to<double>(*delta) != 1)
         return std::nullopt;
     const auto limit     = bounds(ins->inputs().at(1));
     const double start_d = sym::to<double>(*start);
@@ -616,11 +614,17 @@ void simplify_symbolic_dimensions::apply(module& m) const
     }
 
     // Choose one canonical expression for each equivalence set and map the other expressions to it.
-    // A range whose limit is bounded gets the length bound as well.
-    auto values = sets.get_substitutions();
-    auto ranges = bounded_range_lengths(m);
-    std::for_each(values.begin(), values.end(), [&](auto& p) { p.second = p.second.subs(ranges); });
-    values.merge(ranges);
+    // A range whose limit is bounded gets the length bound as well; a length an equivalence set
+    // already maps to another expression keeps that expression.
+    auto range_lengths = bounded_range_lengths(m);
+    substitutions values;
+    const auto canonical = sets.get_substitutions();
+    std::transform(
+        canonical.begin(),
+        canonical.end(),
+        std::inserter(values, values.end()),
+        [&](const auto& p) { return std::make_pair(p.first, p.second.subs(range_lengths)); });
+    values.merge(range_lengths);
     if(values.empty())
         return;
 

@@ -18,7 +18,7 @@ Full documentation for MIGraphX is available at
 
 ### Changed
 
-* Changed ONNX `Range` parsing with symbolic shapes to give a length only known at run time a symbol up to max int, and `simplify_symbolic_dimensions` to narrow it, and `dynamic_range`'s `max_output`, to the inferred bound of the limit (such as a count of selected elements) (#5519).
+* Changed ONNX `Range` parsing to give a length bounded by the inferred range of a run-time limit (such as a count of selected elements) a symbolic dimension, and to set `dynamic_range`'s `max_output` to the bound of that length, instead of an unbounded length (#5519).
 
 ### Resolved issues
 

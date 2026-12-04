@@ -285,16 +285,47 @@ __device__ void direct_conv_store(
     }
 }
 
+// Add the partial sums of a block's CSplit lane copies through shared memory. Only the first
+// copy returns the totals; the others return their own partial sums.
+template <index_int CSplit, index_int Lanes, index_int N>
+__device__ array<float, N> direct_conv_sum_splits(index idx, array<float, N> acc, float* partials)
+{
+    // Lane innermost so a wave writes consecutive words
+    constexpr auto shape  = make_shape(index_ints<CSplit - 1, N, Lanes>{});
+    const index_int split = idx.local / Lanes;
+    const index_int lane  = idx.local % Lanes;
+    if(split > 0)
+    {
+        repeat(_c<N>, [&](auto i) {
+            partials[shape.index(array<index_int, 3>{split - 1, i, lane})] = acc[i];
+        });
+    }
+    __syncthreads();
+    if(split == 0)
+    {
+        repeat(_c<N>, [&](auto i) {
+            repeat(_c<CSplit - 1>, [&](auto s) {
+                acc[i] += partials[shape.index(array<index_int, 3>{s, i, lane})];
+            });
+        });
+    }
+    return acc;
+}
+
 // Dense convolution: a block computes KTile output channels over a spatial tile and a lane
 // computes KVec output channels of NRows rows by NTiles strided columns. The input channels
-// are staged CTile at a time in shared memory, as halos for the tile and as the weights of
-// the block's output channels, and reduced in dot products of direct_conv_dot_size.
+// are staged CTile * CSplit at a time in shared memory, as halos for the tile and as the
+// weights of the block's output channels, and reduced in dot products of
+// direct_conv_dot_size. A block holds CSplit copies of the tile's lanes: each copy
+// accumulates its own CTile of the staged channels, so small outputs still fill the device,
+// and the copies' partial sums are added before the store.
 template <class TileLens,
           index_int NTiles,
-          index_int KTile = 1,
-          index_int NRows = 1,
-          index_int KVec  = 1,
-          index_int CTile = 1,
+          index_int KTile  = 1,
+          index_int NRows  = 1,
+          index_int KVec   = 1,
+          index_int CTile  = 1,
+          index_int CSplit = 1,
           class Padding,
           class Stride,
           class Dilation,
@@ -311,7 +342,8 @@ __device__ void direct_conv(
     constexpr index_int ndim         = get_shape_c<Output>{}.lens.size();
     constexpr index_int channels     = input_shape{}.lens[1];
     constexpr index_int out_channels = get_shape_c<Output>{}.lens[1];
-    static_assert(channels % CTile == 0, "Input channel tile must divide the input channels");
+    constexpr index_int stage_c      = CTile * CSplit;
+    static_assert(channels % stage_c == 0, "Staged channels must divide the input channels");
     static_assert(get_shape_c<Weights>{}.lens[0] == out_channels and
                       get_shape_c<Weights>{}.lens[1] == channels,
                   "Weights must be (K, C, k...) for a dense convolution");
@@ -319,23 +351,32 @@ __device__ void direct_conv(
     constexpr auto dilation = spatial_steps<ndim>(Dilation{});
     constexpr auto reach    = conv_reach<Weights>(dilation);
     auto idx                = make_index();
-    auto tiler              = make_spatial_tiler<NTiles, KTile, NRows, KVec>(
+    auto tiler              = make_spatial_tiler<NTiles, KTile, NRows, KVec, CSplit>(
         idx, TileLens{}, get_shape_c<Output>{}, Padding{}, Stride{}, reach);
-    using tiler_type      = decltype(tiler);
-    constexpr auto stride = tiler_type::get_stride();
+    using tiler_type          = decltype(tiler);
+    constexpr auto stride     = tiler_type::get_stride();
+    constexpr index_int lanes = tiler_type::lane_lens().product();
+    constexpr index_int naccs = NTiles * NRows * KVec;
     // Widest halo copy that fits in 16 bytes
     constexpr index_int halo_vec =
-        tiler_type::template halo_channel_vector<input_shape, CTile, 16 / sizeof(type)>();
+        tiler_type::template halo_channel_vector<input_shape, stage_c, 16 / sizeof(type)>();
     constexpr index_int dot_size = direct_conv_dot_size<type, CTile>();
     constexpr auto w_lds_shape =
-        direct_conv_weights_shape<CTile / dot_size, KTile * dot_size>(get_shape_c<Weights>{});
+        direct_conv_weights_shape<stage_c / dot_size, KTile * dot_size>(get_shape_c<Weights>{});
     // Halos are staged channel-major whatever the input layout, so lanes along the last
     // spatial dim read consecutive shared-memory words. Each element packs the dot_size
     // channels of one dot product operand.
     constexpr auto halo_shape =
-        make_shape(tiler_type::template halo_lens_for<input_shape, CTile / dot_size>());
+        make_shape(tiler_type::template halo_lens_for<input_shape, stage_c / dot_size>());
 
-    __shared__ decltype(tiler.template shared_allocate<Input, CTile>()) smem;
+    // The partial sums of the lane copies reuse the halo's memory after the last channels
+    constexpr index_int halo_elements =
+        tiler_type::template halo_lens_for<input_shape, stage_c>().product();
+    constexpr index_int partial_elements =
+        ((CSplit - 1) * naccs * lanes * sizeof(float) + sizeof(type) - 1) / sizeof(type);
+    constexpr index_int smem_elements =
+        halo_elements > partial_elements ? halo_elements : partial_elements;
+    __shared__ uninitialized_buffer<type, smem_elements, 16> smem;
     // A lane's weight operands load as one vector, which can be wider than 16 bytes
     constexpr index_int w_vec_bytes = KVec * dot_size * sizeof(type);
     constexpr index_int w_align =
@@ -343,22 +384,33 @@ __device__ void direct_conv(
     __shared__ uninitialized_buffer<type, w_lds_shape.element_space(), w_align> wmem;
     auto w_ch = make_tensor_view(wmem.data(), w_lds_shape);
 
-    array<float, NTiles * NRows * KVec> acc{};
+    array<float, naccs> acc{};
     // The lane's first input position: its spatial origin stepped by the stride
     auto lane_in = tiler.lane * stride;
-    for(index_int c0 = 0; c0 < channels; c0 += CTile)
+    // First staged channel group of this lane's copy
+    index_int split_c = 0;
+    if constexpr(CSplit > 1)
+        split_c = (idx.local / lanes) * (CTile / dot_size);
+    for(index_int c0 = 0; c0 < channels; c0 += stage_c)
     {
-        auto x_ch = tiler.template copy_channels<CTile, halo_vec>(x, smem, c0, halo_shape);
+        auto x_ch = tiler.template copy_channels<stage_c, halo_vec>(x, smem, c0, halo_shape);
         direct_conv_copy_weights<dot_size>(tiler, w, w_ch, c0);
         __syncthreads();
         for(index_int c = 0; c < CTile / dot_size; c++)
         {
             auto in_multi = lane_in;
-            in_multi[1]   = c;
+            in_multi[1]   = split_c + c;
             acc = direct_conv_accumulate<NTiles, NRows, KVec, TileLens{}.back(), dot_size>(
                 acc, x_ch, w_ch, in_multi, tiler.lane[1], stride, dilation);
         }
         __syncthreads();
+    }
+    if constexpr(CSplit > 1)
+    {
+        acc =
+            direct_conv_sum_splits<CSplit, lanes>(idx, acc, reinterpret_cast<float*>(smem.storage));
+        if(idx.local >= lanes)
+            return;
     }
 
     auto out_ch              = tiler.slice(output);

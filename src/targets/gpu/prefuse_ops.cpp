@@ -360,7 +360,30 @@ struct direct_conv_traits
     bool half                    = false;
     bool unit_stride             = false;
     bool dilated                 = false;
+    // Copies of a block's lanes the kernel can split the input channels across
+    std::size_t lane_copies = 1;
 };
+
+// The kernel splits the input channels across 8, 4 or 2 copies of a block's lanes when they
+// divide evenly
+std::size_t direct_conv_lane_copies(std::size_t in_channels)
+{
+    const std::vector<std::size_t> copies = {8, 4, 2};
+    auto it =
+        std::find_if(copies.begin(), copies.end(), [&](auto n) { return in_channels % n == 0; });
+    return it == copies.end() ? 1 : *it;
+}
+
+// Output positions per compute unit the kernel needs to fill the device: 1000 on its own,
+// or split_positions shared among its lane copies. Measured on gfx1201 as whole programs of
+// the conv with a bias + relu between two depthwise convs; dilated filters are not measured
+// with copies.
+std::size_t direct_conv_min_positions(const direct_conv_traits& p, std::size_t split_positions)
+{
+    if(p.lane_copies == 1 or p.dilated)
+        return 1000;
+    return std::min<std::size_t>(1000, split_positions / p.lane_copies);
+}
 
 // Without matrix instructions (fp32 on gfx11 and gfx12) the GEMM-based kernels multiply with
 // FMAs like the direct kernel, so it wins up to 16 output channels (gfx1201 channels-last
@@ -372,23 +395,39 @@ struct direct_conv_traits
 //   - Channels-first 3x3 and 4x4 filters and strides lose to the winograd kernel and MLIR's
 //     channels-first path (48->3 3x3 0.5x, 16->4 3x3 stride 2 0.4x), while large filters
 //     still win there (64->3 7x7 2.4x).
+//   - With lane copies those filters of at least 16 taps (25 channels-first) win from 512
+//     positions per compute unit over the copies: 8 copies at 64x64 48->3 5x5 1.4-2.1x,
+//     64->3 7x7 1.6-2.9x, 64->16 5x5 1.1-1.3x, 512->8 5x5 2.3-2.5x, 24->8 4x4 stride 2
+//     1.13x; 4 copies at 96x96 12->3 5x5 1.2-1.4x; 2 copies at 128x128 10->3 5x5 1.4-1.5x.
+//     Without copies 47->3 5x5 loses at 64x64 (0.86-0.95x). 3x3 filters only tie there
+//     (48->12 1.05-1.12x, 48->3 0.97-1.07x against the winograd kernel).
 bool direct_conv_beats_fma(const direct_conv_traits& p)
 {
-    if(p.positions_per_cu < 1000 or p.out_channels > 16 or p.in_channels * p.taps < 64)
+    if(p.out_channels > 16 or p.in_channels * p.taps < 64)
+        return false;
+    const bool large_filter = p.taps >= (p.nhwc ? 16 : 25);
+    if(p.positions_per_cu < (large_filter ? direct_conv_min_positions(p, 512) : 1000))
         return false;
     if(p.nhwc)
-        return p.unit_stride or p.taps >= 16;
-    return p.unit_stride and p.taps >= 25;
+        return p.unit_stride or large_filter;
+    return p.unit_stride and large_filter;
 }
 
 // Against WMMA only filters of at least 25 taps with at most 4 output channels win, or 6
 // with 49 taps (gfx1201 64->3 7x7 1.8x, 48->3 5x5 1.7x, 64->6 7x7 1.1x, 48->3 5x5 dilation 2
 // 1.2-1.5x; gfx1151 64->3 7x7 1.7x, 64->6 7x7 1.4x). 8 output channels are mixed (48->8 5x5
 // 1.0-1.5x), and 3x3 filters (64->3 0.7x) and strides (48->3 5x5 stride 2 0.6x) lose.
+// With lane copies channels-first filters with up to 4 output channels win from 2048
+// positions per compute unit over the copies (8 copies at 128x128 48->3 5x5 1.34x, 64->3
+// 7x7 1.74x, 48->4 5x5 1.28x; 4 copies at 192x192 12->3 5x5 1.24x). Channels-last gains
+// little there (1.04-1.18x) and 64->6 7x7 loses (0.91x), so they keep 1000.
 bool direct_conv_beats_wmma(const direct_conv_traits& p)
 {
-    return p.positions_per_cu >= 1000 and p.unit_stride and p.taps >= 25 and
-           p.out_channels <= (p.taps >= 49 ? 6 : 4);
+    if(not p.unit_stride or p.taps < 25)
+        return false;
+    if(p.out_channels <= 4 and not p.nhwc)
+        return p.positions_per_cu >= direct_conv_min_positions(p, 2048);
+    return p.positions_per_cu >= 1000 and p.out_channels <= (p.taps >= 49 ? 6 : 4);
 }
 
 // MFMA leaves fewer wins, and needs fewer output positions per compute unit where the win
@@ -461,7 +500,9 @@ bool output_collapses(instruction_ref ins)
 // few depends on the matrix instructions they have for the type. It does not split the
 // input channels across blocks, so it also needs enough output positions to fill the
 // compute units: alone its speedup levels off around 500 to 1000 positions per compute unit
-// on gfx1201, gfx950 and gfx942.
+// on gfx1201, gfx950 and gfx942. Within a block it splits them across copies of the lanes,
+// which lowers the positions it needs on gfx11 and gfx12; the MFMA devices are not measured
+// with copies.
 // Derived from tools/bench_conv.py --direct compare on gfx1201 and gfx942 and checked for
 // channels-last on gfx1151 and gfx950, which each follow the device with the same matrix
 // instructions; the 160KB of shared memory on gfx950 changes nothing. Speedups are kernel
@@ -488,6 +529,7 @@ bool direct_conv_profitable(instruction_ref ins,
     p.half             = x_shape.type() == shape::half_type;
     p.unit_stride      = all_of(v.at("stride"), is_one);
     p.dilated          = not all_of(v.at("dilation"), is_one);
+    p.lane_copies      = direct_conv_lane_copies(p.in_channels);
     if(p.taps == 1)
         return false;
     if(output_collapses(ins))

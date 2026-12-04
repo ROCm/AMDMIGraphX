@@ -677,10 +677,12 @@ struct spatial_tiler
     }
 };
 
+// A block holds LaneCopies copies of the tile's lanes, each copy at the same positions
 template <index_int NTiles,
           index_int ChannelTile = 1,
           index_int NRows       = 1,
           index_int ChannelVec  = 1,
+          index_int LaneCopies  = 1,
           class TileLens,
           class OutputShape,
           class Padding = index_ints<0>,
@@ -722,11 +724,15 @@ make_spatial_tiler(index idx, TileLens, OutputShape, Padding = {}, Stride = {}, 
         else
             return block_multi[d] * tiler_type::output_lens()[d];
     });
-    MIGRAPHX_ASSERT(idx.nlocal() == tiler_type::lane_lens().product());
+    constexpr index_int lanes  = tiler_type::lane_lens().product();
+    MIGRAPHX_ASSERT(idx.nlocal() == lanes * LaneCopies);
+    auto lane_index = idx.local;
+    if constexpr(LaneCopies > 1)
+        lane_index = idx.local % lanes;
     // Lanes are assigned in the output's memory order so a wave stays contiguous; each
     // lane starts its channel vector and its row run at its own multiples
     auto lane =
-        multi_from_permutation(tiler_type::lane_lens(), tiler_type::permutation(), idx.local);
+        multi_from_permutation(tiler_type::lane_lens(), tiler_type::permutation(), lane_index);
     lane[1] *= ChannelVec;
     lane[2] *= NRows;
 

@@ -58,7 +58,7 @@ extern "C" {
 MIGRAPHX_GLOBAL void ${kernel}(${params})
 {
     transform_args(make_tensors(), rotate_last())(${args})([](auto output, auto x, auto w, auto... inputs) {
-        direct_conv<index_ints<${tile}>, ${noutputs}, ${tile_k}, ${nrows}, ${kvec}, ${tile_c}>(index_ints<${tile}>{}, index_ints<${padding}>{}, index_ints<${stride}>{}, index_ints<${dilation}>{}, ${post}, output, x, w, inputs...);
+        direct_conv<index_ints<${tile}>, ${noutputs}, ${tile_k}, ${nrows}, ${kvec}, ${tile_c}, ${csplit}>(index_ints<${tile}>{}, index_ints<${padding}>{}, index_ints<${stride}>{}, index_ints<${dilation}>{}, ${post}, output, x, w, inputs...);
     });
 }
 
@@ -82,9 +82,14 @@ static std::vector<std::size_t> divisors_up_to(std::size_t n, std::size_t max_va
 
 static bool is_power_of_2(std::size_t n) { return n > 0 and (n & (n - 1)) == 0; }
 
+// Threads of the largest block the kernel launches
+static const std::size_t max_block_size = 1024;
+
 // One tuning solution: a lane computes kvec output channels of nrows rows by noutputs
 // columns spaced tile_w apart; a block covers tile_k output channels over a
-// (tile_h * nrows, tile_w * noutputs) spatial tile and stages tile_c input channels at a time
+// (tile_h * nrows, tile_w * noutputs) spatial tile. It holds csplit copies of the tile's
+// lanes, each accumulating its own tile_c of the tile_c * csplit input channels staged at a
+// time.
 struct direct_conv_config
 {
     std::size_t tile_h   = 1;
@@ -94,6 +99,7 @@ struct direct_conv_config
     std::size_t tile_k   = 1;
     std::size_t kvec     = 1;
     std::size_t tile_c   = 1;
+    std::size_t csplit   = 1;
 
     template <class Self, class F>
     static auto reflect(Self& self, F f)
@@ -104,10 +110,14 @@ struct direct_conv_config
                     f(self.nrows, "nrows"),
                     f(self.tile_k, "tile_k"),
                     f(self.kvec, "kvec"),
-                    f(self.tile_c, "tile_c"));
+                    f(self.tile_c, "tile_c"),
+                    f(self.csplit, "csplit"));
     }
 
-    std::size_t block_size() const { return tile_h * tile_w * (tile_k / kvec); }
+    std::size_t lanes() const { return tile_h * tile_w * (tile_k / kvec); }
+    std::size_t block_size() const { return lanes() * csplit; }
+    // Input channels staged in shared memory at a time
+    std::size_t stage_c() const { return tile_c * csplit; }
     std::size_t accumulators() const { return kvec * nrows * noutputs; }
 };
 
@@ -209,8 +219,9 @@ struct direct_conv_problem
         return result;
     }
 
-    // Shared memory for the halo of tile_c input channels plus their weights. The buffers
-    // align to 16 bytes, or to a lane's weight vector when it is a wider power of two.
+    // Shared memory for the halo of the staged input channels plus their weights. The
+    // partial sums of the lane copies reuse the halo's memory. The buffers align to 16
+    // bytes, or to a lane's weight vector when it is a wider power of two.
     std::size_t lds_bytes(const direct_conv_config& c) const
     {
         auto tile = output_tile(c);
@@ -223,8 +234,9 @@ struct direct_conv_problem
             inputs.front().type() == shape::half_type and c.tile_c % 2 == 0 ? 2 : 1;
         auto w_vec        = c.kvec * dot_size * type_size();
         std::size_t align = w_vec > 16 and is_power_of_2(w_vec) ? w_vec : 16;
-        return ceil_mul_of(halo * c.tile_c * type_size(), align) +
-               ceil_mul_of(c.tile_k * taps() * c.tile_c * type_size(), align);
+        auto partials     = (c.csplit - 1) * c.accumulators() * c.lanes() * sizeof(float);
+        return ceil_mul_of(std::max(halo * c.stage_c() * type_size(), partials), align) +
+               ceil_mul_of(c.tile_k * taps() * c.stage_c() * type_size(), align);
     }
 
     std::size_t num_blocks(const direct_conv_config& c) const
@@ -243,13 +255,13 @@ struct direct_conv_problem
     bool valid(const direct_conv_config& c, std::size_t wave) const
     {
         // A solution read from a problem cache may hold zeros
-        if(c.kvec == 0 or c.tile_c == 0)
+        if(c.kvec == 0 or c.tile_c == 0 or c.csplit == 0)
             return false;
         if(num_spatial < 2 and (c.tile_h != 1 or c.nrows != 1))
             return false;
         if(c.tile_k % c.kvec != 0)
             return false;
-        if(in_channels() % c.tile_c != 0)
+        if(in_channels() % c.stage_c() != 0)
             return false;
         // Power-of-two channel vectors load as one vector, which shared memory only aligns
         // up to 16 bytes; other widths load element by element
@@ -257,8 +269,8 @@ struct direct_conv_problem
             return false;
         if(c.accumulators() > 64 or c.noutputs * halo_rows(c.nrows) > 64)
             return false;
-        auto block = c.block_size();
-        if(block < wave or block > 1024 or block % wave != 0)
+        // Whole waves per lane copy, so a wave accumulates one set of input channels
+        if(c.lanes() < wave or c.lanes() % wave != 0 or c.block_size() > max_block_size)
             return false;
         return lds_bytes(c) <= max_lds_bytes;
     }
@@ -268,10 +280,13 @@ struct direct_conv_solutions
 {
     direct_conv_problem problem;
     std::size_t wave;
+    // Threads that fill the device
+    std::size_t max_threads;
     std::vector<value> solutions = {};
     std::set<value> seen         = {};
 
-    void add(direct_conv_config config)
+    // A 1-D convolution has no rows: its lanes all lie along the one spatial dim
+    direct_conv_config normalize(direct_conv_config config) const
     {
         if(problem.num_spatial < 2)
         {
@@ -279,6 +294,12 @@ struct direct_conv_solutions
             config.tile_h = 1;
             config.nrows  = 1;
         }
+        return config;
+    }
+
+    void add(direct_conv_config config)
+    {
+        config = normalize(config);
         if(not problem.valid(config, wave))
             return;
         auto v = to_value(config);
@@ -286,11 +307,13 @@ struct direct_conv_solutions
             solutions.push_back(std::move(v));
     }
 
-    // Largest divisor of the input channels up to max_tile that is a multiple of the channel
-    // step and whose shared memory fits, else 1
+    // Largest input channel tile up to max_tile that is a multiple of the channel step,
+    // whose staged channels divide the input channels and whose shared memory fits, else 1
     std::size_t fit_tile_c(direct_conv_config c, std::size_t max_tile) const
     {
-        auto tiles = divisors_up_to(problem.in_channels(), max_tile);
+        if(problem.in_channels() % c.csplit != 0)
+            return 1;
+        auto tiles = divisors_up_to(problem.in_channels() / c.csplit, max_tile);
         auto it    = std::find_if(tiles.rbegin(), tiles.rend(), [&](auto tile_c) {
             c.tile_c = tile_c;
             return tile_c % problem.channel_step() == 0 and
@@ -313,14 +336,42 @@ struct direct_conv_solutions
         return result;
     }
 
-    // Add the configuration with the largest input channel tile up to each of max_cs that
-    // fits
-    void add_channel_tiles(direct_conv_config c, const std::vector<std::size_t>& max_cs)
+    // Lane copies worth tuning for a configuration: none, and the two largest counts that
+    // divide the input channels, fit a block and keep its threads within the device's. More
+    // copies than fill the device only add staging, and every pick of a full sweep on
+    // gfx1201 was one of these.
+    std::vector<std::size_t> csplits(const direct_conv_config& c) const
     {
-        for(auto max_c : max_cs)
+        const std::vector<std::size_t> copies = {8, 4, 2};
+        auto threads                          = problem.num_blocks(c) * c.lanes();
+        std::vector<std::size_t> fits;
+        std::copy_if(copies.begin(), copies.end(), std::back_inserter(fits), [&](auto csplit) {
+            return problem.in_channels() % csplit == 0 and c.lanes() * csplit <= max_block_size and
+                   threads * csplit <= max_threads;
+        });
+        std::vector<std::size_t> result = {1};
+        std::copy_n(
+            fits.begin(), std::min<std::size_t>(2, fits.size()), std::back_inserter(result));
+        return result;
+    }
+
+    // Add the configuration with the largest input channel tile up to each of max_cs that
+    // fits, for each number of lane copies worth tuning from min_csplit
+    void add_channel_tiles(direct_conv_config c,
+                           const std::vector<std::size_t>& max_cs,
+                           std::size_t min_csplit = 1)
+    {
+        c = normalize(c);
+        for(auto csplit : csplits(c))
         {
-            c.tile_c = fit_tile_c(c, max_c);
-            add(c);
+            if(csplit < min_csplit)
+                continue;
+            c.csplit = csplit;
+            for(auto max_c : max_cs)
+            {
+                c.tile_c = fit_tile_c(c, max_c);
+                add(c);
+            }
         }
     }
 
@@ -339,6 +390,17 @@ struct direct_conv_solutions
         {
             for(auto nrows : row_runs)
                 add_channel_tiles({tile_h, tile_w, 1, nrows, k, kvec}, {4, 8, 16});
+        }
+        // Lane copies fill the device with smaller blocks, whose partial sums leave more
+        // shared memory for the staged channels (gfx1201 fp32 48->3 5x5 and 64->3 7x7 at
+        // 64x64: 1.3x faster than the wide blocks)
+        for(auto [tile_h, tile_w] : {std::pair<std::size_t, std::size_t>{8, 8}, {4, 8}, {2, 32}})
+        {
+            for(auto nrows : row_runs)
+            {
+                if(nrows > 1)
+                    add_channel_tiles({tile_h, tile_w, 1, nrows, k, kvec}, {4, 8, 16}, 2);
+            }
         }
     }
 
@@ -365,6 +427,21 @@ struct direct_conv_solutions
                 {
                     for(auto nrows : row_runs)
                         add_channel_tiles({tile_h, tile_w, noutputs, nrows, tile_k, kvec}, {4, 8});
+                }
+            }
+        }
+        // Lane copies fill the device with one-wave tiles, down to blocks of a single lane
+        // vector of output channels, and two columns per lane (gfx1201 fp32 48->12 5x5 at
+        // 64x64 and 64->16 5x5 at 128x128: the fastest of 148 configurations)
+        for(std::size_t tile_k : {4, 16})
+        {
+            for(auto kvec : kvecs(tile_k))
+            {
+                for(auto [tile_h, tile_w] : {std::pair<std::size_t, std::size_t>{2, 16}, {1, 32}})
+                {
+                    for(std::size_t columns : {1, 2})
+                        add_channel_tiles(
+                            {tile_h, tile_w, columns, row_runs.front(), tile_k, kvec}, {4, 8}, 2);
                 }
             }
         }
@@ -417,6 +494,13 @@ struct direct_conv_solutions
     }
 };
 
+// Threads that fill the device
+static std::size_t device_threads(const context& ctx)
+{
+    const auto& device = ctx.get_current_device();
+    return device.get_cu_count() * device.get_max_workitems_per_cu();
+}
+
 struct direct_conv_compiler : compiler<direct_conv_compiler>
 {
     std::vector<std::string> names() const { return {"gpu::direct_conv", "direct_conv"}; }
@@ -434,7 +518,7 @@ struct direct_conv_compiler : compiler<direct_conv_compiler>
         }
         else
         {
-            direct_conv_solutions solutions{problem, wave};
+            direct_conv_solutions solutions{problem, wave, device_threads(ctx)};
             solutions.add_default();
             if(solutions.solutions.empty())
                 MIGRAPHX_THROW("direct_conv: no valid configuration");
@@ -458,6 +542,7 @@ struct direct_conv_compiler : compiler<direct_conv_compiler>
                                        {"nrows", std::to_string(config.nrows)},
                                        {"kvec", std::to_string(config.kvec)},
                                        {"tile_c", std::to_string(config.tile_c)},
+                                       {"csplit", std::to_string(config.csplit)},
                                        {"padding", to_string_range(problem.padding)},
                                        {"stride", to_string_range(problem.stride)},
                                        {"dilation", to_string_range(problem.dilation)},
@@ -496,7 +581,8 @@ struct direct_conv_compiler : compiler<direct_conv_compiler>
                 to_shapes(ins->inputs()),
                 op.to_value(),
                 ctx.get_current_device().get_max_shared_memory_per_block()),
-            ctx.get_current_device().get_wavefront_size()};
+            ctx.get_current_device().get_wavefront_size(),
+            device_threads(ctx)};
         tuning_config tc;
         tc.problem = solutions.problem.key();
         if(exhaustive)

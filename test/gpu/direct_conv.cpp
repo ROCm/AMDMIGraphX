@@ -164,7 +164,8 @@ static migraphx::value config(std::size_t tile_h,
                               std::size_t nrows,
                               std::size_t tile_k,
                               std::size_t kvec,
-                              std::size_t tile_c)
+                              std::size_t tile_c,
+                              std::size_t csplit = 1)
 {
     return {{"tile_h", tile_h},
             {"tile_w", tile_w},
@@ -172,7 +173,8 @@ static migraphx::value config(std::size_t tile_h,
             {"nrows", nrows},
             {"tile_k", tile_k},
             {"kvec", kvec},
-            {"tile_c", tile_c}};
+            {"tile_c", tile_c},
+            {"csplit", csplit}};
 }
 
 // Several input channel stages, row runs and output channel vectors with padding and a
@@ -328,6 +330,44 @@ TEST_CASE(direct_conv_partial_channel_vector)
                            w_shape,
                            {{1, 1, 1, 1}},
                            config(4, 8, 1, 2, 8, 4, 2)));
+}
+
+// Four copies of a block's lanes each accumulate 2 of the 8 input channels staged at a
+// time, over two stages of a 3x3 stride-2 filter
+TEST_CASE(direct_conv_channel_split)
+{
+    migraphx::shape x_shape{migraphx::shape::float_type, {2, 16, 18, 20}};
+    migraphx::shape w_shape{migraphx::shape::float_type, {8, 16, 3, 3}};
+    EXPECT(verify_solution("direct_conv_channel_split",
+                           x_shape,
+                           w_shape,
+                           {{1, 1, 1, 1}, {2, 2}},
+                           config(2, 16, 1, 2, 8, 4, 2, 4)));
+}
+
+// Two lane copies reduce half channel pairs on channels-last tensors, with a partial last
+// channel tile
+TEST_CASE(direct_conv_channel_split_half)
+{
+    auto x_shape = channels_last(migraphx::shape::half_type, {1, 16, 11, 12});
+    auto w_shape = channels_last(migraphx::shape::half_type, {12, 16, 3, 3});
+    EXPECT(verify_solution("direct_conv_channel_split_half",
+                           x_shape,
+                           w_shape,
+                           {{1, 1, 1, 1}},
+                           config(2, 16, 2, 2, 8, 4, 4, 2)));
+}
+
+// The partial sums of eight lane copies need more shared memory than the halo
+TEST_CASE(direct_conv_channel_split_partials)
+{
+    migraphx::shape x_shape{migraphx::shape::float_type, {1, 8, 9, 10}};
+    migraphx::shape w_shape{migraphx::shape::float_type, {4, 8, 1, 1}};
+    EXPECT(verify_solution("direct_conv_channel_split_partials",
+                           x_shape,
+                           w_shape,
+                           {{0, 0, 0, 0}},
+                           config(4, 16, 2, 2, 4, 4, 1, 8)));
 }
 
 // Without a solution the kernel compiles with the first default candidate

@@ -31,9 +31,12 @@
 #include <migraphx/serialize.hpp>
 #include <migraphx/sym.hpp>
 #include <migraphx/functional.hpp>
+#include <migraphx/ranges.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -260,6 +263,11 @@ struct dynamic_range_replacement
         if(result == d)
             return std::nullopt;
         attributes["output_dim"] = to_value(result);
+        // A narrower length also narrows the most elements the range gives
+        auto bound = sym::to<int64_t>(result.get_interval().max);
+        if(bound >= 0 and
+           static_cast<std::size_t>(bound) < attributes.at("max_output").to<std::size_t>())
+            attributes["max_output"] = static_cast<std::size_t>(bound);
         return make_op(op.name(), attributes);
     }
 };
@@ -334,6 +342,232 @@ struct reshape_replacement
     }
 };
 
+const sym::interval& bool_bounds()
+{
+    static const sym::interval result{int64_t{0}, int64_t{1}};
+    return result;
+}
+
+sym::interval merge_bounds(const sym::interval& a, const sym::interval& b)
+{
+    return sym::interval{sym::scalar_min(a.min, b.min), sym::scalar_max(a.max, b.max)};
+}
+
+// Whether every value in `bounds` is held by type `t` without wrapping or rounding: within its
+// range for an integer type, and within the exact integers for float and double
+bool fits_type(shape::type_t t, const sym::interval& bounds)
+{
+    const double lo = sym::to<double>(bounds.min);
+    const double hi = sym::to<double>(bounds.max);
+    if(not std::isfinite(lo) or not std::isfinite(hi))
+        return false;
+    double lowest  = 0;
+    double highest = 0;
+    if(t == shape::float_type or t == shape::double_type)
+    {
+        highest = std::ldexp(1.0, t == shape::float_type ? 24 : 53);
+        lowest  = -highest;
+    }
+    else if(shape::is_integral(t))
+    {
+        shape{t}.visit_type([&](auto as) {
+            lowest  = static_cast<double>(as.min());
+            highest = static_cast<double>(as.max());
+        });
+    }
+    else
+    {
+        return false;
+    }
+    return lowest <= lo and hi <= highest;
+}
+
+// The range of a convert to type `t` of values in the range `x`, of type `from`
+std::optional<sym::interval>
+convert_bounds(shape::type_t from, shape::type_t t, const std::optional<sym::interval>& x)
+{
+    if(t == shape::bool_type)
+        return bool_bounds();
+    if(not x.has_value() or not shape::is_integral(t) or shape::is_integral(from))
+        return x;
+    // A float truncates toward zero, so it stays within the floor and ceil of its range
+    const sym::interval truncated{std::floor(sym::to<double>(x->min)),
+                                  std::ceil(sym::to<double>(x->max))};
+    if(not fits_type(t, truncated))
+        return std::nullopt;
+    return sym::interval{static_cast<int64_t>(sym::to<double>(truncated.min)),
+                         static_cast<int64_t>(sym::to<double>(truncated.max))};
+}
+
+// The range of a binary op, or of a where choosing between `x` and `y`
+std::optional<sym::interval> binary_bounds(const std::string& name,
+                                           const std::optional<sym::interval>& x,
+                                           const std::optional<sym::interval>& y)
+{
+    if(not x.has_value() or not y.has_value())
+        return std::nullopt;
+    if(name == "add")
+        return *x + *y;
+    if(name == "sub")
+        return *x - *y;
+    if(name == "mul")
+        return *x * *y;
+    if(name == "min")
+        return min(*x, *y);
+    if(name == "max")
+        return max(*x, *y);
+    return merge_bounds(*x, *y);
+}
+
+std::size_t max_elements(const shape& s)
+{
+    auto lens = s.max_lens();
+    return std::accumulate(lens.begin(), lens.end(), std::size_t{1}, std::multiplies<>{});
+}
+
+// The range of a reduce_sum of values in the range `x`: a sum of up to n of them, n the most
+// elements reduced into one output
+std::optional<sym::interval> reduce_sum_bounds(instruction_ref ins,
+                                               const std::optional<sym::interval>& x)
+{
+    if(not x.has_value())
+        return std::nullopt;
+    const auto& in_shape = ins->inputs().front()->get_shape();
+    if(in_shape.dynamic() and not in_shape.symbolic())
+        return std::nullopt;
+    auto n = max_elements(in_shape) / std::max<std::size_t>(max_elements(ins->get_shape()), 1);
+    return *x * sym::interval{int64_t{0}, static_cast<int64_t>(n)};
+}
+
+// The range of values an instruction can hold, inferred from the ranges of its inputs, or nullopt
+// when it cannot be bounded. sym_eval only follows values computed from shapes; this also bounds
+// values computed from data, such as a count of selected elements.
+struct value_bounds
+{
+    std::unordered_map<instruction_ref, std::optional<sym::interval>> cache = {};
+
+    std::optional<sym::interval> operator()(instruction_ref ins)
+    {
+        auto it = cache.find(ins);
+        if(it != cache.end())
+            return it->second;
+        auto result = compute(ins);
+        // A value its type cannot hold would wrap or round at run time
+        if(result.has_value() and not fits_type(ins->get_shape().type(), *result))
+            result = std::nullopt;
+        cache.emplace(ins, result);
+        return result;
+    }
+
+    private:
+    std::optional<sym::interval> input(instruction_ref ins, std::size_t i)
+    {
+        return (*this)(ins->inputs().at(i));
+    }
+
+    std::optional<sym::interval> compute(instruction_ref ins)
+    {
+        const auto& s = ins->get_shape();
+        if((s.dynamic() and not s.symbolic()) or s.type() == shape::tuple_type)
+            return std::nullopt;
+        const auto value = ins->sym_eval();
+        if(not value.empty())
+        {
+            const auto values = value.get().to_vector();
+            if(values.empty())
+                return std::nullopt;
+            return std::accumulate(std::next(values.begin()),
+                                   values.end(),
+                                   values.front().eval_interval(),
+                                   [](const sym::interval& r, const sym::expr& e) {
+                                       return merge_bounds(r, e.eval_interval());
+                                   });
+        }
+        if(ins->inputs().empty())
+            return std::nullopt;
+        const auto& name = ins->name();
+        if(contains({"equal", "less", "greater", "not", "logical_and", "logical_or", "logical_xor"},
+                    name))
+            return bool_bounds();
+        if(name == "convert")
+            return convert_bounds(ins->inputs().front()->get_shape().type(),
+                                  s.type(),
+                                  s.type() == shape::bool_type ? std::nullopt : input(ins, 0));
+        // Ops that only move or repeat the values of their first input
+        if(contains({"identity",
+                     "contiguous",
+                     "squeeze",
+                     "unsqueeze",
+                     "reshape",
+                     "reshape_lazy",
+                     "flatten",
+                     "transpose",
+                     "slice",
+                     "broadcast",
+                     "multibroadcast",
+                     "gather"},
+                    name))
+            return input(ins, 0);
+        if(contains({"add", "sub", "mul", "min", "max"}, name))
+            return binary_bounds(name, input(ins, 0), input(ins, 1));
+        if(name == "where")
+            return binary_bounds(name, input(ins, 1), input(ins, 2));
+        if(name == "reduce_sum")
+            return reduce_sum_bounds(ins, input(ins, 0));
+        return std::nullopt;
+    }
+};
+
+std::optional<sym::scalar> single_fixed_value(instruction_ref ins)
+{
+    auto value = ins->sym_eval();
+    if(value.empty() or value.get_shape().elements() != 1)
+        return std::nullopt;
+    return sym::fixed_value(value.get()[0]);
+}
+
+// The most elements a dynamic_range can give: from a whole-number start up to a bounded limit,
+// with a delta of 1. Nothing when it cannot be bounded within an int.
+std::optional<int64_t> range_length_bound(instruction_ref ins, value_bounds& bounds)
+{
+    const auto start = single_fixed_value(ins->inputs().at(0));
+    const auto delta = single_fixed_value(ins->inputs().at(2));
+    if(not start.has_value() or not delta.has_value() or sym::to<int64_t>(*delta) != 1)
+        return std::nullopt;
+    const auto limit     = bounds(ins->inputs().at(1));
+    const double start_d = sym::to<double>(*start);
+    const double whole   = std::trunc(start_d);
+    if(not limit.has_value() or not std::isfinite(start_d) or whole < start_d or start_d < whole)
+        return std::nullopt;
+    const double length = std::ceil(sym::to<double>(limit->max) - start_d);
+    if(not(length < std::numeric_limits<int>::max()))
+        return std::nullopt;
+    return std::max<int64_t>(static_cast<int64_t>(length), 0);
+}
+
+// The length symbols of dynamic_range instructions narrowed to the bound of their limit
+substitutions bounded_range_lengths(const module& m)
+{
+    substitutions result;
+    value_bounds bounds;
+    for(auto ins : iterator_for(m))
+    {
+        if(ins->name() != "dynamic_range")
+            continue;
+        auto attributes = ins->get_operator().to_value();
+        if(attributes.at("output_dim").is_null())
+            continue;
+        auto length = from_value<shape::dynamic_dimension>(attributes.at("output_dim")).sym_expr;
+        if(length.name() != "variable")
+            continue;
+        auto bound = range_length_bound(ins, bounds);
+        if(not bound.has_value() or *bound >= sym::to<int64_t>(length.eval_interval().max))
+            continue;
+        result.emplace(length, sym::var(sym::as_symbol(length).to_string(), {0, *bound}));
+    }
+    return result;
+}
+
 // Route each supported operation to the handler that owns its complete attribute rewrite.
 operation_replacement make_operation_replacement(const operation& op, const substitutions& values)
 {
@@ -382,7 +616,11 @@ void simplify_symbolic_dimensions::apply(module& m) const
     }
 
     // Choose one canonical expression for each equivalence set and map the other expressions to it.
+    // A range whose limit is bounded gets the length bound as well.
     auto values = sets.get_substitutions();
+    auto ranges = bounded_range_lengths(m);
+    std::for_each(values.begin(), values.end(), [&](auto& p) { p.second = p.second.subs(ranges); });
+    values.merge(ranges);
     if(values.empty())
         return;
 

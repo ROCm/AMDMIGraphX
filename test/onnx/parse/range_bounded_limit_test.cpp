@@ -23,6 +23,7 @@
  */
 
 #include <onnx_test.hpp>
+#include <limits>
 
 TEST_CASE(range_bounded_limit_test)
 {
@@ -46,15 +47,18 @@ TEST_CASE(range_bounded_limit_test)
         migraphx::make_op("convert", {{"target_type", migraphx::shape::int64_type}}), above);
     auto count = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), above);
     count      = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), count);
-    // The count is at most 8, so the length is a symbol over [0, 8]
-    const migraphx::shape::dynamic_dimension length{var("main_Range_11", {0, 8})};
+    // The count is only known at run time, so the length is a symbol up to max int, which
+    // simplify_symbolic_dimensions narrows
+    const migraphx::shape::dynamic_dimension length{
+        var("main_Range_11", {0, int64_t{std::numeric_limits<int>::max()}})};
     auto ret = mm->add_instruction(
-        migraphx::make_op("dynamic_range",
-                          {{"max_output", 8}, {"output_dim", migraphx::to_value(length)}}),
+        migraphx::make_op("dynamic_range", {{"output_dim", migraphx::to_value(length)}}),
         start,
         count,
         delta);
     mm->add_return({ret});
 
-    EXPECT(p == read_onnx("range_bounded_limit_test.onnx"));
+    migraphx::onnx_options options;
+    options.use_symbolic_shapes = true;
+    EXPECT(p == read_onnx("range_bounded_limit_test.onnx", options));
 }

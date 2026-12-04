@@ -31,6 +31,7 @@
 #include <migraphx/sym.hpp>
 #include <migraphx/tune_axis.hpp>
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 #include <optional>
 #include <unordered_map>
@@ -72,6 +73,108 @@ static bool depends_only_on(const sym::expr& len, const sym::expr& e)
         vars.begin(), vars.end(), [&](const auto& v) { return contains(allowed, v); });
 }
 
+// `a * len + b`, for a bound expression affine in the axis length
+struct affine_in_length
+{
+    double a = 0;
+    double b = 0;
+};
+
+static std::optional<affine_in_length> as_affine(const sym::expr& e, const sym::expr& len)
+{
+    if(const auto value = sym::fixed_value(e))
+        return affine_in_length{0, sym::to<double>(*value)};
+    if(sym::same_symbol(e, len))
+        return affine_in_length{1, 0};
+    const auto& children = e.children();
+    if(e.name() == "+")
+    {
+        affine_in_length result;
+        for(const auto& child : children)
+        {
+            const auto term = as_affine(child, len);
+            if(not term.has_value())
+                return std::nullopt;
+            result.a += term->a;
+            result.b += term->b;
+        }
+        return result;
+    }
+    if(e.name() == "*")
+    {
+        affine_in_length result{0, 1};
+        for(const auto& child : children)
+        {
+            const auto factor = as_affine(child, len);
+            if(not factor.has_value() or (factor->a != 0 and result.a != 0))
+                return std::nullopt;
+            result = {result.a * factor->b + factor->a * result.b, result.b * factor->b};
+        }
+        return result;
+    }
+    return std::nullopt;
+}
+
+// The length where `f` is 0, for a line that is not constant
+static std::optional<double> root_of(const affine_in_length& f)
+{
+    if(f.a == 0)
+        return std::nullopt;
+    return -f.b / f.a;
+}
+
+// With whole-number coefficients the extents are exactly affine between the lengths checked
+static bool has_whole_coefficients(const affine_in_length& f)
+{
+    return std::trunc(f.a) == f.a and std::trunc(f.b) == f.b;
+}
+
+static int64_t clamped_length(double x, int64_t lo, int64_t hi)
+{
+    return static_cast<int64_t>(std::clamp(x, static_cast<double>(lo), static_cast<double>(hi)));
+}
+
+// The lengths at which the extent of the bound or of a candidate can change: the ends of the
+// range, and the integers around the comparison threshold and around each length where a branch
+// value crosses 0, the length or its negative. Nothing when a branch or the comparison is not
+// affine in the length with whole-number coefficients.
+static std::optional<std::vector<int64_t>> critical_lengths(const sym::expr& len,
+                                                            int64_t lo,
+                                                            int64_t hi,
+                                                            const sym::expr& comparison,
+                                                            const std::vector<sym::expr>& branches)
+{
+    const auto& operands = comparison.children();
+    if(operands.size() != 2)
+        return std::nullopt;
+    const auto left  = as_affine(operands.front(), len);
+    const auto right = as_affine(operands.back(), len);
+    if(not left.has_value() or not right.has_value())
+        return std::nullopt;
+    std::vector<affine_in_length> lines = {{left->a - right->a, left->b - right->b}};
+    for(const auto& branch : branches)
+    {
+        const auto f = as_affine(branch, len);
+        if(not f.has_value())
+            return std::nullopt;
+        lines.insert(lines.end(), {*f, {f->a - 1, f->b}, {f->a + 1, f->b}});
+    }
+    if(not std::all_of(lines.begin(), lines.end(), &has_whole_coefficients))
+        return std::nullopt;
+    std::vector<int64_t> result = {lo, hi};
+    for(const auto& line : lines)
+    {
+        const auto root = root_of(line);
+        if(not root.has_value())
+            continue;
+        result.push_back(clamped_length(std::floor(*root), lo, hi));
+        result.push_back(clamped_length(std::ceil(*root), lo, hi));
+    }
+    std::sort(result.begin(), result.end());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
+
 // The symbolic value of a bound, with a comparison of the axis length resolved: a bound such as
 // `n > 100 ? 100 : -1` for a clip to 100, computed with arithmetic as tf2onnx exports TF's
 // pad_or_clip, becomes an expression of the length when one candidate gives the same extent as the
@@ -84,10 +187,9 @@ static std::optional<sym::expr> resolve_bound(const sym::expr& bound,
         return bound;
     if(comparisons.size() != 1 or not dim.is_symbolic() or dim.sym_expr.name() != "variable")
         return std::nullopt;
-    // Only the axis length may vary, so checking each of its values covers every case
     const auto& len   = dim.sym_expr;
     const auto bounds = dim.get_interval();
-    if(bounds.max - bounds.min > (1u << 16) or not depends_only_on(len, bound))
+    if(not depends_only_on(len, bound))
         return std::nullopt;
 
     std::vector<sym::expr> branches;
@@ -98,19 +200,31 @@ static std::optional<sym::expr> resolve_bound(const sym::expr& bound,
             return std::nullopt;
         branches.push_back(branch);
     }
+    // Only the axis length may vary: check each of its values, or, for a range too large to
+    // enumerate, the lengths where the extent can change
+    const int64_t lo = sym::to<int64_t>(bounds.min);
+    const int64_t hi = sym::to<int64_t>(bounds.max);
+    std::vector<int64_t> lengths;
+    if(hi - lo <= (int64_t{1} << 16))
+    {
+        lengths.resize(hi - lo + 1);
+        std::iota(lengths.begin(), lengths.end(), lo);
+    }
+    else
+    {
+        auto critical = critical_lengths(len, lo, hi, comparisons.front(), branches);
+        if(not critical.has_value())
+            return std::nullopt;
+        lengths = std::move(*critical);
+    }
     std::vector<sym::expr> candidates = {
         sym::min(len, branches[0]), sym::min(len, branches[1]), branches[0], branches[1]};
     auto matches = [&](const sym::expr& candidate) {
-        const int64_t lo = bounds.min;
-        const int64_t hi = bounds.max;
-        for(auto n = lo; n <= hi; ++n)
-        {
+        return std::all_of(lengths.begin(), lengths.end(), [&](int64_t n) {
             std::unordered_map<sym::expr, sym::scalar> vars = {{len, sym::scalar{n}}};
-            if(clipped_bound(sym::to<int64_t>(candidate.eval(vars)), n) !=
-               clipped_bound(sym::to<int64_t>(bound.eval(vars)), n))
-                return false;
-        }
-        return true;
+            return clipped_bound(sym::to<int64_t>(candidate.eval(vars)), n) ==
+                   clipped_bound(sym::to<int64_t>(bound.eval(vars)), n);
+        });
     };
     auto found = std::find_if(candidates.begin(), candidates.end(), matches);
     if(found == candidates.end())

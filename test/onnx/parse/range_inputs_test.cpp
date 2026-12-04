@@ -23,16 +23,25 @@
  */
 
 #include <onnx_test.hpp>
+#include <limits>
 
 TEST_CASE(range_inputs_test)
 {
+    using migraphx::sym::var;
     migraphx::program p;
     auto* mm   = p.get_main_module();
     auto start = mm->add_parameter("start", migraphx::shape{migraphx::shape::float_type, {1}, {0}});
     auto limit = mm->add_parameter("limit", migraphx::shape{migraphx::shape::float_type, {1}, {0}});
     auto delta = mm->add_parameter("delta", migraphx::shape{migraphx::shape::float_type, {1}, {0}});
 
-    mm->add_instruction(migraphx::make_op("dynamic_range"), start, limit, delta);
+    // The limit is an input, so the length is a symbol up to max int
+    const migraphx::shape::dynamic_dimension length{
+        var("main_Range_3", {0, int64_t{std::numeric_limits<int>::max()}})};
+    mm->add_instruction(
+        migraphx::make_op("dynamic_range", {{"output_dim", migraphx::to_value(length)}}),
+        start,
+        limit,
+        delta);
 
     auto prog = optimize_onnx("range_inputs_test.onnx");
 

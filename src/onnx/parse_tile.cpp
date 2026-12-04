@@ -49,15 +49,12 @@ struct parse_tile : op_parser<parse_tile>
         {
             // Repeats read from the shape of a dynamic input can still have fixed values
             const auto symbolic_repeats = args[1]->sym_eval();
-            if(symbolic_repeats.empty())
+            const auto fixed = symbolic_repeats.empty()
+                                   ? std::nullopt
+                                   : sym::fixed_values<std::int64_t>(symbolic_repeats.get());
+            if(not fixed.has_value())
                 MIGRAPHX_THROW("PARSE_TILE: dynamic shape is not supported");
-            for(const auto& r : symbolic_repeats.get().to_vector())
-            {
-                const auto range = r.eval_interval();
-                if(range.min != range.max)
-                    MIGRAPHX_THROW("PARSE_TILE: dynamic shape is not supported");
-                repeats.push_back(sym::to<std::int64_t>(range.min));
-            }
+            repeats = *fixed;
         }
 
         return op::builder::add("tile", *info.mod, args, {{"repeats", repeats}}).at(0);

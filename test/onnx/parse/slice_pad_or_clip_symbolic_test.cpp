@@ -23,12 +23,12 @@
  */
 
 #include <onnx_test.hpp>
+#include <limits>
 
-TEST_CASE(slice_pad_or_clip_symbolic_test)
+// The TF pad_or_clip of an axis of length n: the Slice end resolves to min(n, 100)
+static void check_pad_or_clip(const migraphx::sym::expr& n)
 {
     using migraphx::sym::lit;
-    using migraphx::sym::var;
-    const auto n = var("N", {1, 300});
     const migraphx::shape x_shape{migraphx::shape::float_type, sym_dims({n, lit(91)})};
 
     migraphx::onnx_options options;
@@ -53,4 +53,13 @@ TEST_CASE(slice_pad_or_clip_symbolic_test)
     EXPECT(slice->get_shape() ==
            migraphx::shape{migraphx::shape::float_type,
                            sym_dims({migraphx::sym::min(n, lit(100)), lit(91)})});
+}
+
+TEST_CASE(slice_pad_or_clip_symbolic_test) { check_pad_or_clip(migraphx::sym::var("N", {1, 300})); }
+
+TEST_CASE(slice_pad_or_clip_unbounded_test)
+{
+    // A length up to max int, as a Range whose limit is only known at run time gives, cannot be
+    // enumerated; the end still resolves from the lengths where its extent changes
+    check_pad_or_clip(migraphx::sym::var("N", {1, int64_t{std::numeric_limits<int>::max()}}));
 }

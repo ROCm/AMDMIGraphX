@@ -36,6 +36,7 @@
 #include <migraphx/op/quant_convolution.hpp>
 #include <migraphx/op/dot.hpp>
 #include <migraphx/op/quant_dot.hpp>
+#include <migraphx/op/common.hpp>
 #include <migraphx/op/concat.hpp>
 #include <migraphx/register_op.hpp>
 #include <migraphx/fp8_types.hpp>
@@ -553,6 +554,9 @@ bool compare_literals(instruction_ref ins1, instruction_ref ins2)
     auto y = ins2->eval();
     if(y.empty())
         return false;
+    // For example an fp16 quantize scale and the float scale of a rewritten dequantize
+    if(x.get_shape().type() != y.get_shape().type())
+        return false;
 
     bool diff_shapes_equal_vals = false;
     visit_all(x, y)([&](const auto l1, const auto l2) {
@@ -846,6 +850,67 @@ struct remove_qdq_pairs
     }
 };
 
+// Rewrites the QLinearAveragePool pattern quantizelinear(pooling(dq(q(y, s1, z1), s1, z1)), s, z)
+// to quantizelinear(pooling(dq(q(y, s1, z1), s1/s, z1)), 1, z), as match_find_quantizable_add does
+// for add. Average pooling is not quantized, so remove_qdq_pairs would drop the rounding and the
+// clamping of the pooling input. The clamp matters: a uint8 quantize with zero point 0 is often
+// the model's relu.
+struct match_find_quantizable_pooling
+{
+    auto matcher() const
+    {
+        auto q_in = match::skip(match::make_basic_pred_matcher(&remove_qdq_pairs::is_skip_op))(
+            match::name("quantizelinear").bind("q_in"));
+        auto dq   = match::arg(0)(skip_post_dq_ops(
+            match_find_quantizable_add::dequantizelinear_scale("scale")(match::arg(0)(q_in))
+                .bind("dq")));
+        auto pool = match::name("pooling")(dq).bind("pool");
+        auto out_scale =
+            match::arg(1)(match::skip_broadcasts(match::is_constant().bind("out_scale")));
+        return match::name("quantizelinear")(match::arg(0)(pool), out_scale);
+    }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto q         = r.result;
+        auto pool      = r.instructions["pool"];
+        auto dq        = r.instructions["dq"];
+        auto q_in      = r.instructions["q_in"];
+        auto scale     = r.instructions["scale"];
+        auto out_scale = r.instructions["out_scale"];
+
+        // Only average pooling is linear in its input. Only a pair remove_qdq_pairs would remove
+        // needs the rewrite; a pair already rewritten to scale 1 (two pools in a row) must stay.
+        if(pool->get_operator().to_value().at("mode").to<op::pooling_mode>() !=
+               op::pooling_mode::average or
+           not match_find_quantizable_add::is_int8(dq->inputs().front()->get_shape().type()) or
+           not is_same_scale_zero(dq, q_in) or out_scale->get_shape().elements() != 1 or
+           match_find_quantizable_add::is_unit_scale(out_scale))
+            return;
+
+        // The output scale can be computed after dq, where the folded scale is inserted, so use
+        // its value. Fold in at least float: s1/s can overflow fp16 inputs before the averaging.
+        auto out_lit = out_scale;
+        if(out_scale->name() != "@literal")
+        {
+            out_scale->eval().visit([&](auto v) {
+                out_lit = m.add_literal(
+                    literal{shape{out_scale->get_shape().type()}, v.begin(), v.end()});
+            });
+        }
+        auto type = compute_common_type(scale->get_shape().type(), shape::float_type);
+        auto x    = match_find_quantizable_add::requantize_input(
+            m, dq, scale, out_lit, pool->inputs().front(), type);
+        auto new_pool = m.insert_instruction(q, pool->get_operator(), x);
+        auto one      = m.add_literal(literal{shape{new_pool->get_shape().type()}, {1}});
+        auto inputs   = q->inputs();
+        inputs[0]     = new_pool;
+        inputs[1]     = m.insert_instruction(
+            q, make_op("multibroadcast", {{"out_lens", new_pool->get_shape().lens()}}), one);
+        m.replace_instruction(q, m.insert_instruction(q, q->get_operator(), inputs));
+    }
+};
+
 void remove_zero_point(module& m)
 {
     for(auto ins : iterator_for(m))
@@ -931,6 +996,8 @@ void simplify_qdq::apply(module& m) const
         match::find_matches(m, match_find_quantizable_ops{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_find_quantizable_add{});
+        migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
+        match::find_matches(m, match_find_quantizable_pooling{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         if(use_mx_quant)
         {

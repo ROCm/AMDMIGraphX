@@ -4002,28 +4002,26 @@ TEST_CASE(split_sym_dim_folds_constant_scalar_shape_projection_without_as_shape)
 {
     auto n = var("n", {1, 4}, {2});
     migraphx::program p;
-    auto& m    = *p.get_main_module();
-    auto input = m.add_parameter(
-        "input", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}});
+    auto& m = *p.get_main_module();
+    auto input =
+        m.add_parameter("input", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}});
     auto dims = m.add_instruction(
-        migraphx::make_op(
-            "eval_expr_from_shape",
-            {{"expressions", migraphx::to_value(std::vector<se>{n, lit(81)})}}),
+        migraphx::make_op("eval_expr_from_shape",
+                          {{"expressions", migraphx::to_value(std::vector<se>{n, lit(81)})}}),
         input);
-    auto index = m.add_literal(migraphx::literal{
-        migraphx::shape{migraphx::shape::int64_type, {1}, {0}}, {int64_t{1}}});
-    auto projection =
-        m.add_instruction(migraphx::make_op("gather", {{"axis", 0}}), dims, index);
+    auto index = m.add_literal(
+        migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}, {0}}, {int64_t{1}}});
+    auto projection = m.add_instruction(migraphx::make_op("gather", {{"axis", 0}}), dims, index);
     m.add_return({projection});
 
     run_pass(p);
 
     migraphx::program expected;
     auto& expected_main = *expected.get_main_module();
-    expected_main.add_parameter(
-        "input", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}});
-    auto expected_output = expected_main.add_literal(migraphx::literal{
-        migraphx::shape{migraphx::shape::int64_type, {1}, {0}}, {int64_t{81}}});
+    expected_main.add_parameter("input",
+                                migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}});
+    auto expected_output = expected_main.add_literal(
+        migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {1}, {0}}, {int64_t{81}}});
     expected_main.add_return({expected_output});
 
     EXPECT(matches_expected(p, expected));

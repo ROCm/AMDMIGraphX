@@ -131,7 +131,7 @@ struct analyze_gather : analyzer<analyze_gather>
                 make_op("convert", {{"target_type", indices->get_shape().type()}}), runtime_extent);
         runtime_extent = m.add_instruction(
             make_op("multibroadcast", {{"out_lens", indices->get_shape().lens()}}), runtime_extent);
-        auto normalized          = wrap_negative_indices(m, indices, runtime_extent);
+        auto normalized = wrap_negative_indices(m, indices, runtime_extent);
         return m.add_instruction(source->get_operator(), data, normalized);
     }
 };

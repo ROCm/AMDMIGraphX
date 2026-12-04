@@ -69,6 +69,28 @@ struct parse_slice : op_parser<parse_slice>
         }
     };
 
+    // Whether a value computed from symbolic dims has an element that is not a constant
+    static bool has_symbolic_value(const sym_argument& a)
+    {
+        auto values = a.get().to_vector();
+        return std::any_of(values.begin(), values.end(), [](const sym::expr& e) {
+            return not sym::fixed_value(e).has_value();
+        });
+    }
+
+    // A static input sliced by bounds computed from symbolic dims keeps the symbolic length
+    static bool
+    has_symbolic_bounds(instruction_ref data, instruction_ref starts, instruction_ref ends)
+    {
+        if(data->get_shape().dynamic())
+            return false;
+        const auto starts_value = starts->sym_eval();
+        const auto ends_value   = ends->sym_eval();
+        if(starts_value.empty() or ends_value.empty())
+            return false;
+        return has_symbolic_value(starts_value) or has_symbolic_value(ends_value);
+    }
+
     /**
      * Slice a static or symbolic input by run-time starts and/or ends with dyn_slice. Each run-time
      * bound becomes a symbol bounded by its axis length, so the result has a symbolic shape rather
@@ -162,7 +184,8 @@ struct parse_slice : op_parser<parse_slice>
                           const onnx_parser::node_info& info,
                           const std::vector<instruction_ref>& args) const
     {
-        if(args.size() >= 3 and args[0]->get_shape().symbolic())
+        if(args.size() >= 3 and
+           (args[0]->get_shape().symbolic() or has_symbolic_bounds(args[0], args[1], args[2])))
         {
             const auto starts = args[1]->sym_eval();
             const auto ends   = args[2]->sym_eval();

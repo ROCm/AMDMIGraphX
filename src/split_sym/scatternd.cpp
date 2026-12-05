@@ -124,12 +124,8 @@ normalize_negative_indices(module& m, instruction_ref source, instruction_ref in
             m.add_instruction(make_op("convert", {{"target_type", shape::int64_type}}), indices);
     auto extent = m.add_instruction(
         make_op("eval_expr_from_shape", {{"expressions", to_value(extents)}}), parameters);
-    extent        = m.add_instruction(make_op("multibroadcast", {{"out_lens", lens}}), extent);
-    auto zero     = m.add_literal(literal{shape{shape::int64_type, {1}}, {int64_t{0}}});
-    zero          = m.add_instruction(make_op("multibroadcast", {{"out_lens", lens}}), zero);
-    auto negative = m.add_instruction(make_op("less"), indices, zero);
-    auto wrapped  = m.add_instruction(make_op("add"), indices, extent);
-    return m.add_instruction(make_op("where"), negative, wrapped, indices);
+    extent = m.add_instruction(make_op("multibroadcast", {{"out_lens", lens}}), extent);
+    return wrap_negative_indices(m, indices, extent);
 }
 
 struct analyze_scatternd : analyzer<analyze_scatternd>
@@ -167,11 +163,10 @@ struct analyze_scatternd : analyzer<analyze_scatternd>
         return result;
     }
 
-    static instruction_ref
-    freeze_negative_indices(module& m,
-                            instruction_ref source,
-                            const std::vector<instruction_ref>& args,
-                            const std::unordered_map<sym::expr, std::size_t>&)
+    static instruction_ref freeze_negative_indices(module& m,
+                                                   instruction_ref source,
+                                                   const std::vector<instruction_ref>& args,
+                                                   const freezer_context&)
     {
         assert(args.size() == 3);
         auto indices = normalize_negative_indices(m, source, args.at(1));
@@ -181,7 +176,7 @@ struct analyze_scatternd : analyzer<analyze_scatternd>
     static instruction_ref freeze(module& m,
                                   instruction_ref source,
                                   const std::vector<instruction_ref>& args,
-                                  const std::unordered_map<sym::expr, std::size_t>&)
+                                  const freezer_context&)
     {
         assert(args.size() == 3);
         const auto& index_shape = source->inputs().at(1)->get_shape();

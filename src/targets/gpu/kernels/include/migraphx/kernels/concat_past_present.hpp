@@ -71,7 +71,7 @@ __device__ void update_cache(const Present present,
     const index_int present_buffer_sequence_length = past_buffer_sequence_length;
     const index_int kv_num_heads                   = params.kv_num_heads;
     const bool is_prompt                           = sequence_length != 1;
-    const index_int packed_batch_stride            = kv_num_heads * sequence_length * head_size;
+    const index_int input_head_stride              = params.sequence_length * head_size;
     const index_int kv_input_chunk_length          = sequence_length * head_size;           // L x H
     const index_int present_buff_chunk_length = present_buffer_sequence_length * head_size; // T x H
 
@@ -81,15 +81,17 @@ __device__ void update_cache(const Present present,
     if(i < loop_len)
     {
         const index_int batch_index = i / kv_num_heads;
-        const index_int head_index  = i % kv_num_heads;
-        const index_int past_seqlen =
-            is_prompt ? 0 : static_cast<index_int>(seqlens_k[batch_index]);
-        if(past_seqlen >= past_buffer_sequence_length)
-            return;
+        index_int past_seqlen       = 0;
+        if(not is_prompt)
+        {
+            const auto value = seqlens_k[batch_index];
+            if(value < 0 or value >= past_buffer_sequence_length)
+                return;
+            past_seqlen = static_cast<index_int>(value);
+        }
         const index_int past_chunk_length = is_prompt ? 0 : past_seqlen * head_size;
 
-        auto current =
-            present + packed_batch_stride * batch_index + kv_input_chunk_length * head_index;
+        auto current = present + input_head_stride * i;
 
         concat_state_chunk concat{
             present_buff_chunk_length, past_chunk_length, kv_input_chunk_length, i};
@@ -107,6 +109,10 @@ concat_past_present(Past past, const Present present, SeqLensK seqlens_k, Params
     constexpr index_int vec_head_size = head_size / N;
     auto cache                        = as_vec<N>(past, _c<3>);
     auto current                      = as_vec<N>(present, _c<3>);
+    const bool valid_sequence_length  = params.sequence_length <= params.seqlen_present_kv_cache;
+    MIGRAPHX_ASSERT(valid_sequence_length);
+    if(not valid_sequence_length)
+        return;
     auto elements =
         params.batch_size * params.kv_num_heads * params.sequence_length * vec_head_size;
     ind.global_stride(elements, [&](auto idx) {

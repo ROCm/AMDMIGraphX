@@ -43,6 +43,7 @@ Full documentation for MIGraphX is available at
 * Fixed GPU MLIR fusion of a dot or convolution in a branch of an `if` that reads values of the enclosing module, which failed with `gpu::mlir_op: Mismatched dims` because those inputs were dropped (#5547).
 * Fixed a GPU `Loop` scan output staying all zeros when the loop body returns one of its parameters, a constant or a value of the outer graph as that scan output, for example a `Range` exported as a `Loop` (#5496).
 * Fixed parsing ONNX models whose sibling subgraphs (for example the bodies of two `Loop` nodes) use the same parameter names, which failed with "subgraph ... has parameter name ... existing in parent graph" (#5103).
+* Fixed elementwise ops between two inputs whose dims are different symbols that are equal at run time, such as an attention mask and the key length: the broadcast only covers axes of length 1, and the symbols are unified across a parameter (#5554).
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

@@ -32,6 +32,8 @@
 
 #include "test.hpp"
 
+#include <limits>
+
 static void run_pass(migraphx::module& m)
 {
     migraphx::run_passes(
@@ -789,6 +791,314 @@ TEST_CASE(simplify_symbolic_dimensions_maskrcnn_postprocess)
             nonzero_values);
         auto merged = m2.add_instruction(migraphx::make_op("add"), topk_values, nonzero_values);
         m2.add_return({merged, nms_slice, topk_values, nonzero_slice});
+    }
+    EXPECT(m1 == m2);
+}
+
+// The number of elements of an 8-element x above 0.5: only known at run time, but at most 8
+static migraphx::instruction_ref add_count_above_half(migraphx::module& m)
+{
+    auto x    = m.add_parameter("x", {migraphx::shape::float_type, {8}});
+    auto half = m.add_literal(
+        migraphx::literal{{migraphx::shape::float_type, {8}}, std::vector<float>(8, 0.5f)});
+    auto above = m.add_instruction(migraphx::make_op("greater"), x, half);
+    above      = m.add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::int64_type}}), above);
+    auto count = m.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), above);
+    return m.add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), count);
+}
+
+// A range from `start` by `delta` up to `limit`, whose length is the symbol n up to `bound`
+static migraphx::instruction_ref add_range(migraphx::module& m,
+                                           migraphx::instruction_ref limit,
+                                           migraphx::shape::type_t type,
+                                           double start,
+                                           std::size_t bound,
+                                           double delta = 1)
+{
+    auto first = m.add_literal(migraphx::literal{migraphx::shape{type}, {start}});
+    auto step  = m.add_literal(migraphx::literal{migraphx::shape{type}, {delta}});
+    const migraphx::shape::dynamic_dimension length{
+        migraphx::sym::var("n", {0, static_cast<int64_t>(bound)})};
+    return m.add_instruction(
+        migraphx::make_op("dynamic_range", {{"output_dim", migraphx::to_value(length)}}),
+        first,
+        limit,
+        step);
+}
+
+static const std::size_t unbounded = std::numeric_limits<int>::max();
+
+TEST_CASE(simplify_symbolic_dimensions_range_length_from_count)
+{
+    migraphx::module m1;
+    {
+        auto count = add_count_above_half(m1);
+        m1.add_return({add_range(m1, count, migraphx::shape::int64_type, 0, unbounded)});
+    }
+    run_pass(m1);
+    migraphx::module m2;
+    {
+        auto count = add_count_above_half(m2);
+        m2.add_return({add_range(m2, count, migraphx::shape::int64_type, 0, 8)});
+    }
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_symbolic_dimensions_range_start_above_limit)
+{
+    // The start is above every value the limit can take, so the range is empty
+    migraphx::module m1;
+    {
+        auto count = add_count_above_half(m1);
+        m1.add_return({add_range(m1, count, migraphx::shape::int64_type, 10, unbounded)});
+    }
+    run_pass(m1);
+    migraphx::module m2;
+    {
+        auto count = add_count_above_half(m2);
+        m2.add_return({add_range(m2, count, migraphx::shape::int64_type, 10, 0)});
+    }
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_symbolic_dimensions_range_negative_start)
+{
+    migraphx::module m1;
+    {
+        auto count = add_count_above_half(m1);
+        m1.add_return({add_range(m1, count, migraphx::shape::int64_type, -3, unbounded)});
+    }
+    run_pass(m1);
+    migraphx::module m2;
+    {
+        auto count = add_count_above_half(m2);
+        m2.add_return({add_range(m2, count, migraphx::shape::int64_type, -3, 11)});
+    }
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_symbolic_dimensions_range_delta_not_one)
+{
+    migraphx::module m1;
+    {
+        auto count = add_count_above_half(m1);
+        m1.add_return({add_range(m1, count, migraphx::shape::int64_type, 0, unbounded, 2)});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_symbolic_dimensions_range_without_output_dim)
+{
+    migraphx::module m1;
+    {
+        auto count = add_count_above_half(m1);
+        auto zero =
+            m1.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {0}});
+        auto one =
+            m1.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {1}});
+        m1.add_return({m1.add_instruction(migraphx::make_op("dynamic_range"), zero, count, one)});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_symbolic_dimensions_range_length_from_arith)
+{
+    // max(min((count + 1) * 2 - 1, 20), 3), or 5 when that is 20, cast to float and back: at most
+    // 17
+    migraphx::module m1;
+    {
+        auto count = add_count_above_half(m1);
+        auto one =
+            m1.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {1}});
+        auto two =
+            m1.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {2}});
+        auto three =
+            m1.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {3}});
+        auto five =
+            m1.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {5}});
+        auto twenty =
+            m1.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {20}});
+        auto a    = m1.add_instruction(migraphx::make_op("add"), count, one);
+        auto b    = m1.add_instruction(migraphx::make_op("mul"), a, two);
+        auto c    = m1.add_instruction(migraphx::make_op("sub"), b, one);
+        auto d    = m1.add_instruction(migraphx::make_op("min"), c, twenty);
+        auto e    = m1.add_instruction(migraphx::make_op("max"), d, three);
+        auto cond = m1.add_instruction(migraphx::make_op("less"), e, twenty);
+        auto f    = m1.add_instruction(migraphx::make_op("where"), cond, e, five);
+        f         = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), f);
+        f = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::int64_type}}), f);
+        m1.add_return({add_range(m1, f, migraphx::shape::int64_type, 0, unbounded)});
+    }
+    run_pass(m1);
+    migraphx::module m2;
+    {
+        auto count = add_count_above_half(m2);
+        auto one =
+            m2.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {1}});
+        auto two =
+            m2.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {2}});
+        auto three =
+            m2.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {3}});
+        auto five =
+            m2.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {5}});
+        auto twenty =
+            m2.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {20}});
+        auto a    = m2.add_instruction(migraphx::make_op("add"), count, one);
+        auto b    = m2.add_instruction(migraphx::make_op("mul"), a, two);
+        auto c    = m2.add_instruction(migraphx::make_op("sub"), b, one);
+        auto d    = m2.add_instruction(migraphx::make_op("min"), c, twenty);
+        auto e    = m2.add_instruction(migraphx::make_op("max"), d, three);
+        auto cond = m2.add_instruction(migraphx::make_op("less"), e, twenty);
+        auto f    = m2.add_instruction(migraphx::make_op("where"), cond, e, five);
+        f         = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), f);
+        f = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::int64_type}}), f);
+        m2.add_return({add_range(m2, f, migraphx::shape::int64_type, 0, 17)});
+    }
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_symbolic_dimensions_range_length_unbounded_input)
+{
+    // The limit adds an input without a known range
+    migraphx::module m1;
+    {
+        auto count = add_count_above_half(m1);
+        auto p     = m1.add_parameter("p", migraphx::shape{migraphx::shape::int64_type});
+        auto limit = m1.add_instruction(migraphx::make_op("add"), count, p);
+        m1.add_return({add_range(m1, limit, migraphx::shape::int64_type, 0, unbounded)});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_symbolic_dimensions_range_length_sentinel)
+{
+    // The limit is the count, or INT64_MAX as a no-limit value, cast to int32, which cannot hold
+    // it
+    migraphx::module m1;
+    {
+        auto count = add_count_above_half(m1);
+        auto four =
+            m1.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {4}});
+        auto big   = m1.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type},
+                                                      {std::numeric_limits<int64_t>::max()}});
+        auto cond  = m1.add_instruction(migraphx::make_op("less"), count, four);
+        auto wide  = m1.add_instruction(migraphx::make_op("where"), cond, count, big);
+        auto limit = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::int32_type}}), wide);
+        m1.add_return({add_range(m1, limit, migraphx::shape::int32_type, 0, unbounded)});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_symbolic_dimensions_range_length_wrap)
+{
+    // count - 1 is -1 when nothing is selected, which a uint8 wraps to 255
+    migraphx::module m1;
+    {
+        auto count = add_count_above_half(m1);
+        auto one =
+            m1.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {1}});
+        auto less_one = m1.add_instruction(migraphx::make_op("sub"), count, one);
+        auto narrow   = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::uint8_type}}), less_one);
+        auto limit = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::int64_type}}), narrow);
+        m1.add_return({add_range(m1, limit, migraphx::shape::int64_type, 0, unbounded)});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_symbolic_dimensions_range_length_fraction_start)
+{
+    // Only a whole-number start is bounded
+    migraphx::module m1;
+    {
+        auto count = add_count_above_half(m1);
+        auto limit = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), count);
+        m1.add_return({add_range(m1, limit, migraphx::shape::float_type, -0.5, unbounded)});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_symbolic_dimensions_range_length_in_consumers)
+{
+    // The narrowed length reaches the shapes and attributes computed from it
+    using migraphx::sym::lit;
+    using migraphx::sym::var;
+    migraphx::module m1;
+    {
+        auto count  = add_count_above_half(m1);
+        auto range  = add_range(m1, count, migraphx::shape::int64_type, 0, unbounded);
+        auto column = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), range);
+        const std::vector<migraphx::shape::dynamic_dimension> dims{{var("n", {0, unbounded})},
+                                                                   {lit(3)}};
+        m1.add_return({m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_dyn_dims", migraphx::to_value(dims)}}),
+            column)});
+    }
+    run_pass(m1);
+    migraphx::module m2;
+    {
+        auto count  = add_count_above_half(m2);
+        auto range  = add_range(m2, count, migraphx::shape::int64_type, 0, 8);
+        auto column = m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), range);
+        const std::vector<migraphx::shape::dynamic_dimension> dims{{var("n", {0, 8})}, {lit(3)}};
+        m2.add_return({m2.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_dyn_dims", migraphx::to_value(dims)}}),
+            column)});
+    }
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_symbolic_dimensions_range_length_in_equivalence_set)
+{
+    // A pointwise op makes the length equal to the symbol of a parameter, which stays as it is,
+    // so the length takes that symbol instead of the inferred bound
+    using migraphx::sym::var;
+    const migraphx::shape p_shape{
+        migraphx::shape::int64_type,
+        std::vector<migraphx::shape::dynamic_dimension>{{var("m", {1, 20})}}};
+    migraphx::module m1;
+    {
+        auto p     = m1.add_parameter("p", p_shape);
+        auto count = add_count_above_half(m1);
+        auto range = add_range(m1, count, migraphx::shape::int64_type, 0, unbounded);
+        m1.add_return({m1.add_instruction(migraphx::make_op("add"), p, range)});
+    }
+    run_pass(m1);
+    migraphx::module m2;
+    {
+        auto p     = m2.add_parameter("p", p_shape);
+        auto count = add_count_above_half(m2);
+        auto first =
+            m2.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {0}});
+        auto step =
+            m2.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {1}});
+        const migraphx::shape::dynamic_dimension length{var("m", {1, 20})};
+        auto range = m2.add_instruction(
+            migraphx::make_op("dynamic_range", {{"output_dim", migraphx::to_value(length)}}),
+            first,
+            count,
+            step);
+        m2.add_return({m2.add_instruction(migraphx::make_op("add"), p, range)});
     }
     EXPECT(m1 == m2);
 }

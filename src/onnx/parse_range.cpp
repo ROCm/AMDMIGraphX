@@ -26,6 +26,7 @@
 #include <migraphx/ranges.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/make_op.hpp>
+#include <migraphx/op/dynamic_range.hpp>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -36,7 +37,7 @@ struct parse_range : op_parser<parse_range>
     std::vector<op_desc> operators() const { return {{"Range"}}; }
 
     instruction_ref parse(const op_desc& /*opd*/,
-                          const onnx_parser& /*parser*/,
+                          onnx_parser& parser,
                           onnx_parser::node_info info,
                           std::vector<instruction_ref> args) const
     {
@@ -70,7 +71,12 @@ struct parse_range : op_parser<parse_range>
                     }
                 }
             }
-            return info.add_instruction(make_op("dynamic_range"), args);
+            // A length only known at run time is a new symbol up to the default max_output
+            const shape::dynamic_dimension output_dim{
+                sym::var(parser.symbol_names.allocate(info.name),
+                         {0, static_cast<int64_t>(op::dynamic_range{}.max_output)})};
+            return info.add_instruction(
+                make_op("dynamic_range", {{"output_dim", to_value(output_dim)}}), args);
         }
 
         assert(args[0]->get_shape().elements() == 1 and args[1]->get_shape().elements() == 1 and

@@ -10,8 +10,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -38,6 +36,11 @@ jobs:
     needs: cleanup
     if: github.repository == 'ROCm/AMDMIGraphX'
     runs-on: ubuntu-latest
+    # Only the Pages deployment needs these.
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -56,6 +59,11 @@ jobs:
         with:
           client-id: ${{ vars.GH_APP_MIGRAPHX_BOT_PR_WRITE_CLIENT_ID }}
           private-key: ${{ secrets.GH_APP_MIGRAPHX_BOT_PR_WRITE_PRIVATE_KEY }}
+          # pr-review-status.py only reads: collaborators (metadata), open PRs
+          # with reviews/comments/review requests, and check rollups.
+          permission-pull-requests: read
+          permission-checks: read
+          permission-statuses: read
 
       - name: Generate data.json
         env:

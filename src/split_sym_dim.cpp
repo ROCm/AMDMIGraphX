@@ -751,6 +751,7 @@ std::optional<std::vector<root_spec>> collect_roots(const module& m,
         if(not collected.valid())
             return std::nullopt;
     }
+    std::vector<instruction_ref> outer_values;
     for(const auto& [root, source] : root_sources)
     {
         // A value of the parent module, read by a submodule such as a branch of an if, gives
@@ -758,9 +759,10 @@ std::optional<std::vector<root_spec>> collect_roots(const module& m,
         if(not m.has_instruction(source))
         {
             for(const auto& dimension : source->get_shape().dyn_dims())
-                collected.append(dimension);
+                collected.append_direct(dimension);
             if(not collected.valid())
                 return std::nullopt;
+            outer_values.push_back(source);
             continue;
         }
         if(source->name() == "@param")
@@ -780,12 +782,13 @@ std::optional<std::vector<root_spec>> collect_roots(const module& m,
     auto& root_specs = *collected.specs;
     if(root_specs.empty())
         return std::nullopt;
-    if(not all_of(parameters, [&](auto parameter) {
-           const auto& s = parameter->get_shape();
-           return not s.symbolic() or all_of(s.dyn_dims(), [&](const auto& dimension) {
-               return collected.contains_roots_for(dimension);
-           });
-       }))
+    auto gives_roots = [&](instruction_ref ins) {
+        const auto& s = ins->get_shape();
+        return not s.symbolic() or all_of(s.dyn_dims(), [&](const auto& dimension) {
+            return collected.contains_roots_for(dimension);
+        });
+    };
+    if(not all_of(parameters, gives_roots) or not all_of(outer_values, gives_roots))
         return std::nullopt;
 
     std::vector<root_spec> roots;

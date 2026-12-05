@@ -30,6 +30,7 @@ Full documentation for MIGraphX is available at
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
 * Fixed a GPU `Loop` with more than 10 body outputs aborting with `stoi` while reading the output index from the padded parameter name (`#output_:00010`) (#5536).
 * Fixed ref `convert` to bool narrowing the value like `int8` instead of testing for nonzero (so `0.5` became false and `256` became 127), which also affected casts to bool folded as constants on every target (#5530).
+* Fixed compiling ONNX `MaxPool` and `AveragePool` with `auto_pad` set to `SAME_UPPER` or `SAME_LOWER` for the GPU target when only the batch dimension is dynamic, which failed (for example with "rewrite_pooling: lens() called on a dynamic shape"). The parser now calculates the padding as it does for a static input and for `Conv` (#PR_NUMBER).
 
 ### Optimized
 

@@ -356,13 +356,29 @@ struct direct_conv_traits
     std::size_t taps         = 0;
     // Output positions per compute unit
     std::size_t positions_per_cu = 0;
-    bool nhwc                    = false;
-    bool half                    = false;
-    bool unit_stride             = false;
-    bool dilated                 = false;
+    // Output elements per compute unit
+    std::size_t outputs_per_cu = 0;
+    std::size_t input_bytes    = 0;
+    bool nhwc                  = false;
+    bool half                  = false;
+    bool unit_stride           = false;
+    bool dilated               = false;
     // Copies of a block's lanes the kernel can split the input channels across
     std::size_t lane_copies = 1;
+    // Whether the lanes read the input from global memory instead of a staged halo
+    bool direct_input = false;
 };
+
+// The kernel reads a standard-layout input from global memory on devices whose buffer loads
+// return zero out of range in the format it builds, which gfx12 has, when its 32-bit padding
+// offsets cover the input. Standard fp32 weights are then read from global memory too.
+bool direct_conv_reads_input(const std::string& gfx_name,
+                             const shape& x_shape,
+                             const shape& w_shape)
+{
+    return starts_with(gfx_name, "gfx12") and x_shape.standard() and w_shape.standard() and
+           x_shape.bytes() <= (std::size_t{1} << 30);
+}
 
 // The kernel splits the input channels across 8, 4 or 2 copies of a block's lanes when they
 // divide evenly
@@ -411,6 +427,57 @@ bool direct_conv_beats_fma(const direct_conv_traits& p)
     if(p.nhwc)
         return p.unit_stride or large_filter;
     return p.unit_stride and large_filter;
+}
+
+// Reading the input and standard weights from global memory, the kernel stages nothing and
+// its blocks are one lane vector of output channels, so any number of them fills the device.
+// It then beats MLIR and the fp32 winograd kernel for filters of at least 9 taps at any
+// stride and dilation. Whole programs on gfx1201 with the layout forced channels-first, the
+// conv with a bias + relu between two depthwise convs: 3x3 1.05-2.6x up to 512->512 at
+// 128x128, 3x3 stride 2 1.04-1.9x, 5x5 1.2-6.4x, 7x7 1.9-2.5x, 4x4 stride 2 1.1-1.6x,
+// dilation 2 1.1-2.8x, 5x5 stride 2 1.1-2.5x. The exceptions:
+//   - 3 input channels tie (3->16 3x3 1.02-1.06x, 3->64 7x7 stride 2 0.98x), and outputs
+//     need at least 64 multiply-adds (4->16 3x3 1.08x).
+//   - More than 8 output channels of a filter past 37 taps, whose weights the kernel still
+//     stages, lose over few input channels (8->64 7x7 0.86x, 4->64 0.94x).
+//   - Large inputs: strided filters lose from 33MB (128->128 3x3 stride 2 at 256x256 0.80x,
+//     64->64 at 512x512 0.70x, 64->128 at 800x800 0.47x) and win to 16MB (64->64 at 256x256
+//     1.19x, 256->256 at 128x128 1.04x). Unit strides win to 32MB (128->128 3x3 at 256x256
+//     1.08x, 32->32 at 512x512 1.33x) and tie past it (64->64 at 512x512 1.04x).
+//   - Unit-stride undilated 3x3 filters, most of which the winograd kernel takes, tie or lose
+//     under 128 outputs per compute unit (512->3 at 16x16 0.78x, 256->3 0.89x, 16->16 1.00x,
+//     48->3 at 32x32 1.07x). Other filters win below that (512->3 3x3 stride 2 at 32x32
+//     1.95x, 64->3 5x5 at 8x8 2.4x).
+bool direct_input_beats_fma(const direct_conv_traits& p)
+{
+    if(p.taps < 9 or p.in_channels < 4 or p.in_channels * p.taps < 64)
+        return false;
+    if(p.out_channels > 8 and p.taps > 37)
+        return false;
+    const std::size_t max_input_bytes = std::size_t{1} << (p.unit_stride ? 25 : 24);
+    if(p.input_bytes > max_input_bytes)
+        return false;
+    const bool small_filter = p.taps < 16 and p.unit_stride and not p.dilated;
+    return not small_filter or p.outputs_per_cu >= 128;
+}
+
+// Against WMMA the kernel still stages its weights, and reading the input from global
+// memory wins for undilated filters of at least 25 taps with up to 8 output channels from
+// 512 positions per compute unit over the lane copies (gfx1201 whole programs, forced
+// channels-first, 8 copies at 64x64: 48->3 5x5 1.5x, 64->3 7x7 1.5x, 48->8 5x5 1.3x, 64->6
+// 7x7 1.6x, 16->3 5x5 1.1x; 48->8 5x5 at 512x512 1.5x). 16 output channels win only on
+// small maps (48->16 5x5 at 64x64 1.2x, at 256x256 0.89x) and 32 tie (48->32 5x5 0.99x), as
+// do fewer than 16 input channels (8->3 5x5 0.98x). Fewer positions tie or lose (48->3 5x5
+// at 32x32 1.2x, 47->3 5x5 at 64x64 0.95x), and 3x3 filters lose (48->12 0.88x, 64->64
+// 0.86x). Strides win with up to 4 output channels (48->3 5x5 stride 2 1.3x, 64->4 1.3x)
+// and lose with 8 (64->8 7x7 stride 2 0.85x).
+bool direct_input_beats_wmma(const direct_conv_traits& p)
+{
+    if(p.taps < 25 or p.dilated or p.in_channels < 16)
+        return false;
+    if(p.positions_per_cu < direct_conv_min_positions(p, 512))
+        return false;
+    return p.out_channels <= (p.unit_stride ? 8 : 4);
 }
 
 // Against WMMA only filters of at least 25 taps with at most 4 output channels win, or 6
@@ -502,7 +569,8 @@ bool output_collapses(instruction_ref ins)
 // compute units: alone its speedup levels off around 500 to 1000 positions per compute unit
 // on gfx1201, gfx950 and gfx942. Within a block it splits them across copies of the lanes,
 // which lowers the positions it needs on gfx11 and gfx12; the MFMA devices are not measured
-// with copies.
+// with copies. Where it reads the input from global memory (direct_conv_reads_input) it
+// stages less or nothing and has its own, wider rules.
 // Derived from tools/bench_conv.py --direct compare on gfx1201 and gfx942 and checked for
 // channels-last on gfx1151 and gfx950, which each follow the device with the same matrix
 // instructions; the 160KB of shared memory on gfx950 changes nothing. Speedups are kernel
@@ -510,10 +578,13 @@ bool output_collapses(instruction_ref ins)
 // alone, which can overstate the kernel (gfx942 fp16 16->1 3x3 2.2x alone, 1.2x in the
 // pipeline).
 // 1x1 and 1-D convolutions are mixed or lose, so they stay with the default lowering.
+// With direct_input_only, only the convolutions that win by reading the input from global
+// memory are profitable. Those also beat the winograd kernel, so they are picked ahead of it.
 bool direct_conv_profitable(instruction_ref ins,
                             const value& v,
                             const std::string& gfx_name,
-                            std::size_t compute_units)
+                            std::size_t compute_units,
+                            bool direct_input_only)
 {
     const auto& x_shape = ins->inputs().front()->get_shape();
     if(x_shape.ndim() != 4)
@@ -525,16 +596,29 @@ bool direct_conv_profitable(instruction_ref ins,
     p.in_channels      = w_shape.lens()[1];
     p.taps             = filter_taps(w_shape);
     p.positions_per_cu = ins->get_shape().elements() / p.out_channels / compute_units;
+    p.outputs_per_cu   = ins->get_shape().elements() / compute_units;
+    p.input_bytes      = x_shape.bytes();
     p.nhwc             = x_shape.strides()[1] == 1;
     p.half             = x_shape.type() == shape::half_type;
     p.unit_stride      = all_of(v.at("stride"), is_one);
     p.dilated          = not all_of(v.at("dilation"), is_one);
     p.lane_copies      = direct_conv_lane_copies(p.in_channels);
+    p.direct_input     = direct_conv_reads_input(gfx_name, x_shape, w_shape);
     if(p.taps == 1)
         return false;
     if(output_collapses(ins))
         return false;
-    switch(get_conv_matrix_instruction(gfx_name, x_shape.type()))
+    auto matrix_instruction = get_conv_matrix_instruction(gfx_name, x_shape.type());
+    if(p.direct_input)
+    {
+        if(matrix_instruction == conv_matrix_instruction::none and direct_input_beats_fma(p))
+            return true;
+        if(matrix_instruction == conv_matrix_instruction::wmma and direct_input_beats_wmma(p))
+            return true;
+    }
+    if(direct_input_only)
+        return false;
+    switch(matrix_instruction)
     {
     case conv_matrix_instruction::none: return direct_conv_beats_fma(p);
     case conv_matrix_instruction::wmma: return direct_conv_beats_wmma(p);
@@ -543,12 +627,22 @@ bool direct_conv_profitable(instruction_ref ins,
     return false;
 }
 
+// Which convolutions find_direct_convolution offloads
+enum class direct_conv_mode
+{
+    // Every convolution the kernel supports
+    forced,
+    // Those that win by reading the input from global memory
+    direct_input,
+    // Those the heuristic picks
+    heuristic
+};
+
 struct find_direct_convolution
 {
     // Shared memory one thread block may use
     std::size_t max_lds_bytes = 0;
-    // Offload every supported convolution, skipping the profitability heuristic
-    bool force = false;
+    direct_conv_mode mode     = direct_conv_mode::heuristic;
     std::string gfx_name;
     // Compute units the kernel has to fill, at least 1
     std::size_t compute_units = 1;
@@ -568,7 +662,9 @@ struct find_direct_convolution
            max_lds_bytes)
             return;
         auto v = ins->get_operator().to_value();
-        if(not force and not direct_conv_profitable(ins, v, gfx_name, compute_units))
+        if(mode != direct_conv_mode::forced and
+           not direct_conv_profitable(
+               ins, v, gfx_name, compute_units, mode == direct_conv_mode::direct_input))
             return;
         m.replace_instruction(ins,
                               direct_conv{v.at("padding").to_vector<std::size_t>(),
@@ -1149,7 +1245,7 @@ struct find_winograd_f23
     }
 };
 
-void find_direct_convolutions(module_pass_manager& mpm, const context& ctx, bool force)
+void find_direct_convolutions(module_pass_manager& mpm, const context& ctx, direct_conv_mode mode)
 {
     const auto& device = ctx.get_current_device();
     // Wave32 devices report workgroup processors, which are two compute units each
@@ -1157,7 +1253,7 @@ void find_direct_convolutions(module_pass_manager& mpm, const context& ctx, bool
     match::find_matches(
         mpm.get_module(),
         find_direct_convolution{.max_lds_bytes = device.get_max_shared_memory_per_block(),
-                                .force         = force,
+                                .mode          = mode,
                                 .gfx_name      = device.get_gfx_name(),
                                 .compute_units = std::max<std::size_t>(compute_units, 1)});
 }
@@ -1198,20 +1294,24 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
                 .max_lds_bytes = ctx->get_current_device().get_max_shared_memory_per_block()});
     // The direct kernel's heuristics are measured on gfx12 and gfx94x; other devices run it
     // only when forced on. A forced kernel takes every convolution it supports ahead of
-    // winograd, otherwise winograd keeps the 3x3 convolutions its heuristic picks, which the
-    // direct kernel only ties.
+    // winograd. Otherwise only the convolutions it reads from global memory go ahead of
+    // winograd, which it beats there; winograd then keeps the 3x3 convolutions its heuristic
+    // picks, which the staged kernel only ties.
     const bool direct_conv_enabled = ctx != nullptr and not disable_direct_conv and
                                      (enable_direct_conv or starts_with(device_name, "gfx12") or
                                       starts_with(device_name, "gfx94"));
-    if(direct_conv_enabled and enable_direct_conv)
-        find_direct_convolutions(mpm, *ctx, true);
+    if(direct_conv_enabled)
+        find_direct_convolutions(mpm,
+                                 *ctx,
+                                 enable_direct_conv ? direct_conv_mode::forced
+                                                    : direct_conv_mode::direct_input);
     if(supports_winograd)
     {
         match::find_matches(mpm.get_module(), find_winograd_f23{});
         mpm.run_pass(dead_code_elimination{});
     }
     if(direct_conv_enabled and not enable_direct_conv)
-        find_direct_convolutions(mpm, *ctx, false);
+        find_direct_convolutions(mpm, *ctx, direct_conv_mode::heuristic);
     if(enabled(MIGRAPHX_DISABLE_MLIR{}))
     {
         inline_group_sub_module(mpm);

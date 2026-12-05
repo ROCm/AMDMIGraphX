@@ -392,10 +392,11 @@ TEST_CASE(direct_conv_heuristic_wave32_few_outputs)
         gfx1201(), nhwc(f16, {1, 32, 512, 512}), nhwc(f16, {6, 32, 7, 7}), {{"padding", {3, 3}}}));
 }
 
-// The GEMM-based kernels keep many output channels, small outputs, convs with little work
-// per output, channels-first 3x3 filters and strides, channels-last 3x3 strides, 1x1
-// filters, 1-D convolutions, and fp16 filters under 25 taps, with a stride, or with 8
-// output channels. MFMA devices leave all of these too.
+// The GEMM-based kernels keep channels-last convs with many output channels, small outputs,
+// convs with little work per output, channels-first 3x3 filters with few outputs or 3 input
+// channels, channels-last 3x3 strides, 1x1 filters, 1-D convolutions, and fp16 filters
+// under 25 taps, with a stride and 8 output channels, or with few positions. MFMA devices
+// leave all of these too.
 TEST_CASE(direct_conv_heuristic_default_lowering)
 {
     auto offloads =
@@ -410,9 +411,11 @@ TEST_CASE(direct_conv_heuristic_default_lowering)
         nhwc(f32, {1, 96, 128, 128}), nhwc(f32, {3, 96, 3, 3}), {{"padding", {1, 1}}}));
     EXPECT(not offloads(
         nhwc(f32, {1, 16, 512, 512}), nhwc(f32, {1, 16, 1, 1}), {{"padding", {0, 0}}}));
-    EXPECT(not offloads({f32, {1, 48, 256, 256}}, {f32, {3, 48, 3, 3}}, {{"padding", {1, 1}}}));
+    EXPECT(not offloads({f32, {1, 48, 32, 32}}, {f32, {3, 48, 3, 3}}, {{"padding", {1, 1}}}));
     EXPECT(not offloads(
         {f32, {1, 48, 512, 512}}, {f32, {3, 48, 5, 5}}, {{"padding", {2, 2}}, {"stride", {2, 2}}}));
+    EXPECT(not offloads(
+        {f32, {1, 3, 448, 448}}, {f32, {64, 3, 7, 7}}, {{"padding", {3, 3}}, {"stride", {2, 2}}}));
     EXPECT(not offloads(nhwc(f32, {1, 64, 640, 640}),
                         nhwc(f32, {3, 64, 3, 3}),
                         {{"padding", {1, 1}}, {"stride", {2, 2}}}));
@@ -425,52 +428,183 @@ TEST_CASE(direct_conv_heuristic_default_lowering)
     EXPECT(not offloads(
         nhwc(f16, {1, 48, 256, 256}), nhwc(f16, {3, 48, 3, 3}), {{"padding", {1, 1}}}));
     EXPECT(not offloads(
-        {f16, {1, 48, 512, 512}}, {f16, {3, 48, 5, 5}}, {{"padding", {2, 2}}, {"stride", {2, 2}}}));
+        {f16, {1, 64, 128, 128}}, {f16, {8, 64, 7, 7}}, {{"padding", {3, 3}}, {"stride", {2, 2}}}));
     EXPECT(not offloads(
         nhwc(f16, {1, 48, 512, 512}), nhwc(f16, {8, 48, 5, 5}), {{"padding", {2, 2}}}));
     EXPECT(not offloads(
         nhwc(f16, {1, 32, 512, 512}), nhwc(f16, {8, 32, 7, 7}), {{"padding", {3, 3}}}));
-    EXPECT(not offloads({f16, {1, 48, 64, 64}}, {f16, {3, 48, 5, 5}}, {{"padding", {2, 2}}}));
+    EXPECT(not offloads({f16, {1, 48, 32, 32}}, {f16, {3, 48, 5, 5}}, {{"padding", {2, 2}}}));
 }
 
 // Input channels that divide into 8, 4 or 2 lane copies need that many fewer output
-// positions: fp32 filters of at least 16 taps channels-last or 25 channels-first, and fp16
-// channels-first filters with up to 4 output channels
+// positions for channels-last fp32 filters of at least 16 taps, whose halo the kernel stages
 TEST_CASE(direct_conv_heuristic_lane_copies)
 {
     auto f32 = migraphx::shape::float_type;
     EXPECT(offloads_direct_conv(
-        gfx1201(), {f32, {1, 48, 64, 64}}, {f32, {3, 48, 5, 5}}, {{"padding", {2, 2}}}));
+        gfx1201(), nhwc(f32, {1, 48, 64, 64}), nhwc(f32, {3, 48, 5, 5}), {{"padding", {2, 2}}}));
     EXPECT(offloads_direct_conv(gfx1201(),
                                 nhwc(f32, {1, 24, 128, 128}),
                                 nhwc(f32, {8, 24, 4, 4}),
                                 {{"padding", {1, 1}}, {"stride", {2, 2}}}));
     EXPECT(offloads_direct_conv(
-        gfx1201(), {f32, {1, 12, 96, 96}}, {f32, {3, 12, 5, 5}}, {{"padding", {2, 2}}}));
+        gfx1201(), nhwc(f32, {1, 12, 96, 96}), nhwc(f32, {3, 12, 5, 5}), {{"padding", {2, 2}}}));
     EXPECT(not offloads_direct_conv(
-        gfx1201(), {f32, {1, 12, 64, 64}}, {f32, {3, 12, 5, 5}}, {{"padding", {2, 2}}}));
+        gfx1201(), nhwc(f32, {1, 12, 64, 64}), nhwc(f32, {3, 12, 5, 5}), {{"padding", {2, 2}}}));
     EXPECT(offloads_direct_conv(
-        gfx1201(), {f32, {1, 10, 128, 128}}, {f32, {3, 10, 5, 5}}, {{"padding", {2, 2}}}));
+        gfx1201(), nhwc(f32, {1, 10, 128, 128}), nhwc(f32, {3, 10, 5, 5}), {{"padding", {2, 2}}}));
     EXPECT(not offloads_direct_conv(
-        gfx1201(), {f32, {1, 10, 96, 96}}, {f32, {3, 10, 5, 5}}, {{"padding", {2, 2}}}));
+        gfx1201(), nhwc(f32, {1, 10, 96, 96}), nhwc(f32, {3, 10, 5, 5}), {{"padding", {2, 2}}}));
     // 47 input channels have no lane copies
     EXPECT(not offloads_direct_conv(
-        gfx1201(), {f32, {1, 47, 128, 128}}, {f32, {3, 47, 5, 5}}, {{"padding", {2, 2}}}));
+        gfx1201(), nhwc(f32, {1, 47, 128, 128}), nhwc(f32, {3, 47, 5, 5}), {{"padding", {2, 2}}}));
     EXPECT(not offloads_direct_conv(
         gfx1201(), nhwc(f32, {1, 48, 128, 128}), nhwc(f32, {12, 48, 3, 3}), {{"padding", {1, 1}}}));
     EXPECT(not offloads_direct_conv(gfx1201(),
-                                    {f32, {1, 48, 128, 128}},
-                                    {f32, {3, 48, 5, 5}},
+                                    nhwc(f32, {1, 48, 128, 128}),
+                                    nhwc(f32, {3, 48, 5, 5}),
                                     {{"padding", {4, 4}}, {"dilation", {2, 2}}}));
     auto f16 = migraphx::shape::half_type;
-    EXPECT(offloads_direct_conv(
-        gfx1201(), {f16, {1, 48, 128, 128}}, {f16, {3, 48, 5, 5}}, {{"padding", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), nhwc(f16, {1, 48, 128, 128}), nhwc(f16, {3, 48, 5, 5}), {{"padding", {2, 2}}}));
+    // Channels-first fp16 over fewer than 16 input channels keeps the staged kernel's
+    // positions: 2048 per compute unit over the 4 lane copies of 12 input channels
     EXPECT(offloads_direct_conv(
         gfx1201(), {f16, {1, 12, 192, 192}}, {f16, {3, 12, 5, 5}}, {{"padding", {2, 2}}}));
     EXPECT(not offloads_direct_conv(
-        gfx1201(), nhwc(f16, {1, 48, 128, 128}), nhwc(f16, {3, 48, 5, 5}), {{"padding", {2, 2}}}));
+        gfx1201(), {f16, {1, 12, 128, 128}}, {f16, {3, 12, 5, 5}}, {{"padding", {2, 2}}}));
+}
+
+// Without a matrix instruction the kernel takes channels-first convolutions it reads from
+// global memory with any number of output channels, at any stride and dilation, up to an
+// input size. Unit-stride undilated 3x3 filters need 128 outputs per compute unit, and every
+// filter more than 3 input channels and 64 multiply-adds per output.
+TEST_CASE(direct_conv_heuristic_direct_input)
+{
+    auto f32 = migraphx::shape::float_type;
+    EXPECT(offloads_direct_conv(
+        gfx1201(), {f32, {1, 64, 64, 64}}, {f32, {64, 64, 3, 3}}, {{"padding", {1, 1}}}));
+    EXPECT(offloads_direct_conv(gfx1201(),
+                                {f32, {1, 128, 64, 64}},
+                                {f32, {128, 128, 3, 3}},
+                                {{"padding", {1, 1}}, {"stride", {2, 2}}}));
+    EXPECT(offloads_direct_conv(
+        gfx1201(), {f32, {1, 48, 256, 256}}, {f32, {3, 48, 3, 3}}, {{"padding", {1, 1}}}));
+    EXPECT(offloads_direct_conv(gfx1201(),
+                                {f32, {1, 48, 256, 256}},
+                                {f32, {3, 48, 5, 5}},
+                                {{"padding", {2, 2}}, {"stride", {2, 2}}}));
+    // A strided input may take up to 16MB and a unit-stride one 32MB
+    EXPECT(offloads_direct_conv(gfx1201(),
+                                {f32, {1, 64, 256, 256}},
+                                {f32, {64, 64, 3, 3}},
+                                {{"padding", {1, 1}}, {"stride", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(gfx1201(),
+                                    {f32, {1, 128, 256, 256}},
+                                    {f32, {128, 128, 3, 3}},
+                                    {{"padding", {1, 1}}, {"stride", {2, 2}}}));
+    EXPECT(offloads_direct_conv(
+        gfx1201(), {f32, {1, 32, 512, 512}}, {f32, {32, 32, 3, 3}}, {{"padding", {1, 1}}}));
     EXPECT(not offloads_direct_conv(
+        gfx1201(), {f32, {1, 64, 512, 512}}, {f32, {64, 64, 3, 3}}, {{"padding", {1, 1}}}));
+    // The kernel still stages the weights of 64 output channels of a 7x7 filter
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), {f32, {1, 8, 256, 256}}, {f32, {64, 8, 7, 7}}, {{"padding", {3, 3}}}));
+    EXPECT(offloads_direct_conv(
+        gfx1201(), {f32, {1, 12, 64, 64}}, {f32, {3, 12, 5, 5}}, {{"padding", {2, 2}}}));
+    EXPECT(offloads_direct_conv(
+        gfx1201(), {f32, {1, 47, 128, 128}}, {f32, {3, 47, 5, 5}}, {{"padding", {2, 2}}}));
+    EXPECT(offloads_direct_conv(gfx1201(),
+                                {f32, {1, 48, 128, 128}},
+                                {f32, {3, 48, 5, 5}},
+                                {{"padding", {4, 4}}, {"dilation", {2, 2}}}));
+    // 8 output channels at 32x32 are 128 outputs per compute unit
+    EXPECT(offloads_direct_conv(
+        gfx1201(), {f32, {1, 16, 32, 32}}, {f32, {8, 16, 3, 3}}, {{"padding", {1, 1}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), {f32, {1, 16, 16, 16}}, {f32, {16, 16, 3, 3}}, {{"padding", {1, 1}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), {f32, {1, 512, 16, 16}}, {f32, {3, 512, 3, 3}}, {{"padding", {1, 1}}}));
+    EXPECT(offloads_direct_conv(gfx1201(),
+                                {f32, {1, 512, 32, 32}},
+                                {f32, {3, 512, 3, 3}},
+                                {{"padding", {1, 1}}, {"stride", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), {f32, {1, 3, 256, 256}}, {f32, {16, 3, 3, 3}}, {{"padding", {1, 1}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), {f32, {1, 4, 256, 256}}, {f32, {16, 4, 3, 3}}, {{"padding", {1, 1}}}));
+    // MFMA devices have no buffer loads in the format the kernel builds
+    EXPECT(not offloads_direct_conv(
+        gfx942(), {f32, {1, 64, 64, 64}}, {f32, {64, 64, 3, 3}}, {{"padding", {1, 1}}}));
+}
+
+// With WMMA the kernel takes channels-first undilated filters of at least 25 taps over at
+// least 16 input channels that it reads from global memory, with up to 8 output channels,
+// or 4 with a stride, from 512 positions per compute unit over the lane copies
+TEST_CASE(direct_conv_heuristic_direct_input_half)
+{
+    auto f16 = migraphx::shape::half_type;
+    EXPECT(offloads_direct_conv(
+        gfx1201(), {f16, {1, 48, 64, 64}}, {f16, {3, 48, 5, 5}}, {{"padding", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), {f16, {1, 48, 32, 32}}, {f16, {3, 48, 5, 5}}, {{"padding", {2, 2}}}));
+    EXPECT(offloads_direct_conv(
         gfx1201(), {f16, {1, 64, 128, 128}}, {f16, {6, 64, 7, 7}}, {{"padding", {3, 3}}}));
+    EXPECT(offloads_direct_conv(
+        gfx1201(), {f16, {1, 48, 64, 64}}, {f16, {8, 48, 5, 5}}, {{"padding", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), {f16, {1, 48, 256, 256}}, {f16, {16, 48, 5, 5}}, {{"padding", {2, 2}}}));
+    EXPECT(offloads_direct_conv(
+        gfx1201(), {f16, {1, 16, 64, 64}}, {f16, {3, 16, 5, 5}}, {{"padding", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), {f16, {1, 8, 64, 64}}, {f16, {3, 8, 5, 5}}, {{"padding", {2, 2}}}));
+    // 47 input channels have no lane copies
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), {f16, {1, 47, 64, 64}}, {f16, {3, 47, 5, 5}}, {{"padding", {2, 2}}}));
+    EXPECT(offloads_direct_conv(gfx1201(),
+                                {f16, {1, 48, 512, 512}},
+                                {f16, {3, 48, 5, 5}},
+                                {{"padding", {2, 2}}, {"stride", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), {f16, {1, 64, 64, 64}}, {f16, {64, 64, 3, 3}}, {{"padding", {1, 1}}}));
+    // Dilated filters keep the positions the staged kernel needs
+    EXPECT(offloads_direct_conv(gfx1201(),
+                                {f16, {1, 48, 512, 512}},
+                                {f16, {3, 48, 5, 5}},
+                                {{"padding", {4, 4}}, {"dilation", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(gfx1201(),
+                                    {f16, {1, 48, 128, 128}},
+                                    {f16, {3, 48, 5, 5}},
+                                    {{"padding", {4, 4}}, {"dilation", {2, 2}}}));
+}
+
+// A channels-first 3x3 convolution the kernel reads from global memory is picked ahead of
+// the winograd kernel, which would take it otherwise
+TEST_CASE(direct_conv_ahead_of_winograd)
+{
+    migraphx::gpu::context ctx{gfx1201()};
+    migraphx::shape xs{migraphx::shape::float_type, {1, 64, 64, 64}};
+    migraphx::shape ws{migraphx::shape::float_type, {64, 64, 3, 3}};
+    migraphx::value attrs = {{"padding", {1, 1, 1, 1}}, {"stride", {1, 1}}, {"dilation", {1, 1}}};
+    // The winograd kernel only takes constant weights
+    migraphx::module m1;
+    {
+        auto x    = m1.add_parameter("x", xs);
+        auto w    = m1.add_literal(migraphx::generate_literal(ws, 1));
+        auto conv = m1.add_instruction(migraphx::make_op("convolution", attrs), x, w);
+        m1.add_return({conv});
+    }
+    migraphx::run_passes(
+        m1, {migraphx::gpu::prefuse_ops{.ctx = &ctx}, migraphx::dead_code_elimination{}});
+
+    migraphx::module m2;
+    {
+        auto x    = m2.add_parameter("x", xs);
+        auto w    = m2.add_literal(migraphx::generate_literal(ws, 1));
+        auto conv = m2.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w);
+        m2.add_return({conv});
+    }
+    EXPECT(m1 == m2);
 }
 
 // With MFMA: fp32 with up to 3 output channels, or 6 for 7x7 filters; channels-first fp32
@@ -544,6 +678,12 @@ TEST_CASE(direct_conv_heuristic_compute_units)
     EXPECT(not offloads_direct_conv(gfx1201(), x32, w32, {{"padding", {3, 3}}}));
     EXPECT(
         offloads_direct_conv({.arch = "gfx1201", .num_cu = 20}, x32, w32, {{"padding", {3, 3}}}));
+
+    migraphx::shape xd{f32, {1, 16, 32, 32}};
+    migraphx::shape wd{f32, {8, 16, 3, 3}};
+    EXPECT(offloads_direct_conv(gfx1201(), xd, wd, {{"padding", {1, 1}}}));
+    EXPECT(
+        not offloads_direct_conv({.arch = "gfx1201", .num_cu = 64}, xd, wd, {{"padding", {1, 1}}}));
 
     auto f16 = migraphx::shape::half_type;
     auto x16 = nhwc(f16, {1, 16, 480, 480});

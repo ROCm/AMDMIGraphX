@@ -2640,7 +2640,7 @@ struct block_frame
         {
             for(auto output : ins->outputs())
                 if(output->name() == "get_tuple_elem" and not graph.is_planned(output))
-                    collect_body(output, graph, plans, planned_instructions, body_instructions);
+                    collect_body(m, output, graph, plans, planned_instructions, body_instructions);
         }
     }
 

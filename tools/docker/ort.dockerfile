@@ -1,6 +1,6 @@
 FROM ubuntu:24.04
 
-ARG ROCM_VERSION=10.1
+ARG ROCM_VERSION=10.2
 ARG GPU_ARCH=""
 
 ENV PIP_BREAK_SYSTEM_PACKAGES=1
@@ -13,7 +13,8 @@ RUN apt-get update && apt-get install -y software-properties-common gnupg2 --no-
 # Add rocm repository
 RUN sh -c 'echo deb [arch=amd64 signed-by=/etc/apt/keyrings/amdrocm.gpg] https://stable.repo.amd.com/rocm/core/packages/ubuntu2404 stable main > /etc/apt/sources.list.d/rocm.list'
 
-ARG ONNXRUNTIME_REPO=https://github.com/microsoft/onnxruntime
+# Temporary: github.com/microsoft/onnxruntime is unavailable (404). Revert once it is public again.
+ARG ONNXRUNTIME_REPO=https://github.com/ROCm/onnxruntime
 ARG ONNXRUNTIME_BRANCH=main
 
 WORKDIR /

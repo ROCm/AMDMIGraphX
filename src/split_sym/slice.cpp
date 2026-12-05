@@ -25,6 +25,7 @@
 #include <migraphx/make_op.hpp>
 #include <migraphx/value.hpp>
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 namespace migraphx {
@@ -32,34 +33,49 @@ inline namespace MIGRAPHX_INLINE_NS {
 namespace split_sym {
 namespace {
 
+std::optional<std::vector<sym::expr>> find_slice_expressions(instruction_ref ins,
+                                                             const value& attributes,
+                                                             std::size_t input_index,
+                                                             const std::string& name)
+{
+    if(attributes.contains(name))
+        return from_value<std::vector<sym::expr>>(attributes.at(name));
+    auto value = ins->inputs().at(input_index)->sym_eval();
+    if(value.empty())
+        return std::nullopt;
+    return value.get().to_vector();
+}
+
+bool is_shape_metadata_source(instruction_ref ins)
+{
+    if(ins->name() == "@literal")
+        return true;
+    if(ins->name() != "eval_expr_from_shape")
+        return false;
+    return all_of(ins->inputs(), [](instruction_ref input) { return input->name() == "@param"; });
+}
+
 struct dyn_slice_bounds
 {
     std::vector<sym::expr> starts;
     std::vector<sym::expr> ends;
 };
 
-// The symbolic value of a bound input, or the attribute when the input has none
-std::vector<sym::expr> slice_bounds(instruction_ref input, const value& attribute)
-{
-    auto bounds = input->sym_eval();
-    if(bounds.empty())
-        return from_value<std::vector<sym::expr>>(attribute);
-    return bounds.get().to_vector();
-}
-
 // Prefix bounds remain valid when inputs are padded to a larger specialization target.
-std::optional<dyn_slice_bounds> prefix_stable_dyn_slice_bounds(instruction_ref ins)
+std::optional<dyn_slice_bounds> prefix_stable_dyn_slice_bounds(instruction_ref ins,
+                                                               const value& attributes)
 {
     const auto& inputs = ins->inputs();
     if(inputs.size() != 3)
         return std::nullopt;
-    auto attributes = ins->get_operator().to_value();
     if(not attributes.contains("axes"))
         return std::nullopt;
-    auto axes   = attributes.at("axes").to_vector<int64_t>();
-    auto starts = slice_bounds(inputs.at(1), attributes.at("starts"));
-    auto ends   = slice_bounds(inputs.at(2), attributes.at("ends"));
-    if(axes.size() != starts.size() or axes.size() != ends.size())
+    auto starts = find_slice_expressions(ins, attributes, 1, "starts");
+    auto ends   = find_slice_expressions(ins, attributes, 2, "ends");
+    if(not starts.has_value() or not ends.has_value())
+        return std::nullopt;
+    auto axes = attributes.at("axes").to_vector<int64_t>();
+    if(axes.size() != starts->size() or axes.size() != ends->size())
         return std::nullopt;
 
     const auto& input = inputs.front()->get_shape();
@@ -68,11 +84,11 @@ std::optional<dyn_slice_bounds> prefix_stable_dyn_slice_bounds(instruction_ref i
     for(std::size_t i = 0; i < axes.size(); ++i)
     {
         auto axis         = normalize_axis(axes.at(i), input.ndim());
-        const auto& start = starts.at(i);
+        const auto& start = starts->at(i);
         if(not axis.has_value() or not sym::find_variables(start).empty() or
            sym::strict_less(start, zero).value_or(false))
             return std::nullopt;
-        const auto& end       = ends.at(i);
+        const auto& end       = ends->at(i);
         const auto& input_end = input_dims.at(*axis).sym_expr;
         if(sym::strict_less(end, zero).value_or(false))
             return std::nullopt;
@@ -83,11 +99,12 @@ std::optional<dyn_slice_bounds> prefix_stable_dyn_slice_bounds(instruction_ref i
                 return std::nullopt;
         }
     }
-    return dyn_slice_bounds{std::move(starts), std::move(ends)};
+    return dyn_slice_bounds{std::move(*starts), std::move(*ends)};
 }
 
-std::vector<int64_t> evaluate_slice_bounds(const std::vector<sym::expr>& expressions,
-                                           const std::unordered_map<sym::expr, std::size_t>& values)
+std::vector<int64_t>
+evaluate_slice_expressions(const std::vector<sym::expr>& expressions,
+                           const std::unordered_map<sym::expr, std::size_t>& values)
 {
     std::vector<int64_t> result(expressions.size());
     std::transform(expressions.begin(), expressions.end(), result.begin(), [&](const auto& e) {
@@ -124,23 +141,26 @@ struct analyze_slice : analyzer<analyze_slice>
             return result;
         }
 
-        auto bounds = prefix_stable_dyn_slice_bounds(ins);
+        auto attributes = op.to_value();
+        auto bounds     = prefix_stable_dyn_slice_bounds(ins, attributes);
         if(not bounds.has_value())
             return symbolic_op_info{ins};
-        auto result                    = analyze_axes(ins);
+        const auto& args = ins->inputs();
+        bool has_shape_metadata =
+            is_shape_metadata_source(args.at(1)) and is_shape_metadata_source(args.at(2));
+        auto result = has_shape_metadata ? analyze_axes(ins, {1, 2}) : analyze_axes(ins);
         result.force_static_parameters = true;
-        result.freezer = [bounds = std::move(*bounds)](
-                             module& m,
-                             instruction_ref source,
-                             const std::vector<instruction_ref>& args,
-                             const std::unordered_map<sym::expr, std::size_t>& values) {
-            assert(args.size() == 3);
-            auto attributes = source->get_operator().to_value();
+        result.freezer                 = [bounds = std::move(*bounds),
+                                          attributes](module& m,
+                                                      instruction_ref /* source */,
+                                                      const std::vector<instruction_ref>& args,
+                                                      const freezer_context& context) {
+            assert(args.size() == 1 or args.size() == 3);
             return m.add_instruction(
                 make_op("slice",
                         {{"axes", attributes.at("axes")},
-                         {"starts", evaluate_slice_bounds(bounds.starts, values)},
-                         {"ends", evaluate_slice_bounds(bounds.ends, values)}}),
+                         {"starts", evaluate_slice_expressions(bounds.starts, *context.values)},
+                         {"ends", evaluate_slice_expressions(bounds.ends, *context.values)}}),
                 args.front());
         };
         return result;

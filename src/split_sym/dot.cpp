@@ -61,7 +61,7 @@ struct analyze_dot : analyzer<analyze_dot>
     static instruction_ref freeze(module& m,
                                   instruction_ref source,
                                   const std::vector<instruction_ref>& args,
-                                  const std::unordered_map<sym::expr, std::size_t>&)
+                                  const freezer_context&)
     {
         std::vector<instruction_ref> padded_args;
         std::transform(args.begin(), args.end(), std::back_inserter(padded_args), [&](auto arg) {

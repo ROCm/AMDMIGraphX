@@ -64,6 +64,7 @@ TEST_CASE(expand_dyn_input_dyn_output_test)
     mm->add_return({ret});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes   = false;
     options.default_dyn_dim_value = {3, 8};
     auto prog                     = read_onnx("expand_dyn_input_dyn_output_test.onnx", options);
     EXPECT(p == prog);

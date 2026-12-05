@@ -33,6 +33,7 @@
 #include <migraphx/verify.hpp>
 #include <migraphx/gpu/compiler.hpp>
 #include <migraphx/gpu/context.hpp>
+#include <migraphx/gpu/device_name.hpp>
 #include <migraphx/gpu/hip.hpp>
 #include <migraphx/gpu/prefuse_ops.hpp>
 #include <test.hpp>
@@ -48,10 +49,11 @@ enum class post_op
     residual_add
 };
 
-static bool is_gfx12()
+// prefuse_ops enables conv3x3s2 on the same devices as Winograd
+static bool supports_conv3x3s2()
 {
     auto ctx = migraphx::gpu::context{};
-    return migraphx::starts_with(ctx.get_current_device().get_gfx_name(), "gfx12");
+    return migraphx::gpu::gfx_supports_winograd(ctx.get_current_device().get_gfx_name());
 }
 
 static migraphx::program make_program(const lens_t& x_lens,
@@ -128,7 +130,7 @@ static bool check(const migraphx::program& p)
 // a single output pixel, and tall/narrow and wide/short planes.
 TEST_CASE(conv3x3s2_fp32_shapes)
 {
-    if(not is_gfx12())
+    if(not supports_conv3x3s2())
         return;
     const std::vector<std::pair<lens_t, std::size_t>> cases = {{{1, 24, 30, 22}, 20},
                                                                {{2, 8, 16, 16}, 16},
@@ -146,7 +148,7 @@ TEST_CASE(conv3x3s2_fp32_shapes)
 
 TEST_CASE(conv3x3s2_fp32_fused_post_ops)
 {
-    if(not is_gfx12())
+    if(not supports_conv3x3s2())
         return;
     for(auto post : {post_op::none, post_op::bias_relu, post_op::residual_add})
     {
@@ -167,7 +169,7 @@ static bool rewritten(migraphx::program p)
 // Convolutions outside the kernel's contract keep the default path.
 TEST_CASE(conv3x3s2_matcher)
 {
-    if(not is_gfx12())
+    if(not supports_conv3x3s2())
         return;
     const lens_t x{1, 8, 16, 16};
     EXPECT(rewritten(make_program(x, 8)));
@@ -210,7 +212,7 @@ static migraphx::literal transpose_weights(const migraphx::literal& w)
 // Every tuning candidate, compiled directly, matches the reference convolution.
 TEST_CASE(conv3x3s2_fp32_all_tiles)
 {
-    if(not is_gfx12())
+    if(not supports_conv3x3s2())
         return;
     const std::vector<std::pair<lens_t, std::size_t>> cases = {
         {{1, 3, 6, 10}, 5}, {{2, 17, 10, 14}, 20}, {{1, 24, 30, 22}, 33}};

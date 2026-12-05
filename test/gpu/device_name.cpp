@@ -68,6 +68,18 @@ TEST_CASE(gfx_name_strips_features_only)
     EXPECT(migraphx::gpu::get_gfx_name("gfx1250-strict:xnack+") == "gfx1250-strict");
 }
 
+TEST_CASE(winograd_devices)
+{
+    EXPECT(migraphx::gpu::gfx_supports_winograd("gfx1151"));
+    EXPECT(migraphx::gpu::gfx_supports_winograd("gfx1200"));
+    EXPECT(migraphx::gpu::gfx_supports_winograd("gfx1201"));
+    EXPECT(migraphx::gpu::gfx_supports_winograd("gfx1250-strict:xnack+"));
+    EXPECT(not migraphx::gpu::gfx_supports_winograd("gfx1100"));
+    EXPECT(not migraphx::gpu::gfx_supports_winograd("gfx1150"));
+    EXPECT(not migraphx::gpu::gfx_supports_winograd("gfx942"));
+    EXPECT(not migraphx::gpu::gfx_supports_winograd(""));
+}
+
 TEST_CASE(fp8ocp_intrinsics_gfx117x)
 {
     migraphx::gpu::device_description desc;

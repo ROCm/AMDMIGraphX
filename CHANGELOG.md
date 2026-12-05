@@ -45,6 +45,10 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX models whose sibling subgraphs (for example the bodies of two `Loop` nodes) use the same parameter names, which failed with "subgraph ... has parameter name ... existing in parent graph" (#5103).
 * Fixed parsing ONNX `Tile` with symbolic shapes when its repeats are computed from the `Shape` of a dynamic input and every repeat has a fixed value (#5575).
 
+### Optimized
+
+* Tuned the selection of the FP32 F(2,3) Winograd kernel for 3x3 convolutions on gfx1151.
+
 ## MIGraphX 2.19 for ROCm 10.2.0
 
 ### Added

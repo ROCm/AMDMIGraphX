@@ -733,7 +733,55 @@ bool winograd_f23_fp32_profitable(
     return true;
 }
 
-MIGRAPHX_PRED_MATCHER(conv_winograd_f23, instruction_ref ins)
+// winograd_f23_fp32_profitable for gfx1151, which wins on different shapes than gfx12.
+bool winograd_f23_fp32_profitable_gfx1151(
+    std::size_t in_ch, std::size_t out_ch, std::size_t height, std::size_t width, bool nhwc)
+{
+    const auto spatial = std::min(height, width);
+    const auto area    = height * width;
+
+    if(in_ch < 16)
+        return false;
+    if(nhwc)
+    {
+        // Few output channels win until the input gets large.
+        if(out_ch <= 8)
+            return in_ch * area <= 409600;
+        // in_ch a multiple of 128 only wins for few output channels at small spatial.
+        if(in_ch % 128 == 0)
+            return out_ch * spatial <= 384 and spatial <= 20;
+        if(in_ch < 80 or (out_ch > 96 and out_ch <= 128))
+            return false;
+        return out_ch * area <= 40000;
+    }
+    if(out_ch <= 4)
+        return true;
+    // in_ch a multiple of 128 only wins for few output channels at small spatial.
+    if(in_ch % 128 == 0)
+        return out_ch * spatial <= 640 and spatial <= 30;
+    if(out_ch > 2 * in_ch or out_ch > 288 or (out_ch > 96 and out_ch <= 128))
+        return false;
+    // Few input channels need enough output channels and a large enough input.
+    if(in_ch < 64 and (out_ch < 24 or in_ch * area < 28000))
+        return false;
+    return out_ch * area <= 160000;
+}
+
+// winograd_f23_use_sstore for gfx1151.
+bool winograd_f23_use_sstore_gfx1151(std::size_t in_ch,
+                                     std::size_t out_ch,
+                                     std::size_t height,
+                                     std::size_t width)
+{
+    const auto spatial = std::min(height, width);
+    if(out_ch <= 4)
+        return in_ch >= 64 or spatial >= 160;
+    if(spatial <= 20)
+        return out_ch <= 136 and in_ch >= 80;
+    return in_ch % 128 == 0 and in_ch >= 256 and out_ch <= 32 and spatial <= 30;
+}
+
+bool is_winograd_f23_conv(instruction_ref ins, bool gfx1151)
 {
     if(ins->name() != "convolution")
         return false;
@@ -781,13 +829,25 @@ MIGRAPHX_PRED_MATCHER(conv_winograd_f23, instruction_ref ins)
     if(enabled(MIGRAPHX_ENABLE_WINOGRAD{}))
         return true;
     if(x_type == shape::float_type)
+    {
+        if(gfx1151)
+            return winograd_f23_fp32_profitable_gfx1151(
+                w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc);
         return winograd_f23_fp32_profitable(w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc);
+    }
     return winograd_f23_profitable(w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc);
 }
 
 struct find_winograd_f23
 {
-    auto matcher() const { return conv_winograd_f23(); }
+    bool gfx1151 = false;
+
+    auto matcher() const
+    {
+        return match::make_basic_pred_matcher([gfx1151 = gfx1151](instruction_ref ins) {
+            return is_winograd_f23_conv(ins, gfx1151);
+        });
+    }
 
     void apply(module& m, const match::matcher_result& r) const
     {
@@ -816,9 +876,11 @@ struct find_winograd_f23
             const auto& x_lens = input->get_shape().lens();   // [N, C, H, W]
             const auto& w_lens = weights->get_shape().lens(); // [K, C, 3, 3]
             const bool nhwc    = input->get_shape().strides()[1] == 1;
-            const bool use_s =
-                not nhwc and (enabled(MIGRAPHX_WINOGRAD_FP32_SSTORE{}) or
-                              winograd_f23_use_sstore(w_lens[1], w_lens[0], x_lens[2], x_lens[3]));
+            const bool sstore =
+                gfx1151
+                    ? winograd_f23_use_sstore_gfx1151(w_lens[1], w_lens[0], x_lens[2], x_lens[3])
+                    : winograd_f23_use_sstore(w_lens[1], w_lens[0], x_lens[2], x_lens[3]);
+            const bool use_s = not nhwc and (enabled(MIGRAPHX_WINOGRAD_FP32_SSTORE{}) or sstore);
             // v-innermost weight coalesces the NHWC weight load, relieving the
             // input/weight cache thrash -- but its strided (b32) channel load adds
             // issue overhead that regresses shapes where the weight is small and
@@ -972,7 +1034,7 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
                 .max_lds_bytes = ctx->get_current_device().get_max_shared_memory_per_block()});
     if(supports_winograd)
     {
-        match::find_matches(mpm.get_module(), find_winograd_f23{});
+        match::find_matches(mpm.get_module(), find_winograd_f23{device_name == "gfx1151"});
         match::find_matches(mpm.get_module(), find_conv3x3s2{});
         mpm.run_pass(dead_code_elimination{});
     }

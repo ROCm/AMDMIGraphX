@@ -49,7 +49,7 @@ jobs:
       issues: read
       pull-requests: read
       actions: read
-    uses: ROCm/migraphx-benchmark/.github/workflows/perf-test.yml@testing
+    uses: ROCm/migraphx-benchmark/.github/workflows/perf-test.yml@2d9027d2d74f6b081d931c7188b45b803f71145b  # testing
     with:
       rocm_release: ${{ github.event.inputs.rocm_release || '7.2.3' }}
       benchmark_utils_repo: 'AMD-ROCm-Internal/migraphx-benchmark-utils'

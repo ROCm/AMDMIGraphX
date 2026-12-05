@@ -261,12 +261,17 @@ tile tile::elements(const std::vector<shape>& inputs, std::size_t noutputs)
     if(nargs != 1)
         return {};
 
-    const auto& s  = inputs.front();
+    const auto& s = inputs.front();
+    // The tile is held in the type of the tiled argument, which can differ from s
+    const auto& tiled = inputs[std::distance(
+        result.args.begin(), std::find_if(result.args.begin(), result.args.end(), [](auto m) {
+            return m != mode::none;
+        }))];
     auto dim1      = compute_factor(s.lens()[result.axis]);
     auto dim2      = compute_factor(s.lens().back(), 4096 / dim1);
     auto tile_size = dim1 * dim2;
     // equivalent to dim2 * (dim1 + 1) to avoid bank conflicts
-    auto tile_bytes = (tile_size + dim2) * s.type_size();
+    auto tile_bytes = (tile_size + dim2) * tiled.type_size();
 
     if(dim1 == 1 or dim2 == 1 or tile_bytes > 65536)
         return {};

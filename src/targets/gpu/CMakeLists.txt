@@ -392,8 +392,10 @@ rocm_add_version_resource(migraphx_gpu "AMD MIGraphX" "MIGraphX GPU Target - AMD
 rocm_clang_tidy_check(migraphx_gpu)
 
 set(MIGRAPHX_ENABLE_MLIR ON CACHE BOOL "")
+# Off by default: the rocmlirTriton package installs its own copy in the public lib directory,
+# which migraphx_gpu's RUNPATH already finds, so bundling would install a second copy.
 option(MIGRAPHX_BUNDLE_TRITON_AMD_CODEGEN
-       "Install rocmlirTriton's triton_amd_codegen library with MIGraphX" ON)
+       "Install rocmlirTriton's triton_amd_codegen library with MIGraphX" OFF)
 
 if(MIGRAPHX_ENABLE_MLIR)
     # Find package rocMLIR
@@ -415,10 +417,15 @@ if(MIGRAPHX_ENABLE_MLIR)
         if(WIN32)
             set(MIGRAPHX_TRITON_AMD_CODEGEN_DEST ${CMAKE_INSTALL_BINDIR})
         else()
+            # Mirrors the plain rocm_install_targets(PRIVATE) layout; its PREFIX and ASAN layouts
+            # differ, so this belongs in a rocm-cmake install helper.
             set(MIGRAPHX_TRITON_AMD_CODEGEN_DEST ${CMAKE_INSTALL_LIBDIR}/${PROJECT_NAME}/lib)
         endif()
-        rocm_install(PROGRAMS "${MIGRAPHX_TRITON_AMD_CODEGEN_FILE}"
-                     DESTINATION ${MIGRAPHX_TRITON_AMD_CODEGEN_DEST})
+        # rocm_install puts FILES in the devel package unless a component is given, but this is
+        # loaded at runtime.
+        rocm_install(FILES "${MIGRAPHX_TRITON_AMD_CODEGEN_FILE}"
+                     DESTINATION ${MIGRAPHX_TRITON_AMD_CODEGEN_DEST}
+                     COMPONENT runtime)
     endif()
 
     # Identify the rocMLIR build for the binary cache by hashing the libraries that get linked.

@@ -2605,8 +2605,7 @@ TEST_CASE(gather_sym_data_on_axis)
     auto n = var("n", {2, 8}, {4});
     migraphx::shape input{migraphx::shape::float_type, {dd{lit(3)}, dd{n}, dd{lit(5)}}};
     migraphx::shape indices{migraphx::shape::int32_type, {2, 4}};
-    migraphx::shape output{migraphx::shape::float_type,
-                           {dd{lit(3)}, dd{lit(2)}, dd{lit(4)}, dd{lit(5)}}};
+    migraphx::shape output{migraphx::shape::float_type, {3, 2, 4, 5}};
     expect_shape(output, migraphx::make_op("gather", {{"axis", 1}}), input, indices);
 }
 
@@ -2645,7 +2644,7 @@ TEST_CASE(gather_sym_scalar_indices)
     auto n = var("n", {2, 8}, {4});
     migraphx::shape input{migraphx::shape::float_type, {dd{lit(3)}, dd{n}}};
     migraphx::shape indices{migraphx::shape::int32_type, {1}, {0}};
-    migraphx::shape output{migraphx::shape::float_type, {dd{lit(3)}}};
+    migraphx::shape output{migraphx::shape::float_type, {3}};
     expect_shape(output, migraphx::make_op("gather", {{"axis", 1}}), input, indices);
 }
 

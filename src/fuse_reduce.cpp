@@ -118,21 +118,55 @@ struct fused_reduce
         auto shapes = sm->get_parameter_shapes();
         // Check dimension matches for each input
         if(not equal(names, inputs, [&](const auto& name, const auto& input) {
-               auto s = shapes.at(name);
+               const auto& s = shapes.at(name);
+               // A dynamic reduce keeps a symbolic submodule. At runtime the
+               // tensor is a concrete length inside that range.
+               if(s.dynamic() and not input.dynamic())
+                   return shape::is_compatible_type_and_lens(input, s);
                return shape::same_lens(input, s);
            }))
             MIGRAPHX_THROW("Input dimension does not match the submodule.");
+        // A symbolic submodule describes the range. A concrete input selects one
+        // length inside that range, so the output is that static shape.
+        const auto is_dynamic = [](const shape& s) { return s.dynamic(); };
+        if(std::none_of(inputs.begin(), inputs.end(), is_dynamic) and
+           (std::any_of(outputs.begin(), outputs.end(), is_dynamic) or
+            any_of(shapes, [&](const auto& entry) { return entry.second.dynamic(); })))
+        {
+            std::unordered_map<std::string, shape> concrete;
+            for(auto i : range(inputs.size()))
+            {
+                // same_lens does not compare types, so a static parameter can reach
+                // specialization with a different type. Reject that before cloning.
+                const auto& expected = shapes.at(names[i]);
+                if(inputs[i].dynamic() or
+                   not shape::is_compatible_type_and_lens(inputs[i], expected))
+                    MIGRAPHX_THROW("Cannot specialize incompatible parameter " + names[i]);
+                concrete.emplace(names[i], inputs[i]);
+            }
+            outputs = sm->with_static_shapes(concrete).get_output_shapes();
+            if(std::any_of(outputs.begin(), outputs.end(), is_dynamic))
+                MIGRAPHX_THROW("fused_reduce: output remained symbolic after specialization");
+        }
         // The indices of a gather in the submodule are not inputs of the
         // reduction, so they dont take part in the dimensions and the layout
         auto tensors = reduce_tensor_args(*sm, inputs);
         check_shapes{tensors, *this, true}.same_ndims();
 
-        // The output layout follows the inputs
-        if(not outputs.front().dynamic())
+        // A mixed tuple can still contain concrete outputs whose layout follows the inputs.
+        if(not std::all_of(outputs.begin(), outputs.end(), is_dynamic))
         {
+            // Range-only shapes do not describe a layout.
+            tensors.erase(
+                std::remove_if(tensors.begin(),
+                               tensors.end(),
+                               [](const shape& s) { return s.dynamic() and not s.symbolic(); }),
+                tensors.end());
             auto perm = find_permutation(tensors);
             std::transform(outputs.begin(), outputs.end(), outputs.begin(), [&](const shape& s) {
-                return shape::from_permutation(s.type(), s.lens(), perm);
+                return s.dynamic() or perm.empty()
+                           ? s
+                           : shape::from_permutation(s.type(), s.lens(), perm);
             });
         }
         return outputs.size() == 1 ? outputs.front() : shape{outputs};

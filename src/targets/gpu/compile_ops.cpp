@@ -350,7 +350,9 @@ struct dynamic_code_object_op
         auto runtime_mod_name = "runtime_mod:" + op_name;
         if(not module_args.empty())
         {
+            // Submodule inputs follow sorted parameter names, as in module::compute_shapes.
             auto pnames = module_args.front()->get_parameter_names();
+            std::sort(pnames.begin(), pnames.end());
             std::unordered_map<std::string, shape> mod_arg_shapes;
             std::transform(pnames.begin(),
                            pnames.end(),

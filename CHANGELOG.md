@@ -18,6 +18,7 @@ Full documentation for MIGraphX is available at
 
 ### Resolved issues
 
+* Fixed `fused_reduce` rejecting valid concrete input dimensions at runtime when the reduction submodule has symbolic shapes (#5646).
 * Fixed the names of the main module output parameters for output index 10 and higher, which are zero padded (for example `main:#output_:00010`) since ROCm 7.14, so a lookup of `main:#output_10` with `offload_copy=false` failed. The names are again `main:#output_10` and so on, as in ROCm 7.2 (#5628).
 * Fixed MLIR kernels with a cluster size above one, which exhaustive tuning can pick, being launched without their cluster size, so they could compute wrong output. They are now launched with `hipDrvLaunchKernelEx` and their cluster size (#5613).
 

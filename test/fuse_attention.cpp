@@ -188,32 +188,33 @@ TEST_CASE(gemm_softmax_gemm)
     EXPECT(p1.sort() == p2.sort());
 }
 
-// Attention block the gate tests toggle: 2 * 32 = 64 q rows, a kv length of 32,
+// Adds the attention block the gate tests toggle: 2 * 32 = 64 q rows, a kv length of 32,
 // and a configurable head dim
-static migraphx::program make_gemm_softmax_gemm(std::size_t head_dim)
+static migraphx::instruction_ref add_gemm_softmax_gemm(migraphx::module& m, std::size_t head_dim)
 {
     migraphx::shape s1{migraphx::shape::half_type, {1, 2, 32, head_dim}};
     migraphx::shape s2{migraphx::shape::half_type, {1, 2, 32, 32}};
 
+    auto q  = m.add_parameter("q", s1);
+    auto k  = m.add_parameter("k", s1);
+    auto v  = m.add_parameter("v", s1);
+    auto kt = m.add_instruction(migraphx::make_op("transpose", {{"permutation", {0, 1, 3, 2}}}), k);
+    auto gemm1 = m.add_instruction(migraphx::make_op("dot"), q, kt);
+    auto rmax  = m.add_instruction(migraphx::make_op("reduce_max", {{"axes", {3}}}), gemm1);
+    rmax = m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", s2.lens()}}), rmax);
+    auto sub  = m.add_instruction(migraphx::make_op("sub"), gemm1, rmax);
+    auto exp  = m.add_instruction(migraphx::make_op("exp"), sub);
+    auto rsum = m.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {3}}}), exp);
+    rsum = m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", s2.lens()}}), rsum);
+    auto div = m.add_instruction(migraphx::make_op("div"), exp, rsum);
+    return m.add_instruction(migraphx::make_op("dot"), div, v);
+}
+
+static migraphx::program make_gemm_softmax_gemm(std::size_t head_dim)
+{
     migraphx::program p;
     auto* mm = p.get_main_module();
-    auto q   = mm->add_parameter("q", s1);
-    auto k   = mm->add_parameter("k", s1);
-    auto v   = mm->add_parameter("v", s1);
-    auto kt =
-        mm->add_instruction(migraphx::make_op("transpose", {{"permutation", {0, 1, 3, 2}}}), k);
-    auto gemm1 = mm->add_instruction(migraphx::make_op("dot"), q, kt);
-    auto rmax  = mm->add_instruction(migraphx::make_op("reduce_max", {{"axes", {3}}}), gemm1);
-    rmax =
-        mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", s2.lens()}}), rmax);
-    auto sub  = mm->add_instruction(migraphx::make_op("sub"), gemm1, rmax);
-    auto exp  = mm->add_instruction(migraphx::make_op("exp"), sub);
-    auto rsum = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {3}}}), exp);
-    rsum =
-        mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", s2.lens()}}), rsum);
-    auto div   = mm->add_instruction(migraphx::make_op("div"), exp, rsum);
-    auto gemm2 = mm->add_instruction(migraphx::make_op("dot"), div, v);
-    mm->add_return({gemm2});
+    mm->add_return({add_gemm_softmax_gemm(*mm, head_dim)});
     return p;
 }
 
@@ -224,6 +225,32 @@ static bool has_attention_group(const migraphx::program& p)
         return ins.name() == "group" and
                ins.get_operator().to_value()["tag"].template to<std::string>() == "attention";
     });
+}
+
+// Every module needs its own attention group module. With a name shared between modules, the
+// second block was grouped around the first block's module
+TEST_CASE(gemm_softmax_gemm_in_submodule)
+{
+    migraphx::program p;
+    auto* mm      = p.get_main_module();
+    auto main_out = add_gemm_softmax_gemm(*mm, 32);
+    auto* sm      = p.create_module("sub");
+    auto sub_out  = add_gemm_softmax_gemm(*sm, 64);
+    sm->add_return({sub_out});
+    auto r = mm->add_instruction(mod_pass_op{}, {}, {sm});
+    mm->add_return({main_out, r});
+    run_pass(p, {.attn_enabled = true});
+
+    auto group_module_name = [](const migraphx::module& m) {
+        auto it =
+            std::find_if(m.begin(), m.end(), [](const auto& ins) { return ins.name() == "group"; });
+        EXPECT(it != m.end());
+        return it->module_inputs().front()->name();
+    };
+    EXPECT(group_module_name(*p.get_module("main")) == "main:attn0");
+    EXPECT(group_module_name(*p.get_module("sub")) == "sub:attn0");
+    EXPECT(p.get_module("main:attn0")->get_output_shapes().front().lens().back() == 32);
+    EXPECT(p.get_module("sub:attn0")->get_output_shapes().front().lens().back() == 64);
 }
 
 TEST_CASE(gemm_softmax_gemm_large_head_dim)
@@ -1957,7 +1984,7 @@ TEST_CASE(flash_decoding_4d_with_broadcastable_mask_param)
 
         auto group = add_group(
             p,
-            "attn0",
+            "main:attn0",
             "attention",
             {q, k, v, mask},
             {"x0", "x1", "x2", "x3"},
@@ -2031,7 +2058,7 @@ TEST_CASE(flash_decoding_4d_with_broadcastable_mask_param)
 
         auto group = add_group(
             p2,
-            "attn0_flash_decoding",
+            "main:attn0_flash_decoding",
             "attention",
             {q_broadcast, k_split_ins, v_reshape, mask},
             {"x0", "x1", "x2", "x3"},
@@ -2116,7 +2143,7 @@ TEST_CASE(flash_decoding_4d_with_query_key_mask)
         auto mask  = mm->add_parameter("mask", s_mask);
         auto group = add_group(
             p,
-            "attn0",
+            "main:attn0",
             "attention",
             {q, k, v, mask},
             {"x0", "x1", "x2", "x3"},
@@ -2180,7 +2207,7 @@ TEST_CASE(flash_decoding_4d_with_query_key_mask)
 
         auto group = add_group(
             p2,
-            "attn0_flash_decoding",
+            "main:attn0_flash_decoding",
             "attention",
             {q_broadcast, k_split_ins, v_reshape, mask},
             {"x0", "x1", "x2", "x3"},

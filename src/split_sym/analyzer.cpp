@@ -40,7 +40,15 @@ axis_desc padded_axis(fill_kind fill, bool coalesce_safe)
 
 axis_desc parallel_axis() { return padded_axis(fill_kind::dont_care, true); }
 
-axis_desc contracted_axis(fill_kind fill) { return padded_axis(fill, false); }
+axis_desc contracted_axis(fill_kind fill)
+{
+    auto result = padded_axis(fill, false);
+    if(fill == fill_kind::lowest)
+        result.semantics = padding_semantics::max_neutral;
+    else if(fill == fill_kind::highest)
+        result.semantics = padding_semantics::min_neutral;
+    return result;
+}
 
 axis_desc masked_axis(mask_role role, fill_kind fill)
 {
@@ -52,6 +60,26 @@ bool is_variable_axis(const shape::dynamic_dimension& d)
     return d.is_symbolic() and not d.is_fixed();
 }
 
+bool supports_neg_inf(shape::type_t type)
+{
+    return contains({shape::half_type, shape::float_type, shape::double_type, shape::bf16_type},
+                    type);
+}
+
+bool supports_fill(shape::type_t type, fill_kind fill)
+{
+    if(fill == fill_kind::neg_one and contains({shape::bool_type,
+                                                shape::uint8_type,
+                                                shape::uint16_type,
+                                                shape::uint32_type,
+                                                shape::uint64_type},
+                                               type))
+        return false;
+    if(fill != fill_kind::neg_inf)
+        return true;
+    return supports_neg_inf(type);
+}
+
 // Mask literals are built from float values, so reject fills that cannot be represented by the
 // requested type.
 bool supports_mask(shape::type_t type, fill_kind fill)
@@ -59,8 +87,7 @@ bool supports_mask(shape::type_t type, fill_kind fill)
     if(contains({fill_kind::dont_care, fill_kind::zero, fill_kind::one}, fill))
         return true;
     if(fill == fill_kind::neg_inf)
-        return contains({shape::half_type, shape::float_type, shape::double_type, shape::bf16_type},
-                        type);
+        return supports_neg_inf(type);
     return contains({shape::float_type, shape::double_type}, type);
 }
 
@@ -70,12 +97,72 @@ float fill_value(fill_kind fill)
     {
     case fill_kind::dont_care:
     case fill_kind::zero: return 0.0f;
+    case fill_kind::neg_one: return -1.0f;
     case fill_kind::lowest: return std::numeric_limits<float>::lowest();
     case fill_kind::neg_inf: return -std::numeric_limits<float>::infinity();
     case fill_kind::highest: return std::numeric_limits<float>::max();
     case fill_kind::one: return 1.0f;
     }
     MIGRAPHX_THROW("SPLIT_SYM_DIM: unsupported fill kind");
+}
+
+std::optional<std::vector<input_padding_requirement>>
+propagate_padding_to_input(instruction_ref ins,
+                           std::size_t input,
+                           std::size_t input_axis,
+                           const padding_requirement& requirement,
+                           std::set<fill_kind> fills,
+                           padding_semantics semantics,
+                           bool materializable)
+{
+    if(input >= ins->inputs().size() or requirement.axis >= ins->get_shape().ndim())
+        return std::nullopt;
+    const auto& input_shape = ins->inputs().at(input)->get_shape();
+    if(input_axis >= input_shape.ndim() or fills.empty() or not input_shape.symbolic() or
+       not all_of(fills, [&](auto fill) { return supports_fill(input_shape.type(), fill); }))
+        return std::nullopt;
+    const auto output_dims = ins->get_shape().to_symbolic().dyn_dims();
+    if(not sym::same_symbol(output_dims.at(requirement.axis).sym_expr, requirement.extent))
+        return std::nullopt;
+    const auto& input_dims = input_shape.dyn_dims();
+    if(not sym::same_symbol(input_dims.at(input_axis).sym_expr, requirement.extent))
+        return std::nullopt;
+    return std::vector<input_padding_requirement>{{input,
+                                                   {input_axis,
+                                                    input_dims.at(input_axis).sym_expr,
+                                                    std::move(fills),
+                                                    semantics,
+                                                    materializable}}};
+}
+
+std::optional<std::vector<input_padding_requirement>>
+propagate_padding_to_input(instruction_ref ins,
+                           std::size_t input,
+                           const padding_requirement& requirement,
+                           std::set<fill_kind> fills,
+                           padding_semantics semantics,
+                           bool materializable)
+{
+    if(input >= ins->inputs().size())
+        return std::nullopt;
+    const auto& input_shape = ins->inputs().at(input)->get_shape();
+    if(not input_shape.symbolic())
+        return std::nullopt;
+    const auto& input_dims = input_shape.dyn_dims();
+    auto input_axes        = find_all(range(input_dims.size()), [&](auto axis) {
+        return sym::same_symbol(input_dims.at(axis).sym_expr, requirement.extent);
+    });
+    if(input_axes.size() != 1)
+        return std::nullopt;
+    return propagate_padding_to_input(
+        ins, input, input_axes.front(), requirement, std::move(fills), semantics, materializable);
+}
+
+std::optional<std::vector<input_padding_requirement>>
+preserve_padding(instruction_ref ins, const padding_requirement& requirement)
+{
+    return propagate_padding_to_input(
+        ins, 0, requirement, requirement.fills, requirement.semantics, requirement.materializable);
 }
 
 std::optional<std::size_t> normalize_axis(int64_t axis, std::size_t rank)
@@ -132,6 +219,17 @@ bool has_nonnegative_values(instruction_ref ins)
     }
     return (source->name() == "topk" and index == 1) or
            (contains({"nonzero", "nonmaxsuppression"}, source->name()) and index == 0);
+}
+
+instruction_ref wrap_negative_indices(module& m, instruction_ref indices, instruction_ref extent)
+{
+    const auto& s = indices->get_shape();
+    assert(extent->get_shape().type() == s.type() and extent->get_shape().lens() == s.lens());
+    auto zero     = m.add_literal(literal{shape{s.type(), {1}}, std::vector<int64_t>{int64_t{0}}});
+    zero          = m.add_instruction(make_op("multibroadcast", {{"out_lens", s.lens()}}), zero);
+    auto negative = m.add_instruction(make_op("less"), indices, zero);
+    auto wrapped  = m.add_instruction(make_op("add"), indices, extent);
+    return m.add_instruction(make_op("where"), negative, wrapped, indices);
 }
 
 std::vector<std::pair<std::size_t, sym::expr>> variable_prefix_axes(const shape& s,
@@ -195,11 +293,11 @@ bool windowed_zero_pad(const std::vector<std::size_t>& padding,
     return false;
 }
 
-symbolic_op_info analyze_axes(instruction_ref ins, std::vector<std::size_t> shape_input_indices)
+symbolic_op_info analyze_axes(instruction_ref ins, std::vector<std::size_t> shape_metadata_indices)
 {
     return analyze_axes(
         ins,
-        std::move(shape_input_indices),
+        std::move(shape_metadata_indices),
         [](std::size_t) { return true; },
         [](std::size_t, std::size_t) { return parallel_axis(); });
 }

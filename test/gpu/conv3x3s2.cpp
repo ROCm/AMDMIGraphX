@@ -48,7 +48,6 @@ enum class post_op
     residual_add
 };
 
-// conv3x3s2 is enabled on gfx11 and gfx12
 static bool is_navi_gpu()
 {
     migraphx::gpu::context ctx;

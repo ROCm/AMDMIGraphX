@@ -10,24 +10,34 @@ updates:
     directory: "/docs/sphinx" # Location of package manifests
     schedule:
       interval: "daily"
+    cooldown:
+      default-days: 7
     labels:
       - "documentation"
   - package-ecosystem: "pip"
     directory: "/tools/accuracy"
     schedule:
       interval: "daily"
+    cooldown:
+      default-days: 7
   - package-ecosystem: "pip"
     directory: "/examples/vision/python_unet"
     schedule:
       interval: "daily"
+    cooldown:
+      default-days: 7
   - package-ecosystem: "pip"
     directory: "/examples/vision/python_super_resolution"
     schedule:
       interval: "daily"
+    cooldown:
+      default-days: 7
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
       interval: "daily"
+    cooldown:
+      default-days: 7
   - package-ecosystem: "github-actions"
     # "/" covers .github/workflows; composite actions keep their own `uses:`
     # pins, so .github/actions has to be listed separately to get bumped.

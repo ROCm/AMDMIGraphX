@@ -68,18 +68,6 @@ TEST_CASE(gfx_name_strips_features_only)
     EXPECT(migraphx::gpu::get_gfx_name("gfx1250-strict:xnack+") == "gfx1250-strict");
 }
 
-TEST_CASE(navi_devices)
-{
-    EXPECT(migraphx::gpu::gfx_is_navi("gfx1100"));
-    EXPECT(migraphx::gpu::gfx_is_navi("gfx1151"));
-    EXPECT(migraphx::gpu::gfx_is_navi("gfx1201"));
-    EXPECT(migraphx::gpu::gfx_is_navi("gfx1250-strict:xnack+"));
-    EXPECT(not migraphx::gpu::gfx_is_navi("gfx1036"));
-    EXPECT(not migraphx::gpu::gfx_is_navi("gfx942"));
-    EXPECT(not migraphx::gpu::gfx_is_navi("gfx90a"));
-    EXPECT(not migraphx::gpu::gfx_is_navi(""));
-}
-
 TEST_CASE(fp8ocp_intrinsics_gfx117x)
 {
     migraphx::gpu::device_description desc;

@@ -61,12 +61,6 @@ std::size_t get_gfx_generation(const std::string& device_name)
     return result;
 }
 
-bool gfx_is_navi(const std::string& device_name)
-{
-    auto gfx = get_gfx_name(device_name);
-    return starts_with(gfx, "gfx11") or starts_with(gfx, "gfx12");
-}
-
 int get_device_id()
 {
     int device;

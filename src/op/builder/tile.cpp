@@ -26,6 +26,8 @@
 #include <migraphx/make_op.hpp>
 #include <migraphx/op/builder/insert.hpp>
 #include <migraphx/instruction.hpp>
+#include <migraphx/ranges.hpp>
+#include <numeric>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -46,12 +48,26 @@ struct tile : op_builder<tile>
     insert(module& m, instruction_ref /*ins*/, const std::vector<instruction_ref>& args) const
     {
         const auto& input_shape = args[0]->get_shape();
-        const auto& input_lens  = input_shape.lens();
 
-        if(repeats.size() != input_lens.size())
+        if(repeats.size() != input_shape.ndim())
         {
             MIGRAPHX_THROW("tile op-builder: repeats size mismatch with input shape");
         }
+
+        if(input_shape.dynamic())
+        {
+            // The lens are not known here, so concatenate copies along each repeated axis
+            auto axes = range(repeats.size());
+            return {std::accumulate(
+                axes.begin(), axes.end(), args[0], [&](instruction_ref result, auto axis) {
+                    if(repeats[axis] == 1)
+                        return result;
+                    std::vector<instruction_ref> copies(repeats[axis], result);
+                    return m.add_instruction(migraphx::make_op("concat", {{"axis", axis}}), copies);
+                })};
+        }
+
+        const auto& input_lens = input_shape.lens();
 
         /*
         input_lens:           {l0, l1, l2, ..., lN-1} - size: N

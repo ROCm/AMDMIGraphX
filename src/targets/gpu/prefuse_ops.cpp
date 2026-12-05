@@ -31,6 +31,7 @@
 #include <migraphx/permutation.hpp>
 #include <migraphx/ranges.hpp>
 #include <migraphx/gpu/prefuse_ops.hpp>
+#include <migraphx/gpu/device_name.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/gpu/gemm_softmax_gemm.hpp>
 #include <migraphx/register_op.hpp>
@@ -963,7 +964,7 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
     // (after layout_convolution) means winograd inherits the layout that pass
     // chose and replaces the convolution in place via its layout-matching
     // compute_shape.
-    const bool supports_winograd = device_name == "gfx1151" or starts_with(device_name, "gfx12");
+    const bool supports_winograd = gfx_supports_winograd(device_name);
     match::find_matches(mpm, find_gemm_softmax_gemm{enable_attention});
     if(is_navi)
         match::find_matches(

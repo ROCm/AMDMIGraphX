@@ -27,6 +27,7 @@
 #include <onnx_test.hpp>
 
 #include <algorithm>
+#include <iterator>
 
 namespace {
 
@@ -77,8 +78,11 @@ std::vector<std::vector<float>> run_gqa(const std::string& model,
     parameters["seqlens_k"]             = migraphx::argument(seqlens_shape, seqlens_data.data());
 
     std::vector<std::vector<float>> result;
-    for(const auto& output : p.eval(parameters))
-        result.push_back(output.to_vector<float>());
+    auto outputs = p.eval(parameters);
+    std::transform(outputs.begin(),
+                   outputs.end(),
+                   std::back_inserter(result),
+                   [](const auto& output) { return output.template to_vector<float>(); });
     return result;
 }
 

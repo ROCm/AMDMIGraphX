@@ -28,6 +28,7 @@
 #include <migraphx/verify.hpp>
 #include <onnx_test.hpp>
 #include <algorithm>
+#include <iterator>
 
 TEST_CASE(group_query_attention_decode_local_test)
 {
@@ -852,8 +853,11 @@ TEST_CASE(group_query_attention_batched_seqlens_verify_test)
         parameters["past_key_values_value"] = past_key_values_value.get_argument();
         parameters["seqlens_k"]             = seqlens_k.get_argument();
         std::vector<std::vector<float>> outputs;
-        for(const auto& result : p.eval(parameters))
-            outputs.push_back(result.to_vector<float>());
+        auto results = p.eval(parameters);
+        std::transform(results.begin(),
+                       results.end(),
+                       std::back_inserter(outputs),
+                       [](const auto& result) { return result.template to_vector<float>(); });
         return outputs;
     };
 

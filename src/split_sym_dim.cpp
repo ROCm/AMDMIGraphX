@@ -1146,13 +1146,16 @@ struct padding_resolution
                 const auto& uses = found->second;
                 auto representatives =
                     find_representatives(uses, std::mem_fn(&padding_use::same_axis));
-                for(const auto* representative : representatives)
-                {
-                    if(not propagate_group(
-                           plan->info.ins,
-                           find_group(uses, *representative, std::mem_fn(&padding_use::same_axis))))
-                        return false;
-                }
+                if(std::any_of(representatives.begin(),
+                               representatives.end(),
+                               [&](const auto* representative) {
+                                   return not propagate_group(
+                                       plan->info.ins,
+                                       find_group(uses,
+                                                  *representative,
+                                                  std::mem_fn(&padding_use::same_axis)));
+                               }))
+                    return false;
             }
             for(auto source : plan->info.ins->inputs())
             {

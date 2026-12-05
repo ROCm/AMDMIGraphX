@@ -49,11 +49,11 @@ enum class post_op
     residual_add
 };
 
-// prefuse_ops enables conv3x3s2 on the same devices as Winograd
+// The devices prefuse_ops enables conv3x3s2 on
 static bool supports_conv3x3s2()
 {
     auto ctx = migraphx::gpu::context{};
-    return migraphx::gpu::gfx_supports_winograd(ctx.get_current_device().get_gfx_name());
+    return migraphx::gpu::gfx_is_navi(ctx.get_current_device().get_gfx_name());
 }
 
 static migraphx::program make_program(const lens_t& x_lens,

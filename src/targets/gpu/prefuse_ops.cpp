@@ -956,7 +956,7 @@ void inline_group_sub_module(module_pass_manager& mpm)
 void prefuse_ops::apply(module_pass_manager& mpm) const
 {
     const auto& device_name = ctx == nullptr ? "" : ctx->get_current_device().get_gfx_name();
-    const bool is_navi = starts_with(device_name, "gfx11") or starts_with(device_name, "gfx12");
+    const bool is_navi      = gfx_is_navi(device_name);
     // The F(2,3) winograd kernel uses gfx12 wave32 WMMA + the gfx12 buffer SRD
     // format, so it is gfx12-only. On gfx12 it is enabled by default and the
     // matcher's perf heuristic decides per-shape; MIGRAPHX_ENABLE_WINOGRAD
@@ -964,7 +964,7 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
     // (after layout_convolution) means winograd inherits the layout that pass
     // chose and replaces the convolution in place via its layout-matching
     // compute_shape.
-    const bool supports_winograd = gfx_supports_winograd(device_name);
+    const bool supports_winograd = device_name == "gfx1151" or starts_with(device_name, "gfx12");
     match::find_matches(mpm, find_gemm_softmax_gemm{enable_attention});
     if(is_navi)
         match::find_matches(
@@ -972,8 +972,11 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
             find_channelwise_convolution{
                 .max_lds_bytes = ctx->get_current_device().get_max_shared_memory_per_block()});
     if(supports_winograd)
-    {
         match::find_matches(mpm.get_module(), find_winograd_f23{});
+    // conv3x3s2 needs wave32 and raw buffer loads but no WMMA, so it is not tied to the
+    // Winograd devices
+    if(is_navi)
+    {
         match::find_matches(mpm.get_module(), find_conv3x3s2{});
         mpm.run_pass(dead_code_elimination{});
     }

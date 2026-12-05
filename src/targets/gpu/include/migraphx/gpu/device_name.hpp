@@ -43,9 +43,8 @@ MIGRAPHX_GPU_EXPORT std::string get_gfx_name(const std::string& device_name);
 /// Returns 0 when the name is not a gfx architecture.
 MIGRAPHX_GPU_EXPORT std::size_t get_gfx_generation(const std::string& device_name);
 
-/// True for the architectures that run the Winograd and conv3x3s2 convolution kernels:
-/// gfx1151 and gfx12.
-MIGRAPHX_GPU_EXPORT bool gfx_supports_winograd(const std::string& device_name);
+/// True for gfx11 and gfx12.
+MIGRAPHX_GPU_EXPORT bool gfx_is_navi(const std::string& device_name);
 
 MIGRAPHX_GPU_EXPORT int get_device_id();
 

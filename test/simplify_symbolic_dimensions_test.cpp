@@ -23,6 +23,9 @@
  */
 
 #include <migraphx/dead_code_elimination.hpp>
+#include <migraphx/ranges.hpp>
+#include <migraphx/instruction.hpp>
+#include <migraphx/iterator_for.hpp>
 #include <migraphx/dim_like.hpp>
 #include <migraphx/literal.hpp>
 #include <migraphx/make_op.hpp>
@@ -791,6 +794,55 @@ TEST_CASE(simplify_symbolic_dimensions_maskrcnn_postprocess)
         m2.add_return({merged, nms_slice, topk_values, nonzero_slice});
     }
     EXPECT(m1 == m2);
+}
+
+// A branch of an if reads x {1, n} and y {1, m} of the main module and adds them, so n == m in
+// the branch only. The branch reads y as the canonical shape, so an expression of its length
+// still resolves from its input.
+TEST_CASE(simplify_symbolic_dimensions_reads_parent_values)
+{
+    using migraphx::sym::lit;
+    using migraphx::sym::var;
+
+    const auto n = var("n", {1, 8});
+    const auto m = var("m", {1, 8});
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter(
+        "x",
+        migraphx::shape{migraphx::shape::float_type,
+                        std::vector<migraphx::shape::dynamic_dimension>{{lit(1)}, {n}}});
+    auto y = mm->add_parameter(
+        "y",
+        migraphx::shape{migraphx::shape::float_type,
+                        std::vector<migraphx::shape::dynamic_dimension>{{lit(1)}, {m}}});
+    auto* branch = p.create_module("branch");
+    auto sum     = branch->add_instruction(migraphx::make_op("add"), x, y);
+    auto length  = branch->add_instruction(
+        migraphx::make_op(
+            "eval_expr_from_shape",
+            {{"expressions", migraphx::to_value(std::vector<migraphx::sym::expr>{m})}}),
+        y);
+    branch->add_return({sum, length});
+
+    run_pass(*branch);
+
+    auto* expected = p.create_module("expected");
+    auto y_as_n    = expected->add_instruction(
+        migraphx::make_op("as_shape",
+                          {{"shape",
+                            migraphx::to_value(migraphx::shape{
+                                migraphx::shape::float_type,
+                                std::vector<migraphx::shape::dynamic_dimension>{{lit(1)}, {n}}})}}),
+        y);
+    auto expected_sum    = expected->add_instruction(migraphx::make_op("add"), x, y_as_n);
+    auto expected_length = expected->add_instruction(
+        migraphx::make_op(
+            "eval_expr_from_shape",
+            {{"expressions", migraphx::to_value(std::vector<migraphx::sym::expr>{n})}}),
+        y_as_n);
+    expected->add_return({expected_sum, expected_length});
+    EXPECT(*branch == *expected);
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

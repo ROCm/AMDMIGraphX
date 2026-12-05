@@ -44,6 +44,7 @@ Full documentation for MIGraphX is available at
 * Fixed a GPU `Loop` scan output staying all zeros when the loop body returns one of its parameters, a constant or a value of the outer graph as that scan output, for example a `Range` exported as a `Loop` (#5496).
 * Fixed parsing ONNX models whose sibling subgraphs (for example the bodies of two `Loop` nodes) use the same parameter names, which failed with "subgraph ... has parameter name ... existing in parent graph" (#5103).
 * Fixed parsing ONNX `Tile` with symbolic shapes when its repeats are computed from the `Shape` of a dynamic input and every repeat has a fixed value (#5575).
+* Fixed `simplify_symbolic_dimensions` in a submodule, such as a branch of an `If`, leaving the values it reads from its parent module with the old symbols, which failed compile with `cannot be resolved from the input dimensions` (#5561).
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

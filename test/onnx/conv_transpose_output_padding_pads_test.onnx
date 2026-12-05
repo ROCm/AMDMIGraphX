@@ -1,0 +1,30 @@
+'conv_transpose_output_padding_pads_test:ì
+Y
+x
+w
+by"ConvTranspose*
+output_padding@@ *
+pads@@@@ *
+strides@@ 'conv_transpose_output_padding_pads_testZ
+x
+
+
+
+
+Z
+w
+
+
+
+
+Z
+b
+
+
+b
+y
+
+
+
+
+B

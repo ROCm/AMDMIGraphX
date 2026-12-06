@@ -677,12 +677,20 @@ struct spatial_tiler
     }
 };
 
-// A block holds LaneCopies copies of the tile's lanes, each copy at the same positions
+// A block holds LaneCopies copies of the tile's lanes, each copy at the same positions.
+// Blocks are numbered (N, C / ChannelTile, tiles...), or with ChannelsFastest
+// (N, tiles..., C / ChannelTile) so the blocks that read the same input positions are
+// dispatched together. With Raster a block's lanes are not a tile: they are consecutive
+// row runs in row order across the whole output, which leaves lanes outside the output
+// only in the last block of a channel tile. Such a tiler has no halo, and kernels must
+// check its positions with contains().
 template <index_int NTiles,
           index_int ChannelTile = 1,
           index_int NRows       = 1,
           index_int ChannelVec  = 1,
           index_int LaneCopies  = 1,
+          bool ChannelsFastest  = false,
+          bool Raster           = false,
           class TileLens,
           class OutputShape,
           class Padding = index_ints<0>,
@@ -701,15 +709,42 @@ make_spatial_tiler(index idx, TileLens, OutputShape, Padding = {}, Stride = {}, 
                                      Stride,
                                      Reach>;
 
-    // Blocks: (N, C / ChannelTile, tiles...)
+    static_assert(not Raster or (NTiles == 1 and ChannelTile == ChannelVec),
+                  "Raster blocks are one channel vector of single columns");
+    // Row runs of the output: (1, 1, rows / NRows, spatial...)
+    constexpr auto runs = make_shape(return_array_c([] {
+        auto result = tiler_type::out_spatial_lens();
+        result[2]   = (result[2] + NRows - 1) / NRows;
+        return result;
+    }));
+    // Blocks in the order they are numbered. Raster blocks are the runs of a block's lanes
+    // over the row runs, counted along the last dim.
     constexpr auto block_shape = make_shape(return_array_c([] {
         auto result = tiler_type::tiles_per_dim().base();
         auto olens  = OutputShape{}.lens;
-        result[0]   = olens[0];
-        result[1]   = tiler_type::channel_tiles();
+        if(Raster)
+        {
+            constexpr index_int block_lanes = tiler_type::lane_lens().product();
+            fill(result.begin(), result.end(), 1);
+            result.back() = (decltype(runs){}.elements() + block_lanes - 1) / block_lanes;
+        }
+        result[0] = olens[0];
+        result[1] = tiler_type::channel_tiles();
+        if(ChannelsFastest)
+            rotate(result.begin() + 1, result.begin() + 2, result.end());
         return result;
     }));
-    auto block_multi           = block_shape.multi(idx.group);
+    auto numbered              = block_shape.multi(idx.group);
+    // As (N, C / ChannelTile, tiles...). Each element is picked on its own so the block's
+    // position stays in scalar registers.
+    auto block_multi = generate_array<index_int>(tiler_type::ndim(), [&](auto d) -> index_int {
+        if constexpr(not ChannelsFastest or d == 0)
+            return numbered[d];
+        else if constexpr(d == 1)
+            return numbered.back();
+        else
+            return numbered[d - 1];
+    });
     auto origin      = generate_array<index_int>(tiler_type::ndim(), [&](auto d) -> index_int {
         if constexpr(d == 0)
             return block_multi[0];
@@ -719,7 +754,7 @@ make_spatial_tiler(index idx, TileLens, OutputShape, Padding = {}, Stride = {}, 
             return 0;
     });
     auto tile_origin = generate_array<index_int>(tiler_type::ndim(), [&](auto d) -> index_int {
-        if constexpr(d < 2)
+        if constexpr(d < 2 or Raster)
             return 0;
         else
             return block_multi[d] * tiler_type::output_lens()[d];
@@ -729,6 +764,16 @@ make_spatial_tiler(index idx, TileLens, OutputShape, Padding = {}, Stride = {}, 
     auto lane_index = idx.local;
     if constexpr(LaneCopies > 1)
         lane_index = idx.local % lanes;
+    if constexpr(Raster)
+    {
+        auto lane = runs.multi(block_multi.back() * lanes + lane_index);
+        // A lane past the last row run overflows into dim 0: move it to the rows so it
+        // lies outside the output
+        lane[2] += lane[0] * runs.lens[2];
+        lane[0] = 0;
+        lane[2] *= NRows;
+        return tiler_type{idx, origin, tile_origin, lane};
+    }
     // Lanes are assigned in the output's memory order so a wave stays contiguous; each
     // lane starts its channel vector and its row run at its own multiples
     auto lane =

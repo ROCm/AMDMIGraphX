@@ -533,7 +533,7 @@ TEST_CASE(direct_conv_direct_input_3d)
 static migraphx::value scalar_weights(migraphx::value solution)
 {
     solution["scalar_weights"] = true;
-    return direct_input(std::move(solution));
+    return direct_input(solution);
 }
 
 // One lane copy uses no shared memory at all; each 3x3 filter loads as 8 taps and 1
@@ -617,6 +617,206 @@ TEST_CASE(direct_conv_scalar_weights_3d)
                            w_shape,
                            {{1, 1, 1, 1, 1, 1}},
                            scalar_weights(config(8, 8, 1, 2, 4, 4, 2, 2))));
+}
+
+// Weights stored as (C, k..., K), so the output channels of a tap are adjacent
+static migraphx::shape channel_runs(migraphx::shape::type_t t, const std::vector<std::size_t>& lens)
+{
+    std::vector<int64_t> perm(lens.size(), 0);
+    std::iota(perm.begin(), perm.end() - 1, 1);
+    return migraphx::shape::from_permutation(t, lens, perm);
+}
+
+// Each tap loads the 16 output channels of a lane as one run
+TEST_CASE(direct_conv_scalar_weights_channel_runs)
+{
+    if(not supports_direct_input())
+        return;
+    migraphx::shape x_shape{migraphx::shape::float_type, {2, 8, 9, 10}};
+    auto w_shape = channel_runs(migraphx::shape::float_type, {32, 8, 3, 3});
+    EXPECT(verify_solution("direct_conv_scalar_weights_channel_runs",
+                           x_shape,
+                           w_shape,
+                           {{1, 1, 1, 1}},
+                           scalar_weights(config(8, 8, 1, 2, 16, 16, 8))));
+}
+
+// Runs of 8 output channels with four lane copies and a stride
+TEST_CASE(direct_conv_scalar_weights_channel_runs_split)
+{
+    if(not supports_direct_input())
+        return;
+    migraphx::shape x_shape{migraphx::shape::float_type, {2, 16, 18, 20}};
+    auto w_shape = channel_runs(migraphx::shape::float_type, {16, 16, 3, 3});
+    EXPECT(verify_solution("direct_conv_scalar_weights_channel_runs_split",
+                           x_shape,
+                           w_shape,
+                           {{1, 1, 1, 1}, {2, 2}},
+                           scalar_weights(config(2, 32, 1, 2, 8, 8, 4, 4))));
+}
+
+// Staged weights copy from any layout
+TEST_CASE(direct_conv_channel_runs_staged)
+{
+    migraphx::shape x_shape{migraphx::shape::float_type, {2, 6, 9, 10}};
+    auto w_shape = channel_runs(migraphx::shape::float_type, {16, 6, 3, 3});
+    EXPECT(verify_solution("direct_conv_channel_runs_staged",
+                           x_shape,
+                           w_shape,
+                           {{1, 1, 1, 1}},
+                           config(4, 8, 2, 2, 8, 4, 2)));
+    if(not supports_direct_input())
+        return;
+    EXPECT(verify_solution("direct_conv_channel_runs_staged",
+                           x_shape,
+                           w_shape,
+                           {{1, 1, 1, 1}},
+                           direct_input(config(4, 8, 2, 2, 8, 4, 2))));
+}
+
+static migraphx::value k_fastest(migraphx::value solution)
+{
+    solution["k_fastest"] = true;
+    return solution;
+}
+
+// Blocks numbered with the output channels fastest: three channel tiles with a partial
+// last one, two batches and partial spatial tiles
+TEST_CASE(direct_conv_k_fastest)
+{
+    migraphx::shape x_shape{migraphx::shape::float_type, {2, 6, 9, 10}};
+    migraphx::shape w_shape{migraphx::shape::float_type, {20, 6, 3, 3}};
+    EXPECT(verify_solution("direct_conv_k_fastest",
+                           x_shape,
+                           w_shape,
+                           {{1, 1, 1, 1}},
+                           k_fastest(config(4, 8, 2, 2, 8, 4, 2))));
+}
+
+TEST_CASE(direct_conv_k_fastest_scalar_weights)
+{
+    if(not supports_direct_input())
+        return;
+    migraphx::shape x_shape{migraphx::shape::float_type, {2, 6, 9, 10}};
+    migraphx::shape w_shape{migraphx::shape::float_type, {12, 6, 3, 3}};
+    EXPECT(verify_solution("direct_conv_k_fastest_scalar_weights",
+                           x_shape,
+                           w_shape,
+                           {{1, 1, 1, 1}},
+                           k_fastest(scalar_weights(config(4, 16, 2, 2, 4, 4, 2, 3)))));
+}
+
+// A block's lanes are consecutive row runs across the whole output instead of a tile
+static migraphx::value raster(migraphx::value solution)
+{
+    solution["raster"] = true;
+    return solution;
+}
+
+// 5 row runs of 10 columns leave 14 lanes of each channel block outside the output, the
+// last run holds one row, and two batches follow each other
+TEST_CASE(direct_conv_raster)
+{
+    if(not supports_direct_input())
+        return;
+    migraphx::shape x_shape{migraphx::shape::float_type, {2, 6, 9, 10}};
+    migraphx::shape w_shape{migraphx::shape::float_type, {8, 6, 3, 3}};
+    EXPECT(verify_solution("direct_conv_raster",
+                           x_shape,
+                           w_shape,
+                           {{1, 1, 1, 1}},
+                           raster(scalar_weights(config(1, 64, 1, 2, 4, 4, 6)))));
+}
+
+// Several blocks per channel vector with a stride and no padding, where the lanes outside
+// the output read past the input unchecked
+TEST_CASE(direct_conv_raster_stride_no_padding)
+{
+    if(not supports_direct_input())
+        return;
+    migraphx::shape x_shape{migraphx::shape::float_type, {1, 4, 37, 45}};
+    migraphx::shape w_shape{migraphx::shape::float_type, {8, 4, 3, 3}};
+    EXPECT(verify_solution("direct_conv_raster_stride_no_padding",
+                           x_shape,
+                           w_shape,
+                           {{0, 0, 0, 0}, {2, 2}},
+                           raster(k_fastest(scalar_weights(config(1, 64, 1, 2, 4, 4, 4))))));
+}
+
+// Staged weights with lanes in row order
+TEST_CASE(direct_conv_raster_staged_weights)
+{
+    if(not supports_direct_input())
+        return;
+    migraphx::shape x_shape{migraphx::shape::half_type, {1, 4, 13, 17}};
+    migraphx::shape w_shape{migraphx::shape::half_type, {8, 4, 3, 3}};
+    EXPECT(verify_solution("direct_conv_raster_staged_weights",
+                           x_shape,
+                           w_shape,
+                           {{1, 1, 1, 1}},
+                           raster(direct_input(config(1, 64, 1, 4, 4, 4, 2)))));
+}
+
+// The row runs cover the two dims after the rows
+TEST_CASE(direct_conv_raster_3d)
+{
+    if(not supports_direct_input())
+        return;
+    migraphx::shape x_shape{migraphx::shape::float_type, {1, 4, 5, 9, 10}};
+    migraphx::shape w_shape{migraphx::shape::float_type, {4, 4, 3, 3, 3}};
+    EXPECT(verify_solution("direct_conv_raster_3d",
+                           x_shape,
+                           w_shape,
+                           {{1, 1, 1, 1, 1, 1}},
+                           raster(scalar_weights(config(1, 64, 1, 2, 4, 4, 2, 2)))));
+}
+
+// Every lane copy adds the partial sums of a share of the accumulators and stores them
+static migraphx::value split_store(migraphx::value solution)
+{
+    solution["split_store"] = true;
+    return solution;
+}
+
+// Four copies share the eight accumulators of a lane
+TEST_CASE(direct_conv_split_store)
+{
+    if(not supports_direct_input())
+        return;
+    migraphx::shape x_shape{migraphx::shape::float_type, {2, 16, 18, 20}};
+    migraphx::shape w_shape{migraphx::shape::float_type, {8, 16, 3, 3}};
+    EXPECT(verify_solution("direct_conv_split_store",
+                           x_shape,
+                           w_shape,
+                           {{1, 1, 1, 1}, {2, 2}},
+                           split_store(scalar_weights(config(2, 32, 1, 2, 4, 4, 4, 4)))));
+}
+
+// Eight copies of three accumulators leave copies without a share, in row order
+TEST_CASE(direct_conv_split_store_raster)
+{
+    if(not supports_direct_input())
+        return;
+    migraphx::shape x_shape{migraphx::shape::float_type, {1, 16, 13, 17}};
+    migraphx::shape w_shape{migraphx::shape::float_type, {3, 16, 5, 5}};
+    EXPECT(verify_solution("direct_conv_split_store_raster",
+                           x_shape,
+                           w_shape,
+                           {{2, 2, 2, 2}},
+                           split_store(raster(scalar_weights(config(1, 64, 1, 1, 3, 3, 2, 8))))));
+}
+
+// A staged halo with two columns per lane and a partial last channel tile, whose missing
+// channels are not stored
+TEST_CASE(direct_conv_split_store_staged)
+{
+    auto x_shape = channels_last(migraphx::shape::float_type, {2, 16, 11, 12});
+    auto w_shape = channels_last(migraphx::shape::float_type, {12, 16, 3, 3});
+    EXPECT(verify_solution("direct_conv_split_store_staged",
+                           x_shape,
+                           w_shape,
+                           {{1, 1, 1, 1}},
+                           split_store(config(2, 16, 2, 2, 8, 4, 4, 2))));
 }
 
 // Without a solution the kernel compiles with the first default candidate

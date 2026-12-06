@@ -59,7 +59,7 @@ extern "C" {
 MIGRAPHX_GLOBAL void ${kernel}(${params})
 {
     transform_args(make_tensors(), rotate_last())(${args})([](auto output, auto x, auto w, auto... inputs) {
-        direct_conv<index_ints<${tile}>, ${noutputs}, ${tile_k}, ${nrows}, ${kvec}, ${tile_c}, ${csplit}, ${direct_input}, ${scalar_weights}>(index_ints<${tile}>{}, index_ints<${padding}>{}, index_ints<${stride}>{}, index_ints<${dilation}>{}, ${post}, output, x, w, inputs...);
+        direct_conv<index_ints<${tile}>, ${noutputs}, ${tile_k}, ${nrows}, ${kvec}, ${tile_c}, ${csplit}, ${direct_input}, ${scalar_weights}, ${k_fastest}, ${raster}, ${split_store}>(index_ints<${tile}>{}, index_ints<${padding}>{}, index_ints<${stride}>{}, index_ints<${dilation}>{}, ${post}, output, x, w, inputs...);
     });
 }
 
@@ -106,6 +106,15 @@ struct direct_conv_config
     // Nothing is staged: each wave reads the weights of its one lane vector of output
     // channels from global memory
     bool scalar_weights = false;
+    // Blocks are numbered with the output channels fastest instead of the spatial tiles, so
+    // the blocks that read the same input positions run together
+    bool k_fastest = false;
+    // A block's tile_h * tile_w lanes are consecutive row runs in row order across the whole
+    // output instead of a tile
+    bool raster = false;
+    // Every lane copy adds the partial sums of a share of the accumulators and stores them,
+    // instead of the first copy finishing all of them
+    bool split_store = false;
 
     template <class Self, class F>
     static auto reflect(Self& self, F f)
@@ -119,7 +128,10 @@ struct direct_conv_config
                     f(self.tile_c, "tile_c"),
                     f(self.csplit, "csplit"),
                     f(self.direct_input, "direct_input"),
-                    f(self.scalar_weights, "scalar_weights"));
+                    f(self.scalar_weights, "scalar_weights"),
+                    f(self.k_fastest, "k_fastest"),
+                    f(self.raster, "raster"),
+                    f(self.split_store, "split_store"));
     }
 
     std::size_t lanes() const { return tile_h * tile_w * (tile_k / kvec); }
@@ -267,7 +279,8 @@ struct direct_conv_problem
         auto w_vec        = c.kvec * dot_size * type_size();
         std::size_t align = w_vec > 16 and is_power_of_2(w_vec) ? w_vec : 16;
         auto halo         = std::max(halo_elements(c) * c.stage_c(), std::size_t{1}) * type_size();
-        auto partials     = (c.csplit - 1) * c.accumulators() * c.lanes() * sizeof(float);
+        auto copies       = c.split_store ? c.csplit : c.csplit - 1;
+        auto partials     = copies * c.accumulators() * c.lanes() * sizeof(float);
         auto weights      = c.scalar_weights ? 1 : c.tile_k * taps() * c.stage_c();
         return ceil_mul_of(std::max(halo, partials), align) +
                ceil_mul_of(weights * type_size(), align);
@@ -290,14 +303,34 @@ struct direct_conv_problem
                inputs.front().bytes() <= (std::size_t{1} << 30);
     }
 
+    // Whether a block's lanes can run in row order across the output: they read the input
+    // from global memory, as no halo covers them, and take one column each
+    bool supports_raster(const direct_conv_config& c) const
+    {
+        return c.direct_input and c.noutputs == 1 and c.tile_k == c.kvec;
+    }
+
+    // Row runs of one output channel
+    std::size_t row_runs(const direct_conv_config& c) const
+    {
+        const auto& out_lens = inputs.back().lens();
+        return std::accumulate(out_lens.begin() + 3,
+                               out_lens.end(),
+                               integer_divide_ceil(out_lens[2], c.nrows),
+                               std::multiplies<>{});
+    }
+
     std::size_t num_blocks(const direct_conv_config& c) const
     {
         const auto& out_lens = inputs.back().lens();
-        auto tile            = output_tile(c);
+        auto channel_blocks  = out_lens[0] * integer_divide_ceil(out_lens[1], c.tile_k);
+        if(c.raster)
+            return channel_blocks * integer_divide_ceil(row_runs(c), c.tile_h * c.tile_w);
+        auto tile = output_tile(c);
         return std::inner_product(out_lens.begin() + 2,
                                   out_lens.end(),
                                   tile.begin(),
-                                  out_lens[0] * integer_divide_ceil(out_lens[1], c.tile_k),
+                                  channel_blocks,
                                   std::multiplies<>{},
                                   integer_divide_ceil);
     }
@@ -318,9 +351,14 @@ struct direct_conv_problem
             return false;
         if(c.scalar_weights and not supports_scalar_weights(c))
             return false;
+        if(c.raster and not supports_raster(c))
+            return false;
+        if(c.split_store and c.csplit < 2)
+            return false;
         // Power-of-two channel vectors staged in shared memory load as one vector, which it
-        // only aligns up to 16 bytes; other widths load element by element
-        if(c.kvec > 8)
+        // only aligns up to 16 bytes; other widths load element by element. Weights read
+        // from global memory stay in scalar registers, which leaves room for wider lanes.
+        if(c.kvec > (c.scalar_weights ? 16 : 8))
             return false;
         if(not c.scalar_weights and is_power_of_2(c.kvec) and c.kvec * type_size() > 16)
             return false;
@@ -516,27 +554,73 @@ struct direct_conv_solutions
     // lane vector's filters are held in scalar registers, measured up to 147 weights (64->3
     // 7x7). A filter must load as a few wide runs: its taps are adjacent in standard weights,
     // and one load per weight was slower than staged weights, which rules out few taps.
+    // In weights whose output channels are adjacent instead, each tap loads a lane vector
+    // as one run where it is used, so lanes take 8 or 16 channels (gfx1201 3x3 with 16
+    // against 8 of standard weights: 256->256 stride 2 at 128x128 1.18x, 128->128 at
+    // 128x128 1.11x; 16 of standard weights lose 10-35% with lane copies).
     std::vector<std::size_t> scalar_kvecs() const
     {
-        if(problem.inputs.front().type() != shape::float_type)
+        if(problem.inputs.front().type() != shape::float_type or problem.taps() < 9)
             return {};
-        if(not problem.inputs[1].standard() or problem.taps() < 9)
-            return {};
+        const auto& w                       = problem.inputs[1];
         std::vector<std::size_t> candidates = {4, 8};
+        std::size_t max_weights             = 150;
+        if(not w.standard())
+        {
+            if(w.strides().front() != 1)
+                return {};
+            candidates  = {8, 16};
+            max_weights = 200;
+        }
         if(problem.out_channels() <= 8)
             candidates = {problem.out_channels()};
         std::vector<std::size_t> result;
         std::copy_if(
             candidates.begin(), candidates.end(), std::back_inserter(result), [&](auto kvec) {
-                return problem.out_channels() % kvec == 0 and kvec * problem.taps() <= 150;
+                return problem.out_channels() % kvec == 0 and kvec * problem.taps() <= max_weights;
             });
         return result;
+    }
+
+    // A scalar-weight configuration with each number of lane copies worth tuning, and the
+    // options that pay for the problem's size (gfx1201 fp32 3x3, alone):
+    //   - Blocks numbered with the output channels fastest once the input is larger than
+    //     16MB (stride 2 128->256 at 400x400 1.4-2.4x, 64->64 at 512x512 1.05x; smaller
+    //     inputs tie or lose up to 6%).
+    //   - The store split over the most lane copies when the output has up to two elements
+    //     per device thread (96->3 at 128x128 1.09x, 48->3 5x5 at 128x128 1.12x; 128->32 at
+    //     128x128 0.98x).
+    void add_scalar_variants(direct_conv_config c)
+    {
+        auto copies = csplits(c);
+        for(auto csplit : copies)
+        {
+            c.csplit = csplit;
+            c.tile_c = fit_tile_c(c, problem.in_channels());
+            add(c);
+            if(problem.inputs.front().bytes() > (std::size_t{1} << 24))
+            {
+                auto fastest      = c;
+                fastest.k_fastest = true;
+                add(fastest);
+            }
+            if(csplit >= 4 and csplit == copies[1] and
+               problem.inputs.back().elements() <= 2 * max_threads)
+            {
+                auto split        = c;
+                split.split_store = true;
+                add(split);
+            }
+        }
     }
 
     // Lanes that read the input and the weights from global memory, so nothing is staged:
     // blocks of one lane vector of output channels over tiles of one or two waves. On gfx1201
     // fp32 channels-first these beat staged weights on all 18 shapes tuned (3x3 stride 2
-    // 1.2-1.4x, 48->3 5x5 1.1-1.5x, 64->3 7x7 1.1x).
+    // 1.2-1.4x, 48->3 5x5 1.1-1.5x, 64->3 7x7 1.1x). One wave of lanes in row order across
+    // the output instead of a tile is the tuner's pick where tiles do not divide the output
+    // or the input is large (3x3 stride 2 128->128 at 40x30 1.1x with a split store, 3x3
+    // 128->128 at 256x256).
     void add_scalar_weights(const std::vector<std::size_t>& kvecs,
                             const std::vector<std::size_t>& row_runs)
     {
@@ -549,8 +633,13 @@ struct direct_conv_solutions
             for(auto [tile_h, tile_w] : tiles)
             {
                 for(auto nrows : row_runs)
-                    add_channel_tiles({tile_h, tile_w, 1, nrows, kvec, kvec, 1, 1, true, true},
-                                      {problem.in_channels()});
+                    add_scalar_variants({tile_h, tile_w, 1, nrows, kvec, kvec, 1, 1, true, true});
+            }
+            for(auto nrows : row_runs)
+            {
+                direct_conv_config c{1, wave, 1, nrows, kvec, kvec, 1, 1, true, true};
+                c.raster = true;
+                add_scalar_variants(c);
             }
         }
     }
@@ -695,6 +784,9 @@ struct direct_conv_compiler : compiler<direct_conv_compiler>
                                        {"csplit", std::to_string(config.csplit)},
                                        {"direct_input", config.direct_input ? "true" : "false"},
                                        {"scalar_weights", config.scalar_weights ? "true" : "false"},
+                                       {"k_fastest", config.k_fastest ? "true" : "false"},
+                                       {"raster", config.raster ? "true" : "false"},
+                                       {"split_store", config.split_store ? "true" : "false"},
                                        {"padding", to_string_range(problem.padding)},
                                        {"stride", to_string_range(problem.stride)},
                                        {"dilation", to_string_range(problem.dilation)},

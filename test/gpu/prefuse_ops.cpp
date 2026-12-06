@@ -365,6 +365,239 @@ static migraphx::gpu::device_description gfx1201() { return {.arch = "gfx1201", 
 // 304 compute units with MFMA for fp32 and fp16
 static migraphx::gpu::device_description gfx942() { return {.arch = "gfx942", .num_cu = 304}; }
 
+// Constant fp32 3x3 weights with a multiple of 16 output channels are stored with the output
+// channels of each tap adjacent where the kernel reads them from global memory
+TEST_CASE(direct_conv_channel_run_weights)
+{
+    migraphx::gpu::context ctx{gfx1201()};
+    migraphx::shape xs{migraphx::shape::float_type, {1, 8, 64, 64}};
+    migraphx::shape ws{migraphx::shape::float_type, {32, 8, 3, 3}};
+    migraphx::value attrs = {{"padding", {1, 1, 1, 1}}, {"stride", {2, 2}}, {"dilation", {1, 1}}};
+    auto weights          = migraphx::generate_literal(ws, 1);
+    migraphx::module m1;
+    {
+        auto x    = m1.add_parameter("x", xs);
+        auto w    = m1.add_literal(weights);
+        auto conv = m1.add_instruction(migraphx::make_op("convolution", attrs), x, w);
+        m1.add_return({conv});
+    }
+    migraphx::run_passes(m1,
+                         {migraphx::gpu::prefuse_ops{.ctx = &ctx, .enable_direct_conv = true},
+                          migraphx::dead_code_elimination{}});
+
+    migraphx::module m2;
+    {
+        auto x    = m2.add_parameter("x", xs);
+        auto w    = m2.add_literal(migraphx::literal::from_standard_buffer(
+            migraphx::shape::from_permutation(ws.type(), ws.lens(), {1, 2, 3, 0}),
+            weights.data(),
+            ws.bytes()));
+        auto conv = m2.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w);
+        m2.add_return({conv});
+    }
+    EXPECT(m1 == m2);
+}
+
+// A strided 3x3 convolution over a 64MB input is past the size the kernel takes with standard
+// weights, and offloaded when its constant weights give lanes of 16 output channels
+TEST_CASE(direct_conv_channel_run_weights_large_input)
+{
+    migraphx::gpu::context ctx{gfx1201()};
+    migraphx::shape xs{migraphx::shape::float_type, {1, 64, 512, 512}};
+    migraphx::shape ws{migraphx::shape::float_type, {64, 64, 3, 3}};
+    migraphx::value attrs = {{"padding", {1, 1, 1, 1}}, {"stride", {2, 2}}, {"dilation", {1, 1}}};
+    auto weights          = migraphx::generate_literal(ws, 1);
+    migraphx::module m1;
+    {
+        auto x    = m1.add_parameter("x", xs);
+        auto w    = m1.add_literal(weights);
+        auto conv = m1.add_instruction(migraphx::make_op("convolution", attrs), x, w);
+        m1.add_return({conv});
+    }
+    migraphx::run_passes(
+        m1, {migraphx::gpu::prefuse_ops{.ctx = &ctx}, migraphx::dead_code_elimination{}});
+
+    migraphx::module m2;
+    {
+        auto x    = m2.add_parameter("x", xs);
+        auto w    = m2.add_literal(migraphx::literal::from_standard_buffer(
+            migraphx::shape::from_permutation(ws.type(), ws.lens(), {1, 2, 3, 0}),
+            weights.data(),
+            ws.bytes()));
+        auto conv = m2.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w);
+        m2.add_return({conv});
+    }
+    EXPECT(m1 == m2);
+
+    EXPECT(not offloads_direct_conv(gfx1201(), xs, ws, attrs));
+}
+
+// 24 output channels do not fill lanes of 16, so the weights stay standard
+TEST_CASE(direct_conv_channel_run_weights_other_channels)
+{
+    migraphx::gpu::context ctx{gfx1201()};
+    migraphx::shape xs    = {migraphx::shape::float_type, {1, 8, 64, 64}};
+    migraphx::shape ws    = {migraphx::shape::float_type, {24, 8, 3, 3}};
+    migraphx::value attrs = {{"padding", {1, 1, 1, 1}}, {"stride", {1, 1}}, {"dilation", {1, 1}}};
+    migraphx::module m1;
+    {
+        auto x    = m1.add_parameter("x", xs);
+        auto w    = m1.add_literal(migraphx::generate_literal(ws, 1));
+        auto conv = m1.add_instruction(migraphx::make_op("convolution", attrs), x, w);
+        m1.add_return({conv});
+    }
+    migraphx::run_passes(m1,
+                         {migraphx::gpu::prefuse_ops{.ctx = &ctx, .enable_direct_conv = true},
+                          migraphx::dead_code_elimination{}});
+
+    migraphx::module m2;
+    {
+        auto x    = m2.add_parameter("x", xs);
+        auto w    = m2.add_literal(migraphx::generate_literal(ws, 1));
+        auto conv = m2.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w);
+        m2.add_return({conv});
+    }
+    EXPECT(m1 == m2);
+}
+
+// Only 3x3 filters take the other weight layout
+TEST_CASE(direct_conv_channel_run_weights_5x5)
+{
+    migraphx::gpu::context ctx{gfx1201()};
+    migraphx::shape xs    = {migraphx::shape::float_type, {1, 8, 64, 64}};
+    migraphx::shape ws    = {migraphx::shape::float_type, {32, 8, 5, 5}};
+    migraphx::value attrs = {{"padding", {2, 2, 2, 2}}, {"stride", {1, 1}}, {"dilation", {1, 1}}};
+    migraphx::module m1;
+    {
+        auto x    = m1.add_parameter("x", xs);
+        auto w    = m1.add_literal(migraphx::generate_literal(ws, 1));
+        auto conv = m1.add_instruction(migraphx::make_op("convolution", attrs), x, w);
+        m1.add_return({conv});
+    }
+    migraphx::run_passes(m1,
+                         {migraphx::gpu::prefuse_ops{.ctx = &ctx, .enable_direct_conv = true},
+                          migraphx::dead_code_elimination{}});
+
+    migraphx::module m2;
+    {
+        auto x    = m2.add_parameter("x", xs);
+        auto w    = m2.add_literal(migraphx::generate_literal(ws, 1));
+        auto conv = m2.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w);
+        m2.add_return({conv});
+    }
+    EXPECT(m1 == m2);
+}
+
+// A 1x9 filter has as many taps as a 3x3 one and keeps its weights
+TEST_CASE(direct_conv_channel_run_weights_1x9)
+{
+    migraphx::gpu::context ctx{gfx1201()};
+    migraphx::shape xs    = {migraphx::shape::float_type, {1, 8, 64, 64}};
+    migraphx::shape ws    = {migraphx::shape::float_type, {32, 8, 1, 9}};
+    migraphx::value attrs = {{"padding", {0, 4, 0, 4}}, {"stride", {1, 1}}, {"dilation", {1, 1}}};
+    migraphx::module m1;
+    {
+        auto x    = m1.add_parameter("x", xs);
+        auto w    = m1.add_literal(migraphx::generate_literal(ws, 1));
+        auto conv = m1.add_instruction(migraphx::make_op("convolution", attrs), x, w);
+        m1.add_return({conv});
+    }
+    migraphx::run_passes(m1,
+                         {migraphx::gpu::prefuse_ops{.ctx = &ctx, .enable_direct_conv = true},
+                          migraphx::dead_code_elimination{}});
+
+    migraphx::module m2;
+    {
+        auto x    = m2.add_parameter("x", xs);
+        auto w    = m2.add_literal(migraphx::generate_literal(ws, 1));
+        auto conv = m2.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w);
+        m2.add_return({conv});
+    }
+    EXPECT(m1 == m2);
+}
+
+// Half weights are staged in shared memory, which copies from any layout
+TEST_CASE(direct_conv_channel_run_weights_half)
+{
+    migraphx::gpu::context ctx{gfx1201()};
+    migraphx::shape xs    = {migraphx::shape::half_type, {1, 8, 64, 64}};
+    migraphx::shape ws    = {migraphx::shape::half_type, {32, 8, 3, 3}};
+    migraphx::value attrs = {{"padding", {1, 1, 1, 1}}, {"stride", {1, 1}}, {"dilation", {1, 1}}};
+    migraphx::module m1;
+    {
+        auto x    = m1.add_parameter("x", xs);
+        auto w    = m1.add_literal(migraphx::generate_literal(ws, 1));
+        auto conv = m1.add_instruction(migraphx::make_op("convolution", attrs), x, w);
+        m1.add_return({conv});
+    }
+    migraphx::run_passes(m1,
+                         {migraphx::gpu::prefuse_ops{.ctx = &ctx, .enable_direct_conv = true},
+                          migraphx::dead_code_elimination{}});
+
+    migraphx::module m2;
+    {
+        auto x    = m2.add_parameter("x", xs);
+        auto w    = m2.add_literal(migraphx::generate_literal(ws, 1));
+        auto conv = m2.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w);
+        m2.add_return({conv});
+    }
+    EXPECT(m1 == m2);
+}
+
+// Channels-last inputs are not read from global memory
+TEST_CASE(direct_conv_channel_run_weights_channels_last)
+{
+    migraphx::gpu::context ctx{gfx1201()};
+    migraphx::shape xs    = nhwc(migraphx::shape::float_type, {1, 8, 64, 64});
+    migraphx::shape ws    = nhwc(migraphx::shape::float_type, {32, 8, 3, 3});
+    migraphx::value attrs = {{"padding", {1, 1, 1, 1}}, {"stride", {1, 1}}, {"dilation", {1, 1}}};
+    migraphx::module m1;
+    {
+        auto x    = m1.add_parameter("x", xs);
+        auto w    = m1.add_literal(migraphx::generate_literal(ws, 1));
+        auto conv = m1.add_instruction(migraphx::make_op("convolution", attrs), x, w);
+        m1.add_return({conv});
+    }
+    migraphx::run_passes(m1,
+                         {migraphx::gpu::prefuse_ops{.ctx = &ctx, .enable_direct_conv = true},
+                          migraphx::dead_code_elimination{}});
+
+    migraphx::module m2;
+    {
+        auto x    = m2.add_parameter("x", xs);
+        auto w    = m2.add_literal(migraphx::generate_literal(ws, 1));
+        auto conv = m2.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w);
+        m2.add_return({conv});
+    }
+    EXPECT(m1 == m2);
+}
+
+// Weights computed at runtime are not copied into another layout
+TEST_CASE(direct_conv_channel_run_weights_parameter)
+{
+    migraphx::gpu::context ctx{gfx1201()};
+    migraphx::shape xs{migraphx::shape::float_type, {1, 8, 64, 64}};
+    migraphx::shape ws{migraphx::shape::float_type, {32, 8, 3, 3}};
+    migraphx::value attrs = {{"padding", {1, 1, 1, 1}}, {"stride", {1, 1}}, {"dilation", {1, 1}}};
+    migraphx::module m1;
+    {
+        auto x = m1.add_parameter("x", xs);
+        auto w = m1.add_parameter("w", ws);
+        m1.add_return({m1.add_instruction(migraphx::make_op("convolution", attrs), x, w)});
+    }
+    migraphx::run_passes(m1,
+                         {migraphx::gpu::prefuse_ops{.ctx = &ctx, .enable_direct_conv = true},
+                          migraphx::dead_code_elimination{}});
+
+    migraphx::module m2;
+    {
+        auto x = m2.add_parameter("x", xs);
+        auto w = m2.add_parameter("w", ws);
+        m2.add_return({m2.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w)});
+    }
+    EXPECT(m1 == m2);
+}
+
 // Without matrix instructions: fp32 5x5 filters, fp32 channels-last 3x3 filters and strided
 // 4x4 filters with up to 16 output channels. With WMMA: fp16 filters of at least 25 taps in
 // either layout, dilated or with up to 6 output channels for 7x7
@@ -597,10 +830,14 @@ TEST_CASE(direct_conv_ahead_of_winograd)
     migraphx::run_passes(
         m1, {migraphx::gpu::prefuse_ops{.ctx = &ctx}, migraphx::dead_code_elimination{}});
 
+    // Its 64 output channels are stored adjacent for each tap
     migraphx::module m2;
     {
         auto x    = m2.add_parameter("x", xs);
-        auto w    = m2.add_literal(migraphx::generate_literal(ws, 1));
+        auto w    = m2.add_literal(migraphx::literal::from_standard_buffer(
+            migraphx::shape::from_permutation(ws.type(), ws.lens(), {1, 2, 3, 0}),
+            migraphx::generate_literal(ws, 1).data(),
+            ws.bytes()));
         auto conv = m2.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w);
         m2.add_return({conv});
     }

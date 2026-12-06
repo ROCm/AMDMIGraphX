@@ -393,6 +393,25 @@ struct direct_conv_filters
     array<type, KVec * direct_conv_tap_shape<Weights>().elements()> values;
 };
 
+// Whether the output channels of one input channel and tap are consecutive in memory
+template <class Weights>
+constexpr bool direct_conv_channels_contiguous()
+{
+    return get_shape_c<Weights>{}.strides[0] == 1;
+}
+
+// The weights of a block's output channels for one input channel, left in global memory
+// where each tap's channels are one run
+template <class Weights>
+struct direct_conv_channel_runs
+{
+    using type       = typename Weights::type;
+    using shape_type = get_shape_c<Weights>;
+
+    // The block's first output channel at the first tap
+    const type* taps;
+};
+
 // Staged weights are read tap by tap
 template <index_int KVec, class Weights>
 __device__ auto direct_conv_channel_weights(Weights w_ch, index_int)
@@ -401,7 +420,8 @@ __device__ auto direct_conv_channel_weights(Weights w_ch, index_int)
 }
 
 // Global weights load a whole filter per output channel when its taps are consecutive, as
-// each separate load computes its own address
+// each separate load computes its own address. When the output channels are consecutive
+// instead, they stay in memory and each tap loads its channels as one run where it is used.
 template <index_int KVec, class Weights>
 __device__ auto direct_conv_channel_weights(const direct_conv_block_weights<Weights>& w_blk,
                                             index_int channel)
@@ -410,25 +430,36 @@ __device__ auto direct_conv_channel_weights(const direct_conv_block_weights<Weig
     constexpr auto s         = get_shape_c<Weights>{};
     constexpr auto tap_shape = direct_conv_tap_shape<Weights>();
     constexpr index_int taps = tap_shape.elements();
-    direct_conv_filters<Weights, KVec> result;
-    repeat(_c<KVec>, [&](auto v) {
-        auto pos = tap_shape.multi(0);
-        pos[0]   = w_blk.k + v;
-        pos[1]   = w_blk.channel + channel;
-        if constexpr(direct_conv_taps_contiguous<Weights>())
-        {
-            const type* filter = w_blk.w.data() + s.index(pos);
-            auto values        = direct_conv_load_run<taps>(filter);
-            repeat(_c<taps>, [&](auto i) { result.values[v * taps + i] = values[i]; });
-        }
-        else
-        {
-            repeat(_c<taps>, [&](auto i) {
-                result.values[v * taps + i] = w_blk.w[pos + tap_shape.multi(i)];
-            });
-        }
-    });
-    return result;
+    if constexpr(direct_conv_channels_contiguous<Weights>() and
+                 not direct_conv_taps_contiguous<Weights>())
+    {
+        auto first = tap_shape.multi(0);
+        first[0]   = w_blk.k;
+        first[1]   = w_blk.channel + channel;
+        return direct_conv_channel_runs<Weights>{w_blk.w.data() + s.index(first)};
+    }
+    else
+    {
+        direct_conv_filters<Weights, KVec> result;
+        repeat(_c<KVec>, [&](auto v) {
+            auto pos = tap_shape.multi(0);
+            pos[0]   = w_blk.k + v;
+            pos[1]   = w_blk.channel + channel;
+            if constexpr(direct_conv_taps_contiguous<Weights>())
+            {
+                const type* filter = w_blk.w.data() + s.index(pos);
+                auto values        = direct_conv_load_run<taps>(filter);
+                repeat(_c<taps>, [&](auto i) { result.values[v * taps + i] = values[i]; });
+            }
+            else
+            {
+                repeat(_c<taps>, [&](auto i) {
+                    result.values[v * taps + i] = w_blk.w[pos + tap_shape.multi(i)];
+                });
+            }
+        });
+        return result;
+    }
 }
 
 // The weights of the block's KVec output channels at the taps of w_multi
@@ -446,6 +477,17 @@ __device__ auto direct_conv_load_weights(const direct_conv_filters<Weights, KVec
         values[v] = filters.values[v * tap_shape.elements() + tap_shape.index(tap)];
     });
     return values;
+}
+
+// The weights of the block's KVec output channels at the taps of w_multi, read as one run
+template <index_int KVec, index_int D, class Weights, class Pos>
+__device__ auto direct_conv_load_weights(const direct_conv_channel_runs<Weights>& runs, Pos w_multi)
+{
+    static_assert(D == 1, "Channel pairs are not adjacent in the weights");
+    auto tap = w_multi;
+    tap[0]   = 0;
+    tap[1]   = 0;
+    return direct_conv_load_run<KVec>(runs.taps + get_shape_c<Weights>{}.index(tap));
 }
 
 // The weights the lanes read for the stage of input channels starting at `channel`: staged
@@ -611,6 +653,63 @@ __device__ array<float, N> direct_conv_sum_splits(index idx, array<float, N> acc
     return acc;
 }
 
+// Add the partial sums of a block's CSplit lane copies through shared memory, with every copy
+// finishing a share of the lane's accumulators: it adds their partial sums, applies the fused
+// op and stores them. The waves of the first copy then do no more than the others.
+template <index_int CSplit,
+          index_int NTiles,
+          index_int NRows,
+          index_int KVec,
+          bool Checked,
+          class ConvType,
+          class Tiler,
+          class TileLens,
+          class F,
+          class Output,
+          class Pack,
+          index_int N>
+__device__ void direct_conv_split_store(const Tiler& tiler,
+                                        TileLens,
+                                        F f,
+                                        Output out_ch,
+                                        Pack xs_pack,
+                                        const array<float, N>& acc,
+                                        float* partials)
+{
+    static_assert(N == NTiles * NRows * KVec, "Accumulators of another lane shape");
+    constexpr index_int lanes = Tiler::lane_lens().product();
+    // Lane innermost so a wave writes consecutive words
+    constexpr auto shape     = make_shape(index_ints<CSplit, N, lanes>{});
+    constexpr auto acc_shape = make_shape(index_ints<NTiles, NRows, KVec>{});
+    // A wave holds lanes of one copy, so its share is a scalar
+    const index_int split = __builtin_amdgcn_readfirstlane(tiler.idx.local / lanes);
+    const index_int lane  = tiler.idx.local % lanes;
+    repeat(_c<N>,
+           [&](auto i) { partials[shape.index(array<index_int, 3>{split, i, lane})] = acc[i]; });
+    __syncthreads();
+    xs_pack([&](auto... xs) {
+        repeat(_c<(N + CSplit - 1) / CSplit>, [&](auto j) {
+            const index_int i = split + j * CSplit;
+            if(i >= N)
+                return;
+            float sum = 0;
+            repeat(_c<CSplit>,
+                   [&](auto s) { sum += partials[shape.index(array<index_int, 3>{s, i, lane})]; });
+            auto multi = acc_shape.multi(i);
+            auto pos   = tiler.tile_origin + tiler.lane;
+            pos[pos.size() - 1] += multi[0] * TileLens{}.back();
+            pos[2] += multi[1];
+            pos[1] += multi[2];
+            if constexpr(Checked)
+            {
+                if(not tiler.contains(pos))
+                    return;
+            }
+            out_ch[pos] = f(static_cast<ConvType>(sum), xs[pos]...);
+        });
+    });
+}
+
 // Dense convolution: a block computes KTile output channels over a spatial tile and a lane
 // computes KVec output channels of NRows rows by NTiles strided columns. The input channels
 // are staged CTile * CSplit at a time in shared memory, as halos for the tile and as the
@@ -620,7 +719,10 @@ __device__ array<float, N> direct_conv_sum_splits(index idx, array<float, N> acc
 // and the copies' partial sums are added before the store. With DirectInput only the weights
 // are staged and the lanes read the input from global memory. With ScalarWeights nothing is
 // staged: a block is one lane vector of output channels, so each wave reads its weights
-// from global memory once.
+// from global memory once. KFastest numbers the blocks with the output channels fastest, so
+// the blocks that read the same input run together. With Raster a block's lanes are
+// consecutive row runs across the whole output instead of a tile. With SplitStore every lane
+// copy finishes a share of the accumulators instead of the first copy finishing all of them.
 template <class TileLens,
           index_int NTiles,
           index_int KTile    = 1,
@@ -630,6 +732,9 @@ template <class TileLens,
           index_int CSplit   = 1,
           bool DirectInput   = false,
           bool ScalarWeights = false,
+          bool KFastest      = false,
+          bool Raster        = false,
+          bool SplitStore    = false,
           class Padding,
           class Stride,
           class Dilation,
@@ -655,7 +760,7 @@ __device__ void direct_conv(
     constexpr auto dilation = spatial_steps<ndim>(Dilation{});
     constexpr auto reach    = conv_reach<Weights>(dilation);
     auto idx                = make_index();
-    auto tiler              = make_spatial_tiler<NTiles, KTile, NRows, KVec, CSplit>(
+    auto tiler = make_spatial_tiler<NTiles, KTile, NRows, KVec, CSplit, KFastest, Raster>(
         idx, TileLens{}, get_shape_c<Output>{}, Padding{}, Stride{}, reach);
     using tiler_type          = decltype(tiler);
     constexpr auto stride     = tiler_type::get_stride();
@@ -676,8 +781,9 @@ __device__ void direct_conv(
     // The partial sums of the lane copies reuse the halo's memory after the last channels
     constexpr index_int halo_elements =
         DirectInput ? 1 : tiler_type::template halo_lens_for<input_shape, stage_c>().product();
+    constexpr index_int partial_copies = SplitStore ? CSplit : CSplit - 1;
     constexpr index_int partial_elements =
-        ((CSplit - 1) * naccs * lanes * sizeof(float) + sizeof(type) - 1) / sizeof(type);
+        (partial_copies * naccs * lanes * sizeof(float) + sizeof(type) - 1) / sizeof(type);
     constexpr index_int smem_elements =
         halo_elements > partial_elements ? halo_elements : partial_elements;
     __shared__ uninitialized_buffer<type, smem_elements, 16> smem;
@@ -688,6 +794,11 @@ __device__ void direct_conv(
     static_assert(not ScalarWeights or (DirectInput and KTile == KVec and dot_size == 1 and
                                         not tiler_type::partial_channel_tile()),
                   "Scalar weights need whole blocks of one channel vector and no staging");
+    static_assert(not Raster or DirectInput, "Raster blocks have no halo to stage");
+    static_assert(not SplitStore or (CSplit > 1 and lanes % MIGRAPHX_WAVEFRONTSIZE == 0),
+                  "A split store needs lane copies of whole waves");
+    // Whether some of a lane's outputs can lie outside the block's region
+    constexpr bool checked         = Raster or tiler_type::needs_bounds_check();
     constexpr index_int w_elements = ScalarWeights ? 1 : w_lds_shape.element_space();
     __shared__ uninitialized_buffer<type, w_elements, w_align> wmem;
     auto w_ch = make_tensor_view(wmem.data(), w_lds_shape);
@@ -741,6 +852,18 @@ __device__ void direct_conv(
             __syncthreads();
         }
     }
+    if constexpr(SplitStore)
+    {
+        direct_conv_split_store<CSplit, NTiles, NRows, KVec, checked, type>(
+            tiler,
+            TileLens{},
+            f,
+            tiler.slice(output),
+            pack(tiler.slice(inputs)...),
+            acc,
+            reinterpret_cast<float*>(smem.storage));
+        return;
+    }
     if constexpr(CSplit > 1)
     {
         acc =
@@ -759,7 +882,7 @@ __device__ void direct_conv(
         repeat(_c<NRows>, [&](auto r) {
             auto pos = out_pos;
             pos[2] += r;
-            if constexpr(tiler_type::needs_bounds_check())
+            if constexpr(checked)
             {
                 if(not tiler.contains(pos))
                     return;

@@ -367,6 +367,8 @@ struct direct_conv_traits
     std::size_t lane_copies = 1;
     // Whether the lanes read the input from global memory instead of a staged halo
     bool direct_input = false;
+    // Whether the weights are stored with the output channels of each tap adjacent
+    bool channel_runs = false;
 };
 
 // The kernel reads a standard-layout input from global memory on devices whose buffer loads
@@ -378,6 +380,35 @@ bool direct_conv_reads_input(const std::string& gfx_name,
 {
     return starts_with(gfx_name, "gfx12") and x_shape.standard() and w_shape.standard() and
            x_shape.bytes() <= (std::size_t{1} << 30);
+}
+
+// Where the kernel reads constant fp32 3x3 weights from global memory, its lanes compute 16
+// output channels each when the channels of a tap are adjacent there, which standard weights
+// do not allow (gfx1201 alone, tuned: stride 2 1.01-1.18x up to 16MB inputs and 1.5-3.7x
+// above; stride 1 1.03-1.19x on maps from 64x64 and 0.98-1.01x below). Other filters and
+// output channel counts keep standard weights, which lanes of 4 channels need (64->16 5x5
+// 0.87x).
+bool direct_conv_wants_channel_runs(const std::string& gfx_name,
+                                    instruction_ref input,
+                                    instruction_ref weights)
+{
+    const auto& x_shape = input->get_shape();
+    const auto& w_shape = weights->get_shape();
+    const std::vector<std::size_t> filter(w_shape.lens().begin() + 2, w_shape.lens().end());
+    return weights->can_eval() and direct_conv_reads_input(gfx_name, x_shape, w_shape) and
+           x_shape.type() == shape::float_type and filter == std::vector<std::size_t>{3, 3} and
+           w_shape.lens().front() % 16 == 0;
+}
+
+// Constant (K, C, k...) weights stored as (C, k..., K)
+literal make_channel_run_weights(instruction_ref weights)
+{
+    const auto& s = weights->get_shape();
+    std::vector<int64_t> perm(s.ndim(), 0);
+    std::iota(perm.begin(), perm.end() - 1, 1);
+    auto arg = weights->eval();
+    return literal::from_standard_buffer(
+        shape::from_permutation(s.type(), s.lens(), perm), arg.data(), s.bytes());
 }
 
 // The kernel splits the input channels across 8, 4 or 2 copies of a block's lanes when they
@@ -443,7 +474,13 @@ bool direct_conv_beats_fma(const direct_conv_traits& p)
 //   - Large inputs: strided filters lose from 33MB (128->128 3x3 stride 2 at 256x256 0.80x,
 //     64->64 at 512x512 0.70x, 64->128 at 800x800 0.47x) and win to 16MB (64->64 at 256x256
 //     1.19x, 256->256 at 128x128 1.04x). Unit strides win to 32MB (128->128 3x3 at 256x256
-//     1.08x, 32->32 at 512x512 1.33x) and tie past it (64->64 at 512x512 1.04x).
+//     1.08x, 32->32 at 512x512 1.33x) and tie past it (64->64 at 512x512 1.04x). With
+//     lanes of 16 output channels (direct_conv_wants_channel_runs) and blocks ordered by
+//     tile, both win against the kernels alone at every size measured, to 201MB: stride 2
+//     128->128 at 256x256 1.31x, 64->64 at 512x512 1.30x, 128->256 at 400x400 1.26x, 64->128
+//     at 800x800 1.22x, 8->16 at 1024x1024 1.19x, 16->32 at 1024x1024 1.02x; stride 1 64->64
+//     at 512x512 1.35x, 256->256 at 256x256 1.28x, 48->48 at 1024x1024 1.38x, 32->32 at
+//     1024x1024 1.9x. Those take inputs up to 256MB.
 //   - Unit-stride undilated 3x3 filters, most of which the winograd kernel takes, tie or lose
 //     under 128 outputs per compute unit (512->3 at 16x16 0.78x, 256->3 0.89x, 16->16 1.00x,
 //     48->3 at 32x32 1.07x). Other filters win below that (512->3 3x3 stride 2 at 32x32
@@ -454,7 +491,8 @@ bool direct_input_beats_fma(const direct_conv_traits& p)
         return false;
     if(p.out_channels > 8 and p.taps > 37)
         return false;
-    const std::size_t max_input_bytes = std::size_t{1} << (p.unit_stride ? 25 : 24);
+    const std::size_t max_shift       = p.channel_runs ? 28 : (p.unit_stride ? 25 : 24);
+    const std::size_t max_input_bytes = std::size_t{1} << max_shift;
     if(p.input_bytes > max_input_bytes)
         return false;
     const bool small_filter = p.taps < 16 and p.unit_stride and not p.dilated;
@@ -604,6 +642,8 @@ bool direct_conv_profitable(instruction_ref ins,
     p.dilated          = not all_of(v.at("dilation"), is_one);
     p.lane_copies      = direct_conv_lane_copies(p.in_channels);
     p.direct_input     = direct_conv_reads_input(gfx_name, x_shape, w_shape);
+    p.channel_runs =
+        direct_conv_wants_channel_runs(gfx_name, ins->inputs().front(), ins->inputs().back());
     if(p.taps == 1)
         return false;
     if(output_collapses(ins))
@@ -666,6 +706,8 @@ struct find_direct_convolution
            not direct_conv_profitable(
                ins, v, gfx_name, compute_units, mode == direct_conv_mode::direct_input))
             return;
+        if(direct_conv_wants_channel_runs(gfx_name, input, weights))
+            weights = m.add_literal(make_channel_run_weights(weights));
         m.replace_instruction(ins,
                               direct_conv{v.at("padding").to_vector<std::size_t>(),
                                           v.at("stride").to_vector<std::size_t>(),

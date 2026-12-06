@@ -147,6 +147,7 @@ add_library(migraphx
     rewrite_pooling.cpp
     rewrite_quantization.cpp
     reshape_dims.cpp
+    runtime_shape.cpp
     rewrite_topk.cpp
     schedule.cpp
     select_module.cpp

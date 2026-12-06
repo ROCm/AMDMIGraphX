@@ -22,6 +22,7 @@
  * THE SOFTWARE.
  */
 #include <migraphx/gpu/lower_reshape.hpp>
+#include <migraphx/dim_like.hpp>
 #include <migraphx/matcher.hpp>
 #include <migraphx/module.hpp>
 #include <migraphx/instruction.hpp>
@@ -32,6 +33,7 @@
 #include <migraphx/sym.hpp>
 #include <migraphx/value.hpp>
 #include <algorithm>
+#include <iterator>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -55,6 +57,38 @@ instruction_ref insert_contiguous(module& m, instruction_ref pos, instruction_re
     auto alloc =
         m.insert_instruction(pos, make_op("allocate", {{"shape", to_value(output_shape)}}));
     return m.insert_instruction(pos, make_op("gpu::contiguous"), input, alloc);
+}
+
+// Copy the data of a two-input reshape into its output buffer on the device. Left as is, the
+// reshape would run on the host: op::reshape copies with std::copy, which on GPU memory races
+// the stream and bypasses the GPU caches.
+void copy_into_output_buffer(module& m, instruction_ref ins, bool input_is_viewable)
+{
+    auto input      = ins->inputs().front();
+    auto buffer     = ins->inputs().back();
+    const auto& s   = input->get_shape();
+    const auto& out = ins->get_shape();
+    instruction_ref src;
+    if(not s.dynamic() and not out.dynamic())
+    {
+        // The input viewed with the buffer's lens (through a standardizing copy when no such
+        // view exists): hip::copy then writes every element at the buffer's own strides
+        std::vector<dim_like> dims;
+        std::transform(out.lens().begin(),
+                       out.lens().end(),
+                       std::back_inserter(dims),
+                       [](auto len) { return dim_like{len}; });
+        auto data = input_is_viewable ? input : insert_contiguous(m, ins, input);
+        src = m.insert_instruction(ins, make_op("reshape_lazy", {{"dims", to_value(dims)}}), data);
+    }
+    else
+    {
+        // A dynamic shape is recomputed from the run-time arguments, where a compile-time
+        // symbol has no value, so the dims cannot be given to reshape_lazy. hip::copy views a
+        // standard input with the lens its output buffer has at run time instead.
+        src = insert_contiguous(m, ins, input);
+    }
+    m.replace_instruction(ins, make_op("hip::copy"), src, buffer);
 }
 
 // True if the buffer of `ins` is a program output: it is one of the module returns, or it is
@@ -109,7 +143,10 @@ struct find_reshape : match::supports_dynamic_shapes
             }
 
             if(output_buffer)
+            {
+                copy_into_output_buffer(m, ins, reshaped.has_value());
                 return;
+            }
 
             auto relayout =
                 reshape_dims(ins->get_shape().to_symbolic(), s.sym_dims(), {.lazy = true});
@@ -131,7 +168,10 @@ struct find_reshape : match::supports_dynamic_shapes
         }
 
         if(output_buffer)
+        {
+            copy_into_output_buffer(m, ins, false);
             return;
+        }
 
         auto contiguous = insert_contiguous(m, ins, input);
         m.replace_instruction(ins, reshape_op, {contiguous});

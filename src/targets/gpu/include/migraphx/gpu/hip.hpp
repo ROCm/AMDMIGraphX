@@ -273,7 +273,18 @@ struct hip_copy
         {
             result = result.reshape(args[0].get_shape());
         }
-        gpu_copy(ctx, args[0], result);
+        argument input = args[0].share();
+        // A standard input with the output's element count but other lens (a reshape into the
+        // output buffer whose lens are only known at run time) is copied in logical order: its
+        // elements are in memory order, so it is viewed with the output's lens
+        const auto& in_shape  = input.get_shape();
+        const auto& out_shape = result.get_shape();
+        if(in_shape.lens() != out_shape.lens() and in_shape.standard() and
+           in_shape.elements() == out_shape.elements())
+        {
+            input = input.reshape(shape{in_shape.type(), out_shape.lens()});
+        }
+        gpu_copy(ctx, input, result);
         return args[1];
     }
     std::vector<std::size_t> output_alias(const std::vector<shape>&) const { return {1}; }

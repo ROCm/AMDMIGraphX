@@ -32,6 +32,7 @@
 #include <migraphx/sym.hpp>
 #include <test.hpp>
 #include <algorithm>
+#include <iterator>
 
 static void run_pass(migraphx::module& m)
 {
@@ -132,49 +133,123 @@ TEST_CASE(lower_symbolic_output_buffer_reshape)
     EXPECT(m1 == m2);
 }
 
-TEST_CASE(output_buffer_layout_mismatch_reshape_is_not_lowered)
+// The data cannot be viewed with the buffer's layout: it is copied into the buffer on the
+// device, through a view with the buffer's dims, instead of leaving a reshape that would copy
+// on the host
+TEST_CASE(output_buffer_layout_mismatch_reshape_is_copied)
 {
-    migraphx::module m1;
-    auto x      = m1.add_parameter("x", {migraphx::shape::float_type, {2, 3, 4}});
-    auto output = m1.add_parameter("output", {migraphx::shape::float_type, {6, 4}, {1, 6}});
-    auto r      = m1.add_instruction(migraphx::make_op("reshape"), x, output);
-    m1.add_return({r});
+    migraphx::shape input_shape{migraphx::shape::float_type, {2, 3, 4}};
+    migraphx::shape output_shape{migraphx::shape::float_type, {6, 4}, {1, 6}};
 
-    auto m2 = m1;
-    run_pass(m1);
-    EXPECT(m1 == m2);
-}
-
-TEST_CASE(output_buffer_nonpacked_reshape_unchanged)
-{
     migraphx::module m1;
     {
-        migraphx::shape input_shape{migraphx::shape::float_type, {3, 2, 4}, {4, 12, 1}};
         auto x      = m1.add_parameter("x", input_shape);
-        auto output = m1.add_parameter("output", {migraphx::shape::float_type, {6, 4}});
+        auto output = m1.add_parameter("output", output_shape);
         auto r      = m1.add_instruction(migraphx::make_op("reshape"), x, output);
         m1.add_return({r});
     }
-    migraphx::module m2 = m1;
     run_pass(m1);
 
+    migraphx::module m2;
+    {
+        auto x      = m2.add_parameter("x", input_shape);
+        auto output = m2.add_parameter("output", output_shape);
+        auto v      = m2.add_instruction(migraphx::make_op("reshape_lazy", {{"dims", {6, 4}}}), x);
+        auto r      = m2.add_instruction(migraphx::make_op("hip::copy"), v, output);
+        m2.add_return({r});
+    }
     EXPECT(m1 == m2);
 }
 
-TEST_CASE(output_buffer_range_dynamic_reshape_is_not_lowered)
+// A non-packed input has no view with the buffer's dims: it is standardized first, then copied
+TEST_CASE(output_buffer_nonpacked_input_is_standardized_and_copied)
+{
+    migraphx::shape input_shape{migraphx::shape::float_type, {3, 2, 4}, {4, 12, 1}};
+    migraphx::shape output_shape{migraphx::shape::float_type, {6, 4}};
+
+    migraphx::module m1;
+    {
+        auto x      = m1.add_parameter("x", input_shape);
+        auto output = m1.add_parameter("output", output_shape);
+        auto r      = m1.add_instruction(migraphx::make_op("reshape"), x, output);
+        m1.add_return({r});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x      = m2.add_parameter("x", input_shape);
+        auto output = m2.add_parameter("output", output_shape);
+        auto c      = add_contiguous(m2, x);
+        auto v      = m2.add_instruction(migraphx::make_op("reshape_lazy", {{"dims", {6, 4}}}), c);
+        auto r      = m2.add_instruction(migraphx::make_op("hip::copy"), v, output);
+        m2.add_return({r});
+    }
+    EXPECT(m1 == m2);
+}
+
+// Range-based dims cannot be given to reshape_lazy: the standardized input is copied into the
+// buffer by hip::copy, which views it with the buffer's run-time lens
+TEST_CASE(output_buffer_range_dynamic_reshape_is_copied)
 {
     using dd = migraphx::shape::dynamic_dimension;
     migraphx::shape input_shape{migraphx::shape::float_type, {dd{1, 4}, dd{24, 24}}};
 
     migraphx::module m1;
-    auto x      = m1.add_parameter("x", input_shape);
-    auto output = m1.add_parameter("output", input_shape);
-    auto r      = m1.add_instruction(migraphx::make_op("reshape"), x, output);
-    m1.add_return({r});
-
-    auto m2 = m1;
+    {
+        auto x      = m1.add_parameter("x", input_shape);
+        auto output = m1.add_parameter("output", input_shape);
+        auto r      = m1.add_instruction(migraphx::make_op("reshape"), x, output);
+        m1.add_return({r});
+    }
     run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x      = m2.add_parameter("x", input_shape);
+        auto output = m2.add_parameter("output", input_shape);
+        auto c      = add_contiguous(m2, x);
+        auto r      = m2.add_instruction(migraphx::make_op("hip::copy"), c, output);
+        m2.add_return({r});
+    }
     EXPECT(m1 == m2);
+}
+
+// The symbolic case split_sym_dim produces for a padded block: a sequence-major view of the
+// packed QKV buffer reshaped into a head-major buffer whose rows are padded to the block's
+// target. The symbols have no value when the shapes are recomputed at run time, so the input
+// is standardized and hip::copy views it with the buffer's run-time lens
+TEST_CASE(output_buffer_symbolic_transposed_input_is_copied)
+{
+    using dd = migraphx::shape::dynamic_dimension;
+    auto s   = migraphx::sym::var("S", {1, 16});
+    auto lit = [](std::size_t x) { return migraphx::sym::lit(x); };
+    migraphx::shape input_shape{migraphx::shape::half_type,
+                                {dd{lit(1)}, dd{lit(32)}, dd{s}, dd{lit(128)}},
+                                {lit(4096 * 16), lit(128), lit(4096), lit(1)}};
+    migraphx::shape output_shape{migraphx::shape::half_type,
+                                 {dd{lit(32)}, dd{s}, dd{lit(128)}},
+                                 {lit(128 * 16), lit(128), lit(1)}};
+
+    migraphx::module m1;
+    {
+        auto x      = m1.add_parameter("x", input_shape);
+        auto output = m1.add_parameter("output", output_shape);
+        auto r      = m1.add_instruction(migraphx::make_op("reshape"), x, output);
+        m1.add_return({r});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x      = m2.add_parameter("x", input_shape);
+        auto output = m2.add_parameter("output", output_shape);
+        auto c      = add_contiguous(m2, x);
+        auto r      = m2.add_instruction(migraphx::make_op("hip::copy"), c, output);
+        m2.add_return({r});
+    }
+    EXPECT(m1 == m2);
+    EXPECT(std::prev(m1.end())->inputs().front()->get_shape() == output_shape);
 }
 
 TEST_CASE(lower_range_dynamic_reshape)

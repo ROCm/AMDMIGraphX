@@ -355,9 +355,10 @@ struct MIGRAPHX_EXPORT module
     std::vector<module_ref> get_sub_modules(bool shallow = false) const;
 
     /* Creates a new module with the same instructions but with different input parameter shapes.
-     Returns the new module by value without modifying the original.
+       Returns the new module by value without modifying the original. A one-input op that stores
+       its extent in out_lens and a symbolic out_dyn_dims is rewritten to the concrete lengths.
     */
-    module with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes);
+    module with_static_shapes(const std::unordered_map<std::string, shape>& input_shapes) const;
 
     /* sorts the module in topological order aka reverse-post order (RPO) DFS order
        it takes last instruction or @return as the root and walks back the graph and moves inputs

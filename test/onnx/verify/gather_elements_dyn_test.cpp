@@ -39,9 +39,12 @@ static void check_gather_elements(migraphx::program p, std::vector<int64_t> indi
     pp["indices"] = migraphx::argument({migraphx::shape::int64_type, {2, k}}, indices.data());
     auto result   = p.eval(pp).back();
     EXPECT(result.get_shape().lens() == std::vector<std::size_t>{2, k});
-    std::vector<float> gold;
+    std::vector<float> gold(indices.size());
     for(std::size_t i = 0; i < indices.size(); i++)
-        gold.push_back(5 * (i / k) + indices[i]);
+    {
+        const std::size_t row = i / k;
+        gold[i]               = 5.0f * row + indices[i];
+    }
     std::vector<float> result_vector;
     result.visit([&](auto output) { result_vector.assign(output.begin(), output.end()); });
     EXPECT(result_vector == gold);

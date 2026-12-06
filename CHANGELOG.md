@@ -18,6 +18,7 @@ Full documentation for MIGraphX is available at
 ### Changed
 
 * Changed `migraphx-driver verify --ref-use-double` (`ref_use_double` in the program verify options) to also compute `bf16` and the fp8 types in double on the ref target, not only `half` and `float`.
+* Changed symbolic evaluation of `add`, `sub`, `mul` and `div` to also compute int32 values, and of `convert` to also convert from `bool`, so sizes that tf2onnx computes in int32, such as the pad size after `NonMaxSuppression`, keep a symbolic or static dimension (#5511).
 
 ### Resolved issues
 

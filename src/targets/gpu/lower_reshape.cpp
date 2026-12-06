@@ -59,9 +59,7 @@ instruction_ref insert_contiguous(module& m, instruction_ref pos, instruction_re
     return m.insert_instruction(pos, make_op("gpu::contiguous"), input, alloc);
 }
 
-// Copy the data of a two-input reshape into its output buffer on the device. Left as is, the
-// reshape would run on the host: op::reshape copies with std::copy, which on GPU memory races
-// the stream and bypasses the GPU caches.
+// Copy the data of a two-input reshape into its output buffer with hip::copy
 void copy_into_output_buffer(module& m, instruction_ref ins, bool input_is_viewable)
 {
     auto input      = ins->inputs().front();
@@ -71,8 +69,7 @@ void copy_into_output_buffer(module& m, instruction_ref ins, bool input_is_viewa
     instruction_ref src;
     if(not s.dynamic() and not out.dynamic())
     {
-        // The input viewed with the buffer's lens (through a standardizing copy when no such
-        // view exists): hip::copy then writes every element at the buffer's own strides
+        // View the input with the buffer's lens so the copy writes at the buffer's strides
         std::vector<dim_like> dims;
         std::transform(out.lens().begin(),
                        out.lens().end(),
@@ -83,9 +80,7 @@ void copy_into_output_buffer(module& m, instruction_ref ins, bool input_is_viewa
     }
     else
     {
-        // A dynamic shape is recomputed from the run-time arguments, where a compile-time
-        // symbol has no value, so the dims cannot be given to reshape_lazy. hip::copy views a
-        // standard input with the lens its output buffer has at run time instead.
+        // The dims are only known at run time; hip::copy views a standard input with them
         src = insert_contiguous(m, ins, input);
     }
     m.replace_instruction(ins, make_op("hip::copy"), src, buffer);

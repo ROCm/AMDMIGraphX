@@ -274,9 +274,8 @@ struct hip_copy
             result = result.reshape(args[0].get_shape());
         }
         argument input = args[0].share();
-        // A standard input with the output's element count but other lens (a reshape into the
-        // output buffer whose lens are only known at run time) is copied in logical order: its
-        // elements are in memory order, so it is viewed with the output's lens
+        // A standard input with the output's element count but other lens is viewed with the
+        // output's lens: its elements are in memory order, so this copies in logical order
         const auto& in_shape  = input.get_shape();
         const auto& out_shape = result.get_shape();
         if(in_shape.lens() != out_shape.lens() and in_shape.standard() and

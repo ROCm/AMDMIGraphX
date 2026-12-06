@@ -133,9 +133,6 @@ TEST_CASE(lower_symbolic_output_buffer_reshape)
     EXPECT(m1 == m2);
 }
 
-// The data cannot be viewed with the buffer's layout: it is copied into the buffer on the
-// device, through a view with the buffer's dims, instead of leaving a reshape that would copy
-// on the host
 TEST_CASE(output_buffer_layout_mismatch_reshape_is_copied)
 {
     migraphx::shape input_shape{migraphx::shape::float_type, {2, 3, 4}};
@@ -161,7 +158,6 @@ TEST_CASE(output_buffer_layout_mismatch_reshape_is_copied)
     EXPECT(m1 == m2);
 }
 
-// A non-packed input has no view with the buffer's dims: it is standardized first, then copied
 TEST_CASE(output_buffer_nonpacked_input_is_standardized_and_copied)
 {
     migraphx::shape input_shape{migraphx::shape::float_type, {3, 2, 4}, {4, 12, 1}};
@@ -188,8 +184,6 @@ TEST_CASE(output_buffer_nonpacked_input_is_standardized_and_copied)
     EXPECT(m1 == m2);
 }
 
-// Range-based dims cannot be given to reshape_lazy: the standardized input is copied into the
-// buffer by hip::copy, which views it with the buffer's run-time lens
 TEST_CASE(output_buffer_range_dynamic_reshape_is_copied)
 {
     using dd = migraphx::shape::dynamic_dimension;
@@ -215,10 +209,7 @@ TEST_CASE(output_buffer_range_dynamic_reshape_is_copied)
     EXPECT(m1 == m2);
 }
 
-// The symbolic case split_sym_dim produces for a padded block: a sequence-major view of the
-// packed QKV buffer reshaped into a head-major buffer whose rows are padded to the block's
-// target. The symbols have no value when the shapes are recomputed at run time, so the input
-// is standardized and hip::copy views it with the buffer's run-time lens
+// A symbolic sequence-major view reshaped into a row-padded head-major buffer
 TEST_CASE(output_buffer_symbolic_transposed_input_is_copied)
 {
     using dd = migraphx::shape::dynamic_dimension;

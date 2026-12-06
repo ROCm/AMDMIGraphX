@@ -63,14 +63,14 @@ struct analyze_pad : analyzer<analyze_pad>
     static instruction_ref freeze(module& m,
                                   instruction_ref source,
                                   const std::vector<instruction_ref>& args,
-                                  const std::unordered_map<sym::expr, std::size_t>& values)
+                                  const freezer_context& context)
     {
         auto pad = any_cast<op::pad>(source->get_operator());
         std::transform(pad.pads.begin(), pad.pads.end(), pad.pads.begin(), [&](const auto& x) {
             return visit(
                 [&](const auto& v) -> int_like {
                     if constexpr(std::is_same<std::decay_t<decltype(v)>, sym::expr>{})
-                        return v.eval_uint(values);
+                        return v.eval_uint(*context.values);
                     else
                         return v;
                 },

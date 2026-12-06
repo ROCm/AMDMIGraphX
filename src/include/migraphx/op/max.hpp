@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2022 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -25,7 +25,9 @@
 #define MIGRAPHX_GUARD_OPERATORS_MAX_HPP
 
 #include <migraphx/config.hpp>
+#include <migraphx/functional.hpp>
 #include <migraphx/op/binary.hpp>
+#include <migraphx/sym.hpp>
 #include <cmath>
 
 namespace migraphx {
@@ -34,6 +36,8 @@ namespace op {
 
 struct max : binary<max>
 {
+    static constexpr bool enable_symbolic_compute = true;
+
     value attributes() const
     {
         auto a           = base_attributes();
@@ -42,7 +46,10 @@ struct max : binary<max>
     }
     auto apply() const
     {
-        return [](auto x, auto y) { return std::max(x, y); };
+        return overloaded{
+            [](auto x, auto y) { return std::max(x, y); },
+            [](const sym::expr& x, const sym::expr& y) { return sym::resolve_max(x, y); },
+        };
     }
 };
 

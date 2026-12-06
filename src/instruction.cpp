@@ -30,13 +30,17 @@
 #include <migraphx/output_iterator.hpp>
 #include <migraphx/iterator.hpp>
 #include <migraphx/logger.hpp>
+#include <migraphx/make_op.hpp>
 #include <migraphx/scope_guard.hpp>
 #include <migraphx/stringutils.hpp>
 #include <migraphx/iterator_for.hpp>
 #include <migraphx/pmr/unordered_map.hpp>
 #include <array>
 #include <bitset>
+#include <numeric>
+#include <optional>
 #include <queue>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 
@@ -463,8 +467,10 @@ static sym_argument lift_sym_argument(const argument& value)
 
 // Symbolic analog of eval(). Computes each element as an expression over the shape's symbols, so
 // values depending on a symbolic dimension remain computable. Returns empty unless every element
-// resolves.
-sym_argument instruction::sym_eval() const
+// resolves. An instruction that cannot be computed symbolically takes its value from `fallback`,
+// which is called with the instruction and the values of its inputs.
+template <class F>
+static sym_argument sym_eval_impl(const instruction& start, F fallback)
 {
 #if MIGRAPHX_HAS_PMR
     std::array<char, 1024> storage;
@@ -496,13 +502,98 @@ sym_argument instruction::sym_eval() const
                                                : std::move(input_value);
                 });
                 result = ins.normalized_operator().symbolic_compute(output_shape, args);
+                if(not result.valid())
+                    result = fallback(ins, args);
             }
             if(not result.empty() and (result.get_shape() != output_shape or not result.valid()))
                 result = {};
         }
         cache.emplace(&ins, result);
         return result;
-    })(*this);
+    })(start);
+}
+
+sym_argument instruction::sym_eval() const
+{
+    return sym_eval_impl(*this, [](auto&&...) { return sym_argument{}; });
+}
+
+// The smallest interval that holds both x and y
+static sym::interval merge_bounds(const sym::interval& x, const sym::interval& y)
+{
+    return {sym::scalar_min(x.min, y.min), sym::scalar_max(x.max, y.max)};
+}
+
+namespace {
+// Stands for a value only known at run time by a new bounded symbol. Nothing binds these
+// symbols at run time, so only the interval of a result may be used.
+struct bounded_unknowns
+{
+    std::size_t count = 0;
+
+    sym::expr unknown(const sym::interval& i)
+    {
+        return sym::var("sym_eval_unknown_" + std::to_string(count++), i);
+    }
+
+    template <class F>
+    sym_argument make(const shape& s, F f)
+    {
+        sym_argument result{s};
+        transform(range(s.elements()), result.get().begin(), f);
+        return result;
+    }
+
+    // Called for an instruction sym_eval cannot resolve, with the values of its inputs
+    sym_argument operator()(const instruction& ins, const std::vector<sym_argument>& args)
+    {
+        const auto& s = ins.get_shape();
+        auto name     = ins.name();
+        if(contains({"equal", "less", "greater", "not", "logical_and", "logical_or", "logical_xor"},
+                    name) or
+           (name == "convert" and s.type() == shape::bool_type))
+            return make(s, [&](auto) { return unknown({int64_t{0}, int64_t{1}}); });
+        // Either branch can be selected
+        if(name == "where" and args.size() == 3 and not args[1].empty() and not args[2].empty())
+        {
+            const auto x = args[1].get();
+            const auto y = args[2].get();
+            return make(s, [&](auto i) {
+                return unknown(
+                    merge_bounds(x[i].eval_interval_default(), y[i].eval_interval_default()));
+            });
+        }
+        // One unknown for each sum, since a sum of many unknowns is slow to simplify
+        if(name == "reduce_sum" and args.size() == 1 and not args.front().empty())
+        {
+            const auto x = args.front().get();
+            // Maps each input element to its sum
+            const auto sum_index =
+                make_op("multibroadcast", {{"out_lens", x.get_shape().lens()}}).compute_shape({s});
+            std::vector<sym::interval> sums(s.elements(), sym::interval{int64_t{0}, int64_t{0}});
+            for(auto i : range(x.size()))
+                sums[sum_index.index(i)] += x[i].eval_interval_default();
+            return make(s, [&](auto i) { return unknown(sums[i]); });
+        }
+        return {};
+    }
+};
+} // namespace
+
+// The range of the values sym_eval() would give, where a value only known at run time counts as
+// any value in its range. Returns nullopt when the values cannot be resolved.
+std::optional<sym::interval> instruction::sym_eval_bounds() const
+{
+    const auto result = sym_eval_impl(*this, bounded_unknowns{});
+    if(result.empty())
+        return std::nullopt;
+    const auto values = result.get();
+    return std::accumulate(std::next(values.begin()),
+                           values.end(),
+                           values.front().eval_interval_default(),
+                           [](const auto& bounds, const auto& value) {
+                               return merge_bounds(bounds, value.eval_interval_default());
+                           });
 }
 
 void instruction::finalize(context& ctx)

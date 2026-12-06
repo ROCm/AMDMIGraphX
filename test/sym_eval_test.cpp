@@ -32,6 +32,7 @@
 #include "test.hpp"
 
 using migraphx::shape;
+using migraphx::sym::interval;
 using migraphx::sym::lit;
 using migraphx::sym::var;
 using symbolic_tensor_value = std::vector<migraphx::sym::expr>;
@@ -355,6 +356,240 @@ TEST_CASE(sym_eval_rejects_unsafe_integral_narrowing)
     auto narrowed = mm->add_instruction(
         migraphx::make_op("convert", {{"target_type", shape::int32_type}}), count);
     EXPECT(narrowed->sym_eval().empty());
+}
+
+static migraphx::instruction_ref add_int64(migraphx::module& m, int64_t value)
+{
+    return m.add_literal(
+        migraphx::literal{shape{shape::int64_type, {1}}, std::vector<int64_t>{value}});
+}
+
+// A comparison with a bool result, as the ONNX parser adds it
+static migraphx::instruction_ref add_compare(migraphx::module& m,
+                                             const std::string& name,
+                                             migraphx::instruction_ref x,
+                                             migraphx::instruction_ref y)
+{
+    auto result = m.add_instruction(migraphx::make_op(name), x, y);
+    return m.add_instruction(migraphx::make_op("convert", {{"target_type", shape::bool_type}}),
+                             result);
+}
+
+// The number of elements of mask that are set
+static migraphx::instruction_ref add_count(migraphx::module& m, migraphx::instruction_ref mask)
+{
+    auto flags =
+        m.add_instruction(migraphx::make_op("convert", {{"target_type", shape::int64_type}}), mask);
+    return m.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), flags);
+}
+
+// The number of elements of x above 0.5, which is only known at run time
+static migraphx::instruction_ref add_count_above(migraphx::module& m, migraphx::instruction_ref x)
+{
+    auto half =
+        m.add_literal(migraphx::literal{shape{shape::float_type, {1}}, std::vector<float>{0.5}});
+    half = m.add_instruction(
+        migraphx::make_op("multibroadcast", {{"out_lens", x->get_shape().lens()}}), half);
+    return add_count(m, add_compare(m, "greater", x, half));
+}
+
+TEST_CASE(sym_eval_bounds_literal)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_literal(
+        migraphx::literal{shape{shape::int64_type, {3}}, std::vector<int64_t>{-1, 2, 3}});
+    EXPECT(x->sym_eval_bounds() == interval{-1, 3});
+}
+
+TEST_CASE(sym_eval_bounds_symbolic_dimension)
+{
+    migraphx::program p;
+    auto* mm     = p.get_main_module();
+    const auto s = var("S", {1, 16});
+    auto x       = mm->add_parameter(
+        "x",
+        shape{shape::float_type, {shape::dynamic_dimension{lit(1)}, shape::dynamic_dimension{s}}});
+    auto dims =
+        mm->add_instruction(migraphx::make_op("dimensions_of", {{"start", 1}, {"end", 2}}), x);
+    auto result = mm->add_instruction(migraphx::make_op("add"), dims, add_int64(*mm, 1));
+    EXPECT(result->sym_eval_bounds() == interval{2, 17});
+}
+
+TEST_CASE(sym_eval_bounds_count)
+{
+    migraphx::program p;
+    auto* mm   = p.get_main_module();
+    auto x     = mm->add_parameter("x", shape{shape::float_type, {8}});
+    auto count = add_count_above(*mm, x);
+    EXPECT(count->sym_eval().empty());
+    EXPECT(count->sym_eval_bounds() == interval{0, 8});
+}
+
+TEST_CASE(sym_eval_bounds_count_per_row)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter("x", shape{shape::float_type, {2, 3}});
+    auto y   = mm->add_parameter("y", shape{shape::float_type, {2, 3}});
+    auto flags =
+        mm->add_instruction(migraphx::make_op("convert", {{"target_type", shape::int64_type}}),
+                            add_compare(*mm, "greater", x, y));
+    auto rows    = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), flags);
+    auto columns = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), flags);
+    auto all     = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0, 1}}}), flags);
+    EXPECT(rows->sym_eval_bounds() == interval{0, 3});
+    EXPECT(columns->sym_eval_bounds() == interval{0, 2});
+    EXPECT(all->sym_eval_bounds() == interval{0, 6});
+}
+
+TEST_CASE(sym_eval_bounds_sum_of_dimensions)
+{
+    migraphx::program p;
+    auto* mm     = p.get_main_module();
+    const auto s = var("S", {1, 16});
+    auto x       = mm->add_parameter(
+        "x",
+        shape{shape::float_type, {shape::dynamic_dimension{s}, shape::dynamic_dimension{lit(4)}}});
+    auto dims =
+        mm->add_instruction(migraphx::make_op("dimensions_of", {{"start", 0}, {"end", 2}}), x);
+    auto result = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), dims);
+    EXPECT(result->sym_eval_bounds() == interval{5, 20});
+}
+
+TEST_CASE(sym_eval_bounds_arithmetic)
+{
+    migraphx::program p;
+    auto* mm    = p.get_main_module();
+    auto x      = mm->add_parameter("x", shape{shape::float_type, {8}});
+    auto result = add_count_above(*mm, x);
+    result      = mm->add_instruction(migraphx::make_op("add"), result, add_int64(*mm, 1));
+    result      = mm->add_instruction(migraphx::make_op("mul"), result, add_int64(*mm, 2));
+    result      = mm->add_instruction(migraphx::make_op("sub"), result, add_int64(*mm, 1));
+    EXPECT(result->sym_eval_bounds() == interval{1, 17});
+    auto capped = mm->add_instruction(migraphx::make_op("min"), result, add_int64(*mm, 9));
+    EXPECT(capped->sym_eval_bounds() == interval{1, 9});
+    auto raised = mm->add_instruction(migraphx::make_op("max"), result, add_int64(*mm, 3));
+    EXPECT(raised->sym_eval_bounds() == interval{3, 17});
+}
+
+TEST_CASE(sym_eval_bounds_same_unknown)
+{
+    migraphx::program p;
+    auto* mm    = p.get_main_module();
+    auto x      = mm->add_parameter("x", shape{shape::float_type, {8}});
+    auto count  = add_count_above(*mm, x);
+    auto result = mm->add_instruction(migraphx::make_op("sub"), count, count);
+    EXPECT(result->sym_eval_bounds() == interval{0, 0});
+}
+
+TEST_CASE(sym_eval_bounds_different_unknowns)
+{
+    migraphx::program p;
+    auto* mm    = p.get_main_module();
+    auto x      = mm->add_parameter("x", shape{shape::float_type, {8}});
+    auto y      = mm->add_parameter("y", shape{shape::float_type, {4}});
+    auto result = mm->add_instruction(
+        migraphx::make_op("sub"), add_count_above(*mm, x), add_count_above(*mm, y));
+    EXPECT(result->sym_eval_bounds() == interval{-4, 8});
+}
+
+TEST_CASE(sym_eval_bounds_logical)
+{
+    migraphx::program p;
+    auto* mm   = p.get_main_module();
+    auto x     = mm->add_parameter("x", shape{shape::bool_type, {4}});
+    auto y     = mm->add_parameter("y", shape{shape::bool_type, {4}});
+    auto flags = mm->add_instruction(migraphx::make_op("not"), x);
+    flags      = mm->add_instruction(migraphx::make_op("logical_and"), flags, y);
+    EXPECT(add_count(*mm, flags)->sym_eval_bounds() == interval{0, 4});
+}
+
+TEST_CASE(sym_eval_bounds_integer_comparison)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter("x", shape{shape::int64_type, {6}});
+    auto y   = mm->add_parameter("y", shape{shape::int64_type, {6}});
+    EXPECT(add_count(*mm, add_compare(*mm, "equal", x, y))->sym_eval_bounds() == interval{0, 6});
+    EXPECT(add_count(*mm, add_compare(*mm, "less", x, y))->sym_eval_bounds() == interval{0, 6});
+}
+
+TEST_CASE(sym_eval_bounds_convert_to_bool)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter("x", shape{shape::float_type, {4}});
+    auto flags =
+        mm->add_instruction(migraphx::make_op("convert", {{"target_type", shape::bool_type}}), x);
+    flags = mm->add_instruction(migraphx::make_op("convert", {{"target_type", shape::int32_type}}),
+                                flags);
+    EXPECT(flags->sym_eval_bounds() == interval{0, 1});
+}
+
+TEST_CASE(sym_eval_bounds_where)
+{
+    migraphx::program p;
+    auto* mm    = p.get_main_module();
+    auto x      = mm->add_parameter("x", shape{shape::float_type, {8}});
+    auto count  = add_count_above(*mm, x);
+    auto small  = add_compare(*mm, "less", count, add_int64(*mm, 4));
+    auto result = mm->add_instruction(migraphx::make_op("where"), small, count, add_int64(*mm, 20));
+    EXPECT(result->sym_eval().empty());
+    EXPECT(result->sym_eval_bounds() == interval{0, 20});
+}
+
+TEST_CASE(sym_eval_bounds_where_unknown_branch)
+{
+    migraphx::program p;
+    auto* mm    = p.get_main_module();
+    auto x      = mm->add_parameter("x", shape{shape::float_type, {8}});
+    auto y      = mm->add_parameter("y", shape{shape::int64_type, {1}});
+    auto count  = add_count_above(*mm, x);
+    auto small  = add_compare(*mm, "less", count, add_int64(*mm, 4));
+    auto result = mm->add_instruction(migraphx::make_op("where"), small, count, y);
+    EXPECT(not result->sym_eval_bounds().has_value());
+}
+
+TEST_CASE(sym_eval_bounds_unknown)
+{
+    migraphx::program p;
+    auto* mm    = p.get_main_module();
+    auto x      = mm->add_parameter("x", shape{shape::float_type, {8}});
+    auto y      = mm->add_parameter("y", shape{shape::int64_type, {1}});
+    auto result = mm->add_instruction(migraphx::make_op("add"), add_count_above(*mm, x), y);
+    auto sum    = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), y);
+    EXPECT(not y->sym_eval_bounds().has_value());
+    EXPECT(not result->sym_eval_bounds().has_value());
+    EXPECT(not sum->sym_eval_bounds().has_value());
+}
+
+TEST_CASE(sym_eval_bounds_rejects_unsafe_integral_narrowing)
+{
+    migraphx::program p;
+    auto* mm      = p.get_main_module();
+    auto x        = mm->add_parameter("x", shape{shape::float_type, {8}});
+    auto count    = add_count_above(*mm, x);
+    auto small    = add_compare(*mm, "less", count, add_int64(*mm, 4));
+    auto wide     = mm->add_instruction(migraphx::make_op("where"),
+                                        small,
+                                        count,
+                                        add_int64(*mm, std::numeric_limits<int64_t>::max()));
+    auto narrowed = mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", shape::int32_type}}), wide);
+    EXPECT(wide->sym_eval_bounds() == interval{0, std::numeric_limits<int64_t>::max()});
+    EXPECT(not narrowed->sym_eval_bounds().has_value());
+}
+
+TEST_CASE(sym_eval_bounds_dynamic_shape)
+{
+    migraphx::program p;
+    auto* mm     = p.get_main_module();
+    const auto s = var("S", {1, 16});
+    auto x       = mm->add_parameter("x", shape{shape::float_type, {shape::dynamic_dimension{s}}});
+    auto above =
+        mm->add_instruction(migraphx::make_op("convert", {{"target_type", shape::bool_type}}), x);
+    EXPECT(not above->sym_eval_bounds().has_value());
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

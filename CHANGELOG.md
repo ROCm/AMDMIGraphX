@@ -44,6 +44,7 @@ Full documentation for MIGraphX is available at
 * Fixed a GPU `Loop` scan output staying all zeros when the loop body returns one of its parameters, a constant or a value of the outer graph as that scan output, for example a `Range` exported as a `Loop` (#5496).
 * Fixed parsing ONNX models whose sibling subgraphs (for example the bodies of two `Loop` nodes) use the same parameter names, which failed with "subgraph ... has parameter name ... existing in parent graph" (#5103).
 * Fixed parsing ONNX `Tile` with symbolic shapes when its repeats are computed from the `Shape` of a dynamic input and every repeat has a fixed value (#5575).
+* Fixed fp16 attention blocks that `fuse_attention` leaves unfused, such as a decode step with a kv cache built by `Concat`, giving `NaN`: q.k^T was written as fp16 before the scale and could overflow. When MLIR takes the `dot`, the convert to float that a promoted softmax starts with is now fused into it, so it writes the float result (#5583).
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

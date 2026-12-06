@@ -992,16 +992,17 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
     // (after layout_convolution) means winograd inherits the layout that pass
     // chose and replaces the convolution in place via its layout-matching
     // compute_shape.
-    const bool supports_winograd = device_name == "gfx1151" or starts_with(device_name, "gfx12");
-    const bool gfx1100           = device_name == "gfx1100";
+    const bool supports_winograd =
+        device_name == "gfx1100" or device_name == "gfx1151" or starts_with(device_name, "gfx12");
     match::find_matches(mpm, find_gemm_softmax_gemm{enable_attention});
     if(is_navi)
         match::find_matches(
             mpm.get_module(),
             find_channelwise_convolution{
                 .max_lds_bytes = ctx->get_current_device().get_max_shared_memory_per_block()});
-    if(supports_winograd or gfx1100)
-        match::find_matches(mpm.get_module(), find_winograd_f23{gfx1100});
+    if(supports_winograd)
+        match::find_matches(mpm.get_module(),
+                            find_winograd_f23{.gfx1100 = device_name == "gfx1100"});
     if(is_navi)
     {
         match::find_matches(mpm.get_module(), find_conv3x3s2{});

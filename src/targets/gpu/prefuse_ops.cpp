@@ -733,61 +733,90 @@ bool winograd_f23_fp32_profitable(
     return true;
 }
 
-MIGRAPHX_PRED_MATCHER(conv_winograd_f23, instruction_ref ins)
+// winograd_f23_profitable for gfx1100, which wins on different shapes than gfx12.
+bool winograd_f23_profitable_gfx1100(
+    std::size_t in_ch, std::size_t out_ch, std::size_t height, std::size_t width, bool nhwc)
 {
-    if(ins->name() != "convolution")
+    const auto spatial = std::min(height, width);
+
+    // Few output channels win on a large input.
+    if(out_ch <= 16)
+        return in_ch >= 32 and spatial >= 56;
+    if(in_ch < 128 or in_ch >= 1024 or out_ch < 64 or out_ch > in_ch or spatial < 10)
         return false;
-    auto v = ins->get_operator().to_value();
-    if(v.at("group").to<std::size_t>() != 1)
+    // An odd height or width wins only on a larger input.
+    if((height % 2 == 1 or width % 2 == 1) and spatial < 48)
         return false;
-    if(not all_of(v.at("stride"), [](const value& x) { return x.to<std::size_t>() == 1; }))
-        return false;
-    if(not all_of(v.at("dilation"), [](const value& x) { return x.to<std::size_t>() == 1; }))
-        return false;
-    if(not all_of(v.at("padding"), [](const value& x) { return x.to<std::size_t>() == 1; }))
-        return false;
-    auto w_lens = ins->inputs().back()->get_shape().lens();
-    if(w_lens.size() != 4)
-        return false;
-    if(w_lens[2] != 3 or w_lens[3] != 3)
-        return false;
-    auto x_lens = ins->inputs().front()->get_shape().lens();
-    if(x_lens.size() != 4)
-        return false;
-    auto x_type = ins->inputs().front()->get_shape().type();
-    // fp16 uses the WMMA kernel; fp32 uses the FMA/DPP kernel. Other types are
-    // unsupported.
-    if(x_type != shape::half_type and x_type != shape::float_type)
-        return false;
-    if(ins->inputs().front()->get_shape().dynamic() or ins->inputs().back()->get_shape().dynamic())
-        return false;
-    // Only support literal weights -- we precompute the Winograd filter
-    // transform U at compile time.
-    if(not ins->inputs().back()->can_eval())
-        return false;
-    // Use the perf heuristic to skip shapes where the default lowering is
-    // faster. MIGRAPHX_ENABLE_WINOGRAD forces winograd on every eligible
-    // shape (bypassing the heuristic); MIGRAPHX_DISABLE_WINOGRAD forces it
-    // off everywhere. Both are for benchmarking/debugging.
-    if(enabled(MIGRAPHX_DISABLE_WINOGRAD{}))
-        return false;
-    // Channels-last (NHWC) when the conv input's channel axis is innermost --
-    // the same test the kernel uses to pick its NHWC path. layout_convolution
-    // runs before this pass, so the strides already reflect the chosen layout.
-    const bool nhwc = ins->inputs().front()->get_shape().strides()[1] == 1;
-    // MIGRAPHX_ENABLE_WINOGRAD forces winograd on every eligible shape (bypassing
-    // the heuristic); otherwise the per-shape, per-dtype perf heuristic decides.
-    // fp16 uses the WMMA kernel's heuristic, fp32 the FMA/DPP kernel's.
-    if(enabled(MIGRAPHX_ENABLE_WINOGRAD{}))
-        return true;
-    if(x_type == shape::float_type)
-        return winograd_f23_fp32_profitable(w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc);
-    return winograd_f23_profitable(w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc);
+    // NHWC wins only up to mid spatial with in_ch a multiple of 16.
+    return not nhwc or (in_ch % 16 == 0 and spatial <= 32);
+}
+
+auto conv_winograd_f23(const std::string& gfx_name)
+{
+    return match::make_basic_pred_matcher([=](instruction_ref ins) {
+        if(ins->name() != "convolution")
+            return false;
+        auto v = ins->get_operator().to_value();
+        if(v.at("group").to<std::size_t>() != 1)
+            return false;
+        if(not all_of(v.at("stride"), [](const value& x) { return x.to<std::size_t>() == 1; }))
+            return false;
+        if(not all_of(v.at("dilation"), [](const value& x) { return x.to<std::size_t>() == 1; }))
+            return false;
+        if(not all_of(v.at("padding"), [](const value& x) { return x.to<std::size_t>() == 1; }))
+            return false;
+        auto w_lens = ins->inputs().back()->get_shape().lens();
+        if(w_lens.size() != 4)
+            return false;
+        if(w_lens[2] != 3 or w_lens[3] != 3)
+            return false;
+        auto x_lens = ins->inputs().front()->get_shape().lens();
+        if(x_lens.size() != 4)
+            return false;
+        auto x_type = ins->inputs().front()->get_shape().type();
+        // fp16 uses the WMMA kernel; fp32 uses the FMA/DPP kernel. Other types are
+        // unsupported.
+        if(x_type != shape::half_type and x_type != shape::float_type)
+            return false;
+        if(ins->inputs().front()->get_shape().dynamic() or
+           ins->inputs().back()->get_shape().dynamic())
+            return false;
+        // Only support literal weights -- we precompute the Winograd filter
+        // transform U at compile time.
+        if(not ins->inputs().back()->can_eval())
+            return false;
+        // Use the perf heuristic to skip shapes where the default lowering is
+        // faster. MIGRAPHX_ENABLE_WINOGRAD forces winograd on every eligible
+        // shape (bypassing the heuristic); MIGRAPHX_DISABLE_WINOGRAD forces it
+        // off everywhere. Both are for benchmarking/debugging.
+        if(enabled(MIGRAPHX_DISABLE_WINOGRAD{}))
+            return false;
+        // Channels-last (NHWC) when the conv input's channel axis is innermost --
+        // the same test the kernel uses to pick its NHWC path. layout_convolution
+        // runs before this pass, so the strides already reflect the chosen layout.
+        const bool nhwc = ins->inputs().front()->get_shape().strides()[1] == 1;
+        // MIGRAPHX_ENABLE_WINOGRAD forces winograd on every eligible shape (bypassing
+        // the heuristic); otherwise the per-shape, per-dtype perf heuristic decides.
+        // fp16 uses the WMMA kernel's heuristic, fp32 the FMA/DPP kernel's.
+        if(enabled(MIGRAPHX_ENABLE_WINOGRAD{}))
+            return true;
+        // The fp32 kernel is not selected on gfx1100.
+        if(gfx_name == "gfx1100" and x_type == shape::float_type)
+            return false;
+        if(gfx_name == "gfx1100")
+            return winograd_f23_profitable_gfx1100(
+                w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc);
+        if(x_type == shape::float_type)
+            return winograd_f23_fp32_profitable(w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc);
+        return winograd_f23_profitable(w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc);
+    });
 }
 
 struct find_winograd_f23
 {
-    auto matcher() const { return conv_winograd_f23(); }
+    std::string gfx_name;
+
+    auto matcher() const { return conv_winograd_f23(gfx_name); }
 
     void apply(module& m, const match::matcher_result& r) const
     {
@@ -963,7 +992,8 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
     // (after layout_convolution) means winograd inherits the layout that pass
     // chose and replaces the convolution in place via its layout-matching
     // compute_shape.
-    const bool supports_winograd = device_name == "gfx1151" or starts_with(device_name, "gfx12");
+    const bool supports_winograd =
+        device_name == "gfx1100" or device_name == "gfx1151" or starts_with(device_name, "gfx12");
     match::find_matches(mpm, find_gemm_softmax_gemm{enable_attention});
     if(is_navi)
         match::find_matches(
@@ -971,8 +1001,9 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
             find_channelwise_convolution{
                 .max_lds_bytes = ctx->get_current_device().get_max_shared_memory_per_block()});
     if(supports_winograd)
+        match::find_matches(mpm.get_module(), find_winograd_f23{.gfx_name = device_name});
+    if(is_navi)
     {
-        match::find_matches(mpm.get_module(), find_winograd_f23{});
         match::find_matches(mpm.get_module(), find_conv3x3s2{});
         mpm.run_pass(dead_code_elimination{});
     }

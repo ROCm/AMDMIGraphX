@@ -46,6 +46,7 @@ TEST_CASE(slice_step_dyn_test)
     mm->add_return({step_out});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes   = false;
     options.default_dyn_dim_value = {1, 4};
     auto prog                     = read_onnx("slice_step_dyn_test.onnx", options);
 

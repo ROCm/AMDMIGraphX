@@ -172,6 +172,7 @@ TEST_CASE(fused_matmul_dyn_test)
     mm->add_return({ret});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes     = false;
     options.map_dyn_input_dims["1"] = {{4, 8, {6}}, {7, 7}};
     options.map_dyn_input_dims["2"] = {{7, 7}, {1, 5, {3}}};
     auto prog                       = read_onnx("fused_matmul_dyn_test.onnx", options);

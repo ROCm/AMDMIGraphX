@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -33,15 +33,30 @@
 #include <migraphx/dyn_output.hpp>
 #include <migraphx/clamp.hpp>
 #include <migraphx/par_for.hpp>
+#include <migraphx/int_like.hpp>
 #include <cmath>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
 namespace op {
 
+/// Pad operator.
+///
+/// The pads may be symbolic expressions. Those describe the pads at compile time, and the pads
+/// are then also supplied as an input that holds their value at run time, as dyn_slice does for
+/// its bounds.
+///
+/// Attributes:
+/// pads: the begin pads of every axis followed by the end pads
+/// value: the fill value of constant mode
+/// mode: constant, reflect or edge
+///
+/// Parameters:
+/// data: the input tensor to pad
+/// pads_input: optional, the pads at run time (static shape, 1D); required for symbolic pads
 struct pad
 {
-    std::vector<int64_t> pads;
+    std::vector<int_like> pads;
     float value = 0.0f;
     enum pad_op_mode_t
     {
@@ -60,14 +75,25 @@ struct pad
     std::string name() const { return "pad"; }
     shape compute_shape(std::vector<shape> inputs) const
     {
-        check_shapes{inputs, *this, true}.has(1);
+        check_shapes{inputs, *this, true}.has(1, 2);
         const auto& s0 = inputs.front();
+        if(pads.size() != 2 * s0.ndim())
+            MIGRAPHX_THROW("PAD: pads must have two entries per axis of the input");
+        if(inputs.size() == 2)
+        {
+            check_shapes{inputs.begin() + 1, inputs.end(), std::string("PAD: pads input"), false}
+                .only_dims(1)
+                .nelements(pads.size());
+        }
+        if(not all_ints(pads))
+            return symbolic_compute_shape(inputs);
+        auto int_pads = to_ints(pads);
         if(s0.dynamic())
         {
             auto out_dyn_dims = s0.dyn_dims();
             for(std::size_t i = 0; i < s0.ndim(); ++i)
             {
-                out_dyn_dims[i] += pads[i] + pads[i + s0.ndim()];
+                out_dyn_dims[i] += int_pads[i] + int_pads[i + s0.ndim()];
             }
             return {s0.type(), out_dyn_dims};
         }
@@ -78,10 +104,30 @@ struct pad
             std::size_t num_dims = rdims.size();
             for(std::size_t i = 0; i < num_dims; i++)
             {
-                rdims[i] += pads[i] + pads[i + num_dims];
+                rdims[i] += int_pads[i] + int_pads[i + num_dims];
             }
             return s0.with_lens(rdims);
         }
+    }
+
+    shape symbolic_compute_shape(const std::vector<shape>& inputs) const
+    {
+        const auto& s0 = inputs.front();
+        if(inputs.size() != 2)
+            MIGRAPHX_THROW("PAD: symbolic pads need the pads input");
+        if(s0.dynamic() and not s0.symbolic())
+            MIGRAPHX_THROW("PAD: range-based input only supports integer pads");
+        auto dds = s0.to_symbolic().dyn_dims();
+        for(std::size_t i = 0; i < dds.size(); ++i)
+        {
+            dds[i] = shape::dynamic_dimension{dds[i].sym_expr + to_expr(pads[i]) +
+                                              to_expr(pads[i + dds.size()])};
+        }
+        shape result{s0.type(), std::move(dds)};
+        // The pads resolved over a static input, so don't hand back a dynamic shape.
+        if(not s0.symbolic() and result.is_fixed())
+            return result.to_static();
+        return result;
     }
 
     std::size_t pad_ndims() const
@@ -121,12 +167,28 @@ struct pad
     // NOLINTNEXTLINE
     argument compute(const dyn_output& dyn_out, std::vector<argument> args) const
     {
-        assert(dyn_out.computed_shape.standard());
-        argument result{dyn_out.computed_shape};
-        auto input_shape  = args[0].get_shape();
+        auto input_shape = args[0].get_shape();
+        auto input_lens  = input_shape.lens();
+        auto ndim        = input_lens.size();
+        // The pads input holds the pads at run time, which the attribute may only describe.
+        auto run_pads     = args.size() == 2 ? args[1].to_vector<int64_t>() : to_ints(pads);
         auto output_shape = dyn_out.computed_shape;
-        auto input_lens   = input_shape.lens();
-        auto ndim         = input_lens.size();
+        if(args.size() == 2)
+        {
+            if(run_pads.size() != 2 * ndim)
+                MIGRAPHX_THROW("PAD: pads input must have two entries per axis of the input");
+            std::vector<std::size_t> lens(ndim);
+            for(std::size_t i = 0; i < ndim; ++i)
+            {
+                auto len = static_cast<int64_t>(input_lens[i]) + run_pads[i] + run_pads[i + ndim];
+                if(len < 0)
+                    MIGRAPHX_THROW("PAD: pads input makes axis " + std::to_string(i) + " negative");
+                lens[i] = len;
+            }
+            output_shape = shape{input_shape.type(), lens};
+        }
+        assert(output_shape.standard());
+        argument result{output_shape};
 
         auto pad_func = get_pad_func();
 
@@ -135,7 +197,7 @@ struct pad
             par_for(output_shape.elements(), [&](std::int64_t i) {
                 auto out_idx = output_shape.multi(i);
                 std::vector<std::int64_t> in_idx(ndim);
-                transform(out_idx, pads, in_idx.begin(), std::minus<std::int64_t>{});
+                transform(out_idx, run_pads, in_idx.begin(), std::minus<std::int64_t>{});
                 transform(in_idx, input_lens, in_idx.begin(), pad_func);
                 if(migraphx::equal(in_idx, input_lens, std::less<std::size_t>{}))
                     output(out_idx.begin(), out_idx.end()) = input(in_idx.begin(), in_idx.end());

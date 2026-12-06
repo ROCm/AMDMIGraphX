@@ -971,8 +971,9 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
             find_channelwise_convolution{
                 .max_lds_bytes = ctx->get_current_device().get_max_shared_memory_per_block()});
     if(supports_winograd)
-    {
         match::find_matches(mpm.get_module(), find_winograd_f23{});
+    if(is_navi)
+    {
         match::find_matches(mpm.get_module(), find_conv3x3s2{});
         mpm.run_pass(dead_code_elimination{});
     }

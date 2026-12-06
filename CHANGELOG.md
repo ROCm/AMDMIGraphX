@@ -44,6 +44,7 @@ Full documentation for MIGraphX is available at
 * Fixed a GPU `Loop` scan output staying all zeros when the loop body returns one of its parameters, a constant or a value of the outer graph as that scan output, for example a `Range` exported as a `Loop` (#5496).
 * Fixed parsing ONNX models whose sibling subgraphs (for example the bodies of two `Loop` nodes) use the same parameter names, which failed with "subgraph ... has parameter name ... existing in parent graph" (#5103).
 * Fixed parsing ONNX `Tile` with symbolic shapes when its repeats are computed from the `Shape` of a dynamic input and every repeat has a fixed value (#5575).
+* Fixed GPU `topk` failing to compile with "No valid tuned compilation for topk" when `k` exceeds what the topk kernel can hold (about 8192, such as `k = 9000`) or a row needs 256 or more reads per lane (such as `k = 5000` over 20000 elements): such a `topk` now runs on the host (#5523).
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

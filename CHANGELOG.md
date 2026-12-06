@@ -19,7 +19,7 @@ Full documentation for MIGraphX is available at
 ### Changed
 
 * Changed symbolic evaluation of `add`, `sub`, `mul` and `div` to also compute int32 values, and of `convert` to also convert from `bool`, so sizes that tf2onnx computes in int32, such as the pad size after `NonMaxSuppression`, keep a symbolic or static dimension (#5511).
-* Changed symbolic evaluation of `convert` to also cover `float` and `double` for whole-number values, and added it to `min` and `max`, so a size computed as `int(min(limit, float(n)))`, as tf2onnx exports a TensorFlow `minimum`, keeps a symbolic value (#5515).
+* Changed symbolic evaluation of `convert` to also cover `float` and `double` for whole-number values, and extended it to `float` and `double` results of the binary operators (`add`, `sub`, `mul`, `div`, `min`, `max`), so a size computed as `int(min(limit, float(n)))`, as tf2onnx exports a TensorFlow `minimum`, keeps a symbolic value (#5515).
 
 ### Resolved issues
 

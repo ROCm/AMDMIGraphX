@@ -393,6 +393,19 @@ TEST_CASE(op_sym_min_max_float)
            symbolic_tensor_value{migraphx::sym::max(lit(5.0), s)});
 }
 
+TEST_CASE(op_sym_add_mul_float)
+{
+    const auto s = var("S", {1, 16});
+    const shape output{shape::float_type, {1}};
+    const std::vector<shape> inputs = {shape{shape::float_type, {1}},
+                                       shape{shape::float_type, {1}}};
+    const symbolic_inputs values    = {symbolic_tensor_value{s}, symbolic_tensor_value{lit(2.0)}};
+    EXPECT(symbolic_compute(migraphx::make_op("add"), output, inputs, values) ==
+           symbolic_tensor_value{s + lit(2.0)});
+    EXPECT(symbolic_compute(migraphx::make_op("mul"), output, inputs, values) ==
+           symbolic_tensor_value{s * lit(2.0)});
+}
+
 TEST_CASE(op_sym_mul)
 {
     const auto s = var("S", {1, 16});

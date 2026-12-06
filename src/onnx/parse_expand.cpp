@@ -99,10 +99,9 @@ struct parse_expand : op_parser<parse_expand>
             arg_s.visit([&](auto input) { dims.assign(input.begin(), input.end()); });
             if(shape_0.dynamic())
             {
+                // The output lens of a range dynamic input are only known at run time
                 if(not shape_0.symbolic())
-                    MIGRAPHX_THROW(
-                        "PARSE_EXPAND: range dynamic input tensor with fixed dims input not "
-                        "supported");
+                    return info.add_instruction(make_op("broadcast_with_dims"), args[0], args[1]);
 
                 std::vector<shape::dynamic_dimension> target_dims;
                 std::transform(dims.begin(),

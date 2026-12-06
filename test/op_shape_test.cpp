@@ -8183,4 +8183,39 @@ TEST_CASE(test_binary_nonpacked)
     expect_shape(sout, migraphx::make_op("mul"), sx, sy);
 }
 
+// The shape of an if over branches that return `then_out` and `else_out`
+static migraphx::shape if_output_shape(const migraphx::shape& then_out,
+                                       const migraphx::shape& else_out,
+                                       const migraphx::shape& outputs)
+{
+    migraphx::module then_mod("then");
+    then_mod.add_return({then_mod.add_outline(then_out)});
+    migraphx::module else_mod("else");
+    else_mod.add_return({else_mod.add_outline(else_out)});
+    return migraphx::make_op("if", {{"output_dyn_shapes", migraphx::to_value(outputs)}})
+        .compute_shape({migraphx::shape{migraphx::shape::bool_type, {1}}}, {&then_mod, &else_mod});
+}
+
+TEST_CASE(if_output_dyn_shapes)
+{
+    // Branches of different lengths give the output_dyn_shapes
+    migraphx::shape then_out{migraphx::shape::float_type, {dd{lit(4)}, dd{var("N", {1, 8})}}};
+    migraphx::shape else_out{migraphx::shape::float_type, {dd{lit(4)}, dd{var("M", {1, 8})}}};
+    migraphx::shape outputs{std::vector<migraphx::shape>{
+        migraphx::shape{migraphx::shape::float_type, {dd{lit(4)}, dd{var("K", {1, 8})}}}}};
+    EXPECT(if_output_shape(then_out, else_out, outputs) == outputs);
+}
+
+TEST_CASE(if_output_dyn_shapes_mismatch)
+{
+    // A branch output of another rank or type than output_dyn_shapes is rejected
+    migraphx::shape then_out{migraphx::shape::float_type, {dd{lit(4)}, dd{var("N", {1, 8})}}};
+    migraphx::shape outputs{std::vector<migraphx::shape>{
+        migraphx::shape{migraphx::shape::float_type, {dd{lit(4)}, dd{var("K", {1, 8})}}}}};
+    migraphx::shape other_rank{migraphx::shape::float_type, {dd{var("M", {1, 8})}}};
+    migraphx::shape other_type{migraphx::shape::half_type, {dd{lit(4)}, dd{var("M", {1, 8})}}};
+    EXPECT(test::throws([&] { if_output_shape(then_out, other_rank, outputs); }));
+    EXPECT(test::throws([&] { if_output_shape(then_out, other_type, outputs); }));
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

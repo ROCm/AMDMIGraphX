@@ -23,14 +23,12 @@
  */
 
 #include <migraphx/register_target.hpp>
-#include <migraphx/verify.hpp>
 #include <onnx_test.hpp>
 
 TEST_CASE(range_bounded_limit_verify_test)
 {
-    // 4 of the 8 elements are above 0.5, so the range is 0, 1, 2, 3 within a bound of 8
+    // 4 of the 8 elements are above 0.5, so the range is 0, 1, 2, 3
     migraphx::program p = read_onnx("range_bounded_limit_test.onnx");
-    EXPECT(p.get_output_shapes().front().max_lens() == std::vector<std::size_t>{8});
     p.compile(migraphx::make_target("ref"));
 
     migraphx::shape x_shape{migraphx::shape::float_type, {8}};

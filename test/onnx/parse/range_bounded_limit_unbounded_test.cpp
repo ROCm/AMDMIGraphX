@@ -26,8 +26,29 @@
 
 TEST_CASE(range_bounded_limit_unbounded_test)
 {
+    const migraphx::shape scalar{migraphx::shape::int64_type};
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto half =
+        mm->add_literal(migraphx::literal{migraphx::shape{migraphx::shape::float_type}, {0.5f}});
+    mm->add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+    auto start = mm->add_literal(migraphx::literal{scalar, {0}});
+    auto delta = mm->add_literal(migraphx::literal{scalar, {1}});
+    auto x     = mm->add_parameter("x", {migraphx::shape::float_type, {8}});
+    auto extra = mm->add_parameter("p", scalar);
+
+    half = mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {8}}}), half);
+    auto above = mm->add_instruction(migraphx::make_op("greater"), x, half);
+    above      = mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::bool_type}}), above);
+    above = mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::int64_type}}), above);
+    auto count = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), above);
+    count      = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), count);
+    auto limit = mm->add_instruction(migraphx::make_op("add"), count, extra);
     // An input without a known range leaves the length unbounded
-    auto out = read_onnx("range_bounded_limit_unbounded_test.onnx").get_output_shapes().front();
-    EXPECT(out.dynamic());
-    EXPECT(not out.symbolic());
+    auto ret = mm->add_instruction(migraphx::make_op("dynamic_range"), start, limit, delta);
+    mm->add_return({ret});
+
+    EXPECT(p == read_onnx("range_bounded_limit_unbounded_test.onnx"));
 }

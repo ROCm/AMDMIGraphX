@@ -27,35 +27,12 @@
 #include <migraphx/gpu/fuse_int4_gemv.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/make_op.hpp>
+#include <migraphx/op/builder/insert.hpp>
 #include <migraphx/pass_manager.hpp>
 #include <migraphx/program.hpp>
 #include <test.hpp>
 
-#include <cstdlib>
-
-// The fusion is opt-in behind MIGRAPHX_ENABLE_INT4_GEMV, and migraphx::enabled() memoises the
-// lookup in a function-local `static const bool` -- so the value is frozen at the first query in
-// the process and a setenv() inside a TEST_CASE body would be too late to have any effect.
-//
-// Each file under test/gpu is built into its own executable (see test/CMakeLists.txt), so this
-// process is ours alone: setting the variable from a file-scope initialiser runs it before main,
-// and therefore before anything has had a chance to query and memoise it. Without this the pass
-// would early-return, every expectation below would compare "unfused vs unfused", and the whole
-// file would pass green while testing nothing.
 namespace {
-struct enable_int4_gemv_env
-{
-    enable_int4_gemv_env()
-    {
-#ifdef _WIN32
-        _putenv_s("MIGRAPHX_ENABLE_INT4_GEMV", "1");
-#else
-        setenv("MIGRAPHX_ENABLE_INT4_GEMV", "1", 1);
-#endif
-    }
-};
-const enable_int4_gemv_env enable_env{};
-
 void run_pass(migraphx::program& p)
 {
     // The pass declines when it has no context (it needs the gfx name to check for fdot2),
@@ -76,37 +53,30 @@ std::size_t count_op(const migraphx::program& p, const std::string& name)
 // K and N default to Llama-3.2-1B's fused gate_up (16384x2048), the shape that dominates the
 // decode step in practice. `zp` selects the asymmetric form -- symmetry is the axis the matcher
 // branches on, so both are exercised below.
-migraphx::program make_int4_gemv_program(std::size_t k     = 2048,
-                                         std::size_t n     = 16384,
-                                         std::size_t batch = 1,
-                                         std::size_t m     = 1,
-                                         bool zp           = true)
+migraphx::program make_int4_gemv_program(std::size_t k             = 2048,
+                                         std::size_t n             = 16384,
+                                         std::size_t batch         = 1,
+                                         std::size_t m             = 1,
+                                         bool zp                   = true,
+                                         migraphx::shape::type_t t = migraphx::shape::half_type)
 {
     migraphx::program p;
     auto* mm = p.get_main_module();
 
-    // int4 weights arrive packed two-per-byte, so the stored K is half the logical K.
-    migraphx::shape a_shape{migraphx::shape::half_type, {batch, m, k}};
-    migraphx::shape w_shape{migraphx::shape::uint8_type, {k / 2, n}};
-    migraphx::shape s_shape{migraphx::shape::half_type, {k / 32, n}};
-
-    auto a      = mm->add_parameter("a", a_shape);
-    auto w      = mm->add_parameter("w", w_shape);
-    auto scale  = mm->add_parameter("scale", s_shape);
-    auto unpack = mm->add_instruction(migraphx::make_op("unpack_int4"), w);
-
-    migraphx::instruction_ref dq;
+    const std::size_t block = 32;
+    auto a                  = mm->add_parameter("a", {t, {batch, m, k}});
+    auto w     = mm->add_parameter("w", {migraphx::shape::uint8_type, {n, k / block, block / 2}});
+    auto scale = mm->add_parameter("scale", {t, {n * (k / block)}});
+    std::vector<migraphx::instruction_ref> args{a, w, scale};
     if(zp)
-    {
-        auto zeros = mm->add_parameter("zp", {migraphx::shape::uint8_type, {k / 32, n}});
-        dq = mm->add_instruction(migraphx::make_op("dequantizelinear"), unpack, scale, zeros);
-    }
-    else
-    {
-        dq = mm->add_instruction(migraphx::make_op("dequantizelinear"), unpack, scale);
-    }
+        args.push_back(mm->add_parameter("zp", {migraphx::shape::uint8_type, {n, k / block / 2}}));
 
-    auto dot = mm->add_instruction(migraphx::make_op("dot"), a, dq);
+    migraphx::value options;
+    options.insert({"N", n});
+    options.insert({"K", k});
+    options.insert({"bits", 4});
+    options.insert({"block_size", block});
+    auto dot = migraphx::op::builder::add("matmulnbits", *mm, args, options).at(0);
     mm->add_return({dot});
     return p;
 }
@@ -153,6 +123,14 @@ TEST_CASE(skips_when_batch_makes_gm_exceed_one)
     EXPECT(count_op(p, "dot") == 1);
 }
 
+TEST_CASE(skips_fp32_int4_gemv)
+{
+    auto p = make_int4_gemv_program(2048, 16384, 1, 1, true, migraphx::shape::float_type);
+    run_pass(p);
+    EXPECT(count_op(p, "gpu::int4_gemv") == 0);
+    EXPECT(count_op(p, "dot") == 1);
+}
+
 TEST_CASE(skips_plain_half_dot)
 {
     // No unpack_int4/dequantizelinear in the B chain -- an ordinary fp16 GEMV must be untouched.
@@ -161,7 +139,9 @@ TEST_CASE(skips_plain_half_dot)
         auto* mm = p.get_main_module();
         auto a   = mm->add_parameter("a", {migraphx::shape::half_type, {1, 1, 2048}});
         auto b   = mm->add_parameter("b", {migraphx::shape::half_type, {2048, 16384}});
-        auto dot = mm->add_instruction(migraphx::make_op("dot"), a, b);
+        auto bb  = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 2048, 16384}}}), b);
+        auto dot = mm->add_instruction(migraphx::make_op("dot"), a, bb);
         mm->add_return({dot});
     }
     run_pass(p);

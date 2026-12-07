@@ -15542,11 +15542,19 @@ def range_bounded_limit_wrap_test():
 
 @onnx_test()
 def range_bounded_limit_fraction_test():
-    # A start of -0.5 gives one more element than the limit's bound
+    # A start that is not whole leaves the length unbounded
     return range_bounded_limit_graph(
         [helper.make_node('Cast', ['count'], ['limit'], to=TensorProto.FLOAT)],
         start_type=TensorProto.FLOAT,
         start_value=-0.5)
+
+
+@onnx_test()
+def range_bounded_limit_large_test():
+    # The limit is at most 8 * 2^31, which is more than the largest length
+    big = helper.make_tensor('big', TensorProto.INT64, [], [2147483648])
+    return range_bounded_limit_graph(
+        [helper.make_node('Mul', ['count', 'big'], ['limit'])], inits=[big])
 
 
 @onnx_test()

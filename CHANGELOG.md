@@ -20,7 +20,7 @@ Full documentation for MIGraphX is available at
 
 * Changed ONNX `Slice` parsing of a symbolic input to resolve a bound that compares the axis length, as in the clip of TensorFlow `pad_or_clip`, to an expression of the length (for example `min(N, 100)`) instead of a new symbol. Symbolic evaluation of `greater`, `less`, `equal` and `not` now gives a `less_than` or `equal_to` expression when the outcome depends on the symbols (#5520).
 * Changed symbolic evaluation of `add`, `sub`, `mul` and `div` to also compute int32 values, and of `convert` to also convert from `bool`, so sizes that tf2onnx computes in int32, such as the pad size after `NonMaxSuppression`, keep a symbolic or static dimension (#5511).
-* Changed symbolic evaluation of `convert` to also cover `float` and `double` for whole-number values, and added it to `min` and `max`, so a size computed as `int(min(limit, float(n)))`, as tf2onnx exports a TensorFlow `minimum`, keeps a symbolic value (#5515).
+* Changed symbolic evaluation of `convert` to also cover `float` and `double` for whole-number values, and extended it to `float` and `double` results of the binary operators (`add`, `sub`, `mul`, `div`, `min`, `max`), so a size computed as `int(min(limit, float(n)))`, as tf2onnx exports a TensorFlow `minimum`, keeps a symbolic value (#5515).
 
 ### Resolved issues
 
@@ -47,9 +47,11 @@ Full documentation for MIGraphX is available at
 * Fixed `simplify_reshapes` replacing a slice of a 1-D tensor broadcast to a higher rank with the bare slice, which failed compile with `Dimensions do not match` (#5558).
 * Fixed `eliminate_convert` removing nested converts that change the values, a round trip through bool or a truncation from a floating point to an integer type (for example `float -> bool -> float` returned the input instead of 0 or 1) (#5534).
 * Fixed GPU MLIR fusion of a dot or convolution in a branch of an `if` that reads values of the enclosing module, which failed with `gpu::mlir_op: Mismatched dims` because those inputs were dropped (#5547).
+* Fixed saved programs losing the order of their parameters: after `migraphx::load`, `get_parameter_names` returned them reversed or permuted, and a `loop` body, which takes its inputs in that order, read the iteration number as the condition and its other inputs from the wrong arguments.
 * Fixed a GPU `Loop` scan output staying all zeros when the loop body returns one of its parameters, a constant or a value of the outer graph as that scan output, for example a `Range` exported as a `Loop` (#5496).
 * Fixed parsing ONNX models whose sibling subgraphs (for example the bodies of two `Loop` nodes) use the same parameter names, which failed with "subgraph ... has parameter name ... existing in parent graph" (#5103).
 * Fixed parsing ONNX `Tile` with symbolic shapes when its repeats are computed from the `Shape` of a dynamic input and every repeat has a fixed value (#5575).
+* Fixed parsing ONNX `GatherElements` with indices that have a dynamic shape, which failed with "lens() called on a dynamic shape" (#5576).
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

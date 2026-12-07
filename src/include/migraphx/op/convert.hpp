@@ -27,7 +27,9 @@
 #include <migraphx/config.hpp>
 #include <migraphx/op/unary.hpp>
 #include <migraphx/sym_argument.hpp>
+#include <migraphx/float_equal.hpp>
 #include <migraphx/functional.hpp>
+#include <migraphx/ranges.hpp>
 #include <cmath>
 #include <limits>
 #include <unordered_map>
@@ -67,23 +69,30 @@ struct convert : unary<convert>
         }
     }
 
+    static bool has_symbolic_values(shape::type_t t)
+    {
+        return contains({shape::int64_type,
+                         shape::int32_type,
+                         shape::bool_type,
+                         shape::float_type,
+                         shape::double_type},
+                        t);
+    }
+
     bool supports_symbolic_compute(const shape& output_shape,
                                    const std::vector<sym_argument>& args) const
     {
-        auto is_supported = [](shape::type_t t) {
-            return t == shape::int64_type or t == shape::int32_type or t == shape::bool_type or
-                   t == shape::float_type or t == shape::double_type;
-        };
-        return args.size() == 1 and is_supported(args[0].get_shape().type()) and
-               output_shape.type() == target_type and is_supported(target_type);
+        return args.size() == 1 and has_symbolic_values(args[0].get_shape().type()) and
+               output_shape.type() == target_type and has_symbolic_values(target_type);
     }
 
     // A floating-point literal is replaced by an integer only when it is a whole number that an
     // integer and a double both hold exactly
     static bool is_exact_integer(double d)
     {
-        const auto t = std::trunc(d);
-        return std::isfinite(d) and not(t < d) and not(d < t) and std::abs(d) <= 0x1p53;
+        // Above 2^53 a double no longer holds every integer
+        const double largest_exact = std::ldexp(1.0, std::numeric_limits<double>::digits);
+        return std::isfinite(d) and float_equal(std::trunc(d), d) and std::abs(d) <= largest_exact;
     }
 
     // A floating-point value converted to an integer keeps its expression only when it is a

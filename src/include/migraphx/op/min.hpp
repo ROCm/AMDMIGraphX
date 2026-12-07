@@ -26,7 +26,6 @@
 
 #include <migraphx/config.hpp>
 #include <migraphx/op/binary.hpp>
-#include <migraphx/ranges.hpp>
 #include <cmath>
 
 namespace migraphx {
@@ -36,15 +35,6 @@ namespace op {
 struct min : binary<min>
 {
     static constexpr bool enable_symbolic_compute = true;
-
-    // Picking one of the values is exact in any type, so floating point values qualify as well
-    bool supports_symbolic_compute(const shape& output_shape,
-                                   const std::vector<sym_argument>&) const
-    {
-        return contains(
-            {shape::int64_type, shape::int32_type, shape::float_type, shape::double_type},
-            output_shape.type());
-    }
 
     value attributes() const
     {

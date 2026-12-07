@@ -50,6 +50,7 @@ struct onnx_parser
     std::string filename;
     fs::path path;
     std::string external_data_path;
+    std::unordered_map<std::string, std::pair<const char*, std::size_t>> external_initializers;
     using attribute_map = std::unordered_map<std::string, onnx::AttributeProto>;
     struct node_info
     {
@@ -139,10 +140,11 @@ struct onnx_parser
     parse_graph(module* mod, const onnx::GraphProto& graph, bool inlining = false);
     literal parse_value(const onnx::AttributeProto& attr) const;
     literal parse_tensor(const onnx::TensorProto& t) const;
-    shape parse_param_shape(const onnx::TypeProto& t, const std::string& name);
-    shape parse_param_shape(const onnx::TypeProto& t,
-                            const std::string& name,
-                            const std::vector<shape::dynamic_dimension>& override_dims);
+    shape parse_param_shape(
+        const onnx::TypeProto& t,
+        const std::string& name,
+        const std::vector<shape::dynamic_dimension>& override_dims,
+        const std::unordered_map<std::string, shape::dynamic_dimension>& resolved_dim_params);
     shape parse_param_shape(const onnx::TypeProto& t,
                             const std::vector<std::size_t>& input_dims) const;
     std::string to_string(const onnx::AttributeProto& attr) const;

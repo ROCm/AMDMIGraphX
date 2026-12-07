@@ -23,7 +23,9 @@
  */
 #include <migraphx/argument.hpp>
 #include <migraphx/instruction.hpp>
+#include <migraphx/iterator_for.hpp>
 #include <migraphx/literal.hpp>
+#include <migraphx/load_save.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/program.hpp>
 #include <migraphx/register_target.hpp>
@@ -31,6 +33,7 @@
 #include <migraphx/stringutils.hpp>
 #include <migraphx/tensor_dump.hpp>
 #include <migraphx/tmp_dir.hpp>
+#include <migraphx/value_origin.hpp>
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -451,6 +454,319 @@ TEST_CASE(dump_total_limit)
     EXPECT(sink.tensors_written() == 1);
     EXPECT(sink.bytes_written() == 24);
     EXPECT(read_manifest(options.directory).size() == 1);
+}
+
+namespace {
+
+migraphx::value_origin
+make_origin(const std::string& name,
+            std::size_t index                    = 0,
+            migraphx::value_origin_status status = migraphx::value_origin_status::verified_value)
+{
+    return {"main", name, index, "node_" + name, status};
+}
+
+// y = relu(x + w) with the exact names "sum" and "out" on the two results
+migraphx::program make_named_add_relu(
+    migraphx::value_origin_status out_status = migraphx::value_origin_status::verified_value)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    auto x    = mm->add_parameter("x", s);
+    auto w    = mm->add_parameter("w", s);
+    auto add  = mm->add_instruction(migraphx::make_op("add"), x, w);
+    auto relu = mm->add_instruction(migraphx::make_op("relu"), add);
+    add->add_value_origin(make_origin("sum"));
+    relu->add_value_origin(make_origin("out", 0, out_status));
+    mm->add_return({relu});
+    p.compile(migraphx::make_target("ref"));
+    return p;
+}
+
+std::vector<row> dump_rows(const migraphx::program& p, const migraphx::fs::path& dir)
+{
+    migraphx::tensor_dump_options options;
+    options.directory = dir;
+    migraphx::tensor_dump_sink sink{p, options};
+    run_with_sink(p, sink);
+    return read_manifest(dir);
+}
+
+const row& find_row(const std::vector<row>& rows, const std::string& onnx_name)
+{
+    auto it = std::find_if(
+        rows.begin(), rows.end(), [&](const row& r) { return r.at("onnx_name") == onnx_name; });
+    EXPECT(it != rows.end());
+    return *it;
+}
+
+} // namespace
+
+TEST_CASE(value_origin_identity_after_replace)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    auto x    = mm->add_parameter("x", s);
+    auto y    = mm->add_parameter("y", s);
+    auto sum  = mm->add_instruction(migraphx::make_op("add"), x, y);
+    auto relu = mm->add_instruction(migraphx::make_op("relu"), sum);
+    mm->add_return({relu});
+    sum->add_value_origin(make_origin("sum"));
+
+    auto better = mm->insert_instruction(sum, migraphx::make_op("add"), y, x);
+    mm->replace_instruction(sum, better);
+
+    EXPECT(better->get_value_origins().size() == 1);
+    const auto& origin = better->get_value_origins().front();
+    EXPECT(origin.name == "sum");
+    EXPECT(origin.scope == "main");
+    EXPECT(origin.status == migraphx::value_origin_status::identity_propagated);
+}
+
+TEST_CASE(value_origin_transformed_after_type_change)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    auto x    = mm->add_parameter("x", s);
+    auto y    = mm->add_parameter("y", s);
+    auto sum  = mm->add_instruction(migraphx::make_op("add"), x, y);
+    auto relu = mm->add_instruction(migraphx::make_op("relu"), sum);
+    mm->add_return({relu});
+    sum->add_value_origin(make_origin("sum"));
+
+    auto z    = mm->insert_instruction(sum, migraphx::make_op("add"), y, x);
+    auto half = mm->insert_instruction(
+        sum,
+        migraphx::make_op("convert",
+                          {{"target_type", migraphx::to_value(migraphx::shape::half_type)}}),
+        z);
+    mm->replace_instruction(sum, half);
+
+    EXPECT(half->get_value_origins().size() == 1);
+    EXPECT(half->get_value_origins().front().name == "sum");
+    EXPECT(half->get_value_origins().front().status == migraphx::value_origin_status::transformed);
+    // the other instruction took no part in the replacement
+    EXPECT(z->get_value_origins().empty());
+}
+
+TEST_CASE(value_origin_in_place_replace_keeps_the_name)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    auto x   = mm->add_parameter("x", s);
+    auto y   = mm->add_parameter("y", s);
+    auto sum = mm->add_instruction(migraphx::make_op("add"), x, y);
+    mm->add_return({sum});
+    sum->add_value_origin(make_origin("sum"));
+
+    mm->replace_instruction(sum, migraphx::make_op("add"), y, x);
+
+    EXPECT(sum->get_value_origins().size() == 1);
+    EXPECT(sum->get_value_origins().front().status ==
+           migraphx::value_origin_status::verified_value);
+}
+
+TEST_CASE(value_origin_aliases_collect_on_the_replacement)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    auto x = mm->add_parameter("x", s);
+    auto a = mm->add_instruction(migraphx::make_op("relu"), x);
+    auto b = mm->add_instruction(migraphx::make_op("relu"), a);
+    auto c = mm->add_instruction(migraphx::make_op("relu"), b);
+    mm->add_return({c});
+    a->add_value_origin(make_origin("a"));
+    b->add_value_origin(make_origin("b"));
+
+    // b has the value of a, so a is also named b
+    mm->replace_instruction(b, a);
+
+    EXPECT(a->get_value_origins().size() == 2);
+    EXPECT(a->get_value_origins()[0].name == "a");
+    EXPECT(a->get_value_origins()[0].status == migraphx::value_origin_status::verified_value);
+    EXPECT(a->get_value_origins()[1].name == "b");
+    EXPECT(a->get_value_origins()[1].status == migraphx::value_origin_status::identity_propagated);
+}
+
+TEST_CASE(value_origin_keeps_the_stronger_status)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter("x", {migraphx::shape::float_type, {2}});
+    x->add_value_origin(make_origin("v", 0, migraphx::value_origin_status::transformed));
+    x->add_value_origin(make_origin("v", 0, migraphx::value_origin_status::verified_value));
+    x->add_value_origin(make_origin("v", 0, migraphx::value_origin_status::identity_propagated));
+    // another output index of the same node is another value
+    x->add_value_origin(make_origin("v", 1));
+    EXPECT(x->get_value_origins().size() == 2);
+    EXPECT(x->get_value_origins()[0].status == migraphx::value_origin_status::verified_value);
+}
+
+TEST_CASE(value_origin_survives_save_and_load)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    auto x    = mm->add_parameter("x", s);
+    auto relu = mm->add_instruction(migraphx::make_op("relu"), x);
+    mm->add_return({relu});
+    relu->add_value_origin(
+        make_origin("out", 2, migraphx::value_origin_status::identity_propagated));
+
+    auto loaded = migraphx::load_buffer(migraphx::save_buffer(p));
+    std::vector<migraphx::value_origin> found;
+    for(auto ins : migraphx::iterator_for(*loaded.get_main_module()))
+        found.insert(found.end(), ins->get_value_origins().begin(), ins->get_value_origins().end());
+    EXPECT(found.size() == 1);
+    EXPECT(found.front().scope == "main");
+    EXPECT(found.front().name == "out");
+    EXPECT(found.front().output_index == 2);
+    EXPECT(found.front().producer == "node_out");
+    EXPECT(found.front().status == migraphx::value_origin_status::identity_propagated);
+}
+
+TEST_CASE(value_origin_status_names)
+{
+    for(auto s : {migraphx::value_origin_status::verified_value,
+                  migraphx::value_origin_status::identity_propagated,
+                  migraphx::value_origin_status::transformed})
+        EXPECT(migraphx::value_origin_status_from_string(migraphx::to_string(s)) == s);
+    EXPECT(test::throws([] { migraphx::value_origin_status_from_string("exact"); }));
+}
+
+TEST_CASE(dump_names_exact_values)
+{
+    migraphx::tmp_dir td{"tensor-dump"};
+    auto p    = make_named_add_relu();
+    auto rows = dump_rows(p, td.path / "dump");
+    EXPECT(rows.size() == 2);
+    for(const auto* name : {"sum", "out"})
+    {
+        const auto& r = find_row(rows, name);
+        EXPECT(r.at("graph_scope") == "main");
+        EXPECT(r.at("onnx_output_index") == "0");
+        EXPECT(r.at("provenance") == "verified_value");
+        EXPECT(migraphx::contains(r.at("onnx_values"), name));
+    }
+    // the kernel names are those of the operators, not of the reference wrapper
+    EXPECT(find_row(rows, "out").at("kernel_name") == "relu");
+    EXPECT(find_row(rows, "sum").at("kernel_name") == "add");
+}
+
+TEST_CASE(dump_does_not_claim_a_transformed_value_as_exact)
+{
+    migraphx::tmp_dir td{"tensor-dump"};
+    auto p    = make_named_add_relu(migraphx::value_origin_status::transformed);
+    auto rows = dump_rows(p, td.path / "dump");
+    EXPECT(find_row(rows, "out").at("provenance") == "transformed");
+    EXPECT(find_row(rows, "sum").at("provenance") == "verified_value");
+}
+
+TEST_CASE(dump_prefers_the_strongest_name_and_lists_the_aliases)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    auto x    = mm->add_parameter("x", s);
+    auto relu = mm->add_instruction(migraphx::make_op("relu"), x);
+    mm->add_return({relu});
+    relu->add_value_origin(
+        make_origin("alias", 0, migraphx::value_origin_status::identity_propagated));
+    relu->add_value_origin(make_origin("first", 1));
+    p.compile(migraphx::make_target("ref"));
+
+    migraphx::tmp_dir td{"tensor-dump"};
+    migraphx::tensor_dump_options options;
+    options.directory = td.path / "dump";
+    migraphx::tensor_dump_sink sink{p, options};
+    migraphx::execution_environment env;
+    env.trace = sink.trace_callback();
+    migraphx::parameter_map params;
+    std::vector<float> input(6, 1.0f);
+    params["x"] = migraphx::argument(s, input.data());
+    p.eval(params, env);
+
+    auto rows = read_manifest(options.directory);
+    EXPECT(rows.size() == 1);
+    EXPECT(rows[0].at("onnx_name") == "first");
+    EXPECT(rows[0].at("onnx_output_index") == "1");
+    EXPECT(rows[0].at("provenance") == "verified_value");
+    EXPECT(migraphx::contains(rows[0].at("onnx_values"), "alias"));
+    EXPECT(migraphx::contains(rows[0].at("onnx_values"), "first"));
+}
+
+TEST_CASE(dump_names_the_components_of_a_tuple_by_their_users)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2, 4}};
+    auto x = mm->add_parameter("x", s);
+    auto topk =
+        mm->add_instruction(migraphx::make_op("topk", {{"k", 2}, {"axis", 1}, {"largest", 1}}), x);
+    auto values  = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), topk);
+    auto indices = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), topk);
+    mm->add_return({values, indices});
+    values->add_value_origin(make_origin("val", 0));
+    indices->add_value_origin(make_origin("ind", 1));
+    p.compile(migraphx::make_target("ref"));
+
+    migraphx::tmp_dir td{"tensor-dump"};
+    migraphx::tensor_dump_options options;
+    options.directory = td.path / "dump";
+    options.include   = "^main_1_";
+    migraphx::tensor_dump_sink sink{p, options};
+    migraphx::execution_environment env;
+    env.trace = sink.trace_callback();
+    migraphx::parameter_map params;
+    std::vector<float> input = {1, 4, 3, 2, 8, 5, 7, 6};
+    params["x"]              = migraphx::argument(s, input.data());
+    p.eval(params, env);
+
+    auto rows = read_manifest(options.directory);
+    EXPECT(rows.size() == 2);
+    EXPECT(rows[0].at("onnx_name") == "val");
+    EXPECT(rows[0].at("onnx_output_index") == "0");
+    EXPECT(rows[1].at("onnx_name") == "ind");
+    EXPECT(rows[1].at("onnx_output_index") == "1");
+    EXPECT(rows[1].at("provenance") != "unresolved");
+}
+
+TEST_CASE(dump_unnamed_tuple_component_stays_unnamed)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2, 4}};
+    auto x = mm->add_parameter("x", s);
+    auto topk =
+        mm->add_instruction(migraphx::make_op("topk", {{"k", 2}, {"axis", 1}, {"largest", 1}}), x);
+    auto values = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), topk);
+    mm->add_return({values});
+    values->add_value_origin(make_origin("val", 0));
+    p.compile(migraphx::make_target("ref"));
+
+    migraphx::tmp_dir td{"tensor-dump"};
+    migraphx::tensor_dump_options options;
+    options.directory = td.path / "dump";
+    options.include   = "^main_1_";
+    migraphx::tensor_dump_sink sink{p, options};
+    migraphx::execution_environment env;
+    env.trace = sink.trace_callback();
+    migraphx::parameter_map params;
+    std::vector<float> input = {1, 4, 3, 2, 8, 5, 7, 6};
+    params["x"]              = migraphx::argument(s, input.data());
+    p.eval(params, env);
+
+    auto rows = read_manifest(options.directory);
+    EXPECT(rows.size() == 2);
+    EXPECT(rows[0].at("onnx_name") == "val");
+    // nothing consumes the indices, so nothing says what they are
+    EXPECT(rows[1].at("onnx_name").empty());
+    EXPECT(rows[1].at("provenance") == "unresolved");
 }
 
 TEST_CASE(disabled_dump_writes_nothing)

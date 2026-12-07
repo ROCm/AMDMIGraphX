@@ -25,6 +25,7 @@
 #include <migraphx/errors.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/iterator_for.hpp>
+#include <migraphx/json.hpp>
 #include <migraphx/logger.hpp>
 #include <migraphx/module.hpp>
 #include <migraphx/program.hpp>
@@ -51,7 +52,7 @@ constexpr const char* manifest_name = "tensors.tsv";
 constexpr const char* manifest_header =
     "sequence\tkernel_kind\tkernel_id\tstage\tindex\tdtype\tdims\tbytes\tfile\tonnx_name\t"
     "provenance\tbackend\texecution_id\tinvocation_id\tmodule\tinstruction_id\tkernel_name\t"
-    "strides\tlayout\tgraph_scope\tonnx_node_origins";
+    "strides\tlayout\tgraph_scope\tonnx_node_origins\tonnx_output_index\tonnx_values";
 
 struct instruction_location
 {
@@ -61,6 +62,8 @@ struct instruction_location
 
 struct kernel_info
 {
+    bool dumpable = false;
+    bool selected = false;
     std::string kind;
     std::string name;
     std::string id;
@@ -92,12 +95,74 @@ std::string manifest_field(std::string text)
     return text;
 }
 
-std::string code_object_symbol(instruction_ref ins)
+// The reference target wraps every operator in `ref::op`; look through it, so the dump names the
+// operator that runs.
+struct effective_operator
+{
+    std::string name;
+    value attributes;
+};
+
+effective_operator effective_op(instruction_ref ins)
 {
     auto v = ins->get_operator().to_value();
-    if(v.contains("symbol_name") and v.at("symbol_name").is_string())
-        return v.at("symbol_name").to<std::string>();
+    if(ins->name() == "ref::op" and v.contains("name") and v.contains("operator"))
+        return {v.at("name").to<std::string>(), v.at("operator")};
+    return {ins->name(), v};
+}
+
+std::string code_object_symbol(const effective_operator& op)
+{
+    if(op.attributes.contains("symbol_name") and op.attributes.at("symbol_name").is_string())
+        return op.attributes.at("symbol_name").to<std::string>();
     return {};
+}
+
+// The exact source values of one component of the result of an instruction. A tuple is split by
+// its `get_tuple_elem` users: such a user has the value of the component, so the names it carries
+// are the names of the component. A tuple with nested tuples is not resolved.
+std::vector<value_origin>
+origins_of_component(instruction_ref ins, std::size_t component, bool is_tuple, bool nested_tuple)
+{
+    if(not is_tuple)
+        return ins->get_value_origins();
+    std::vector<value_origin> result;
+    if(nested_tuple)
+        return result;
+    for(auto user : ins->outputs())
+    {
+        const auto op = effective_op(user);
+        if(op.name != "get_tuple_elem" or not op.attributes.contains("index") or
+           op.attributes.at("index").to<std::size_t>() != component)
+            continue;
+        for(const auto& origin : user->get_value_origins())
+        {
+            auto it = std::find_if(result.begin(), result.end(), [&](const value_origin& known) {
+                return known.same_value(origin);
+            });
+            if(it == result.end())
+                result.push_back(origin);
+            else if(origin.status < it->status)
+                *it = origin;
+        }
+    }
+    return result;
+}
+
+std::string origins_json(const std::vector<value_origin>& origins)
+{
+    std::vector<value> items;
+    std::transform(origins.begin(), origins.end(), std::back_inserter(items), [](const auto& o) {
+        value v;
+        v["scope"]        = o.scope;
+        v["name"]         = o.name;
+        v["output_index"] = o.output_index;
+        v["producer"]     = o.producer;
+        v["status"]       = to_string(o.status);
+        return v;
+    });
+    value array = items;
+    return to_json_string(array);
 }
 
 // The kind comes from what the instruction is, never from a name that a pass could have copied:
@@ -249,6 +314,7 @@ struct tensor_dump_sink::impl
     std::optional<std::regex> include;
     std::optional<std::regex> exclude;
     std::unordered_map<instruction_ref, instruction_location> locations;
+    std::unordered_map<instruction_ref, kernel_info> infos;
     std::unordered_map<instruction_ref, std::size_t> invocations;
     std::ofstream manifest;
     std::mutex mutex;
@@ -306,8 +372,10 @@ struct tensor_dump_sink::impl
     kernel_info describe(instruction_ref ins) const
     {
         kernel_info info;
-        const auto& op_name = ins->name();
-        const auto symbol   = op_name == "gpu::code_object" ? code_object_symbol(ins) : "";
+        const auto op       = effective_op(ins);
+        const auto& op_name = op.name;
+        const auto symbol   = op_name == "gpu::code_object" ? code_object_symbol(op) : "";
+        info.dumpable       = not never_dumped(op_name);
         info.kind           = classify_kernel(op_name, symbol);
         info.name           = symbol.empty() ? op_name : symbol;
         auto it             = locations.find(ins);
@@ -321,13 +389,14 @@ struct tensor_dump_sink::impl
             info.module_name    = it->second.module_name;
             info.instruction_id = std::to_string(it->second.index);
         }
-        info.id = info.module_name + "_" + info.instruction_id + "_" + info.name;
+        info.id       = info.module_name + "_" + info.instruction_id + "_" + info.name;
+        info.selected = info.dumpable and selected(op_name, info);
         return info;
     }
 
-    bool selected(const instruction_ref& ins, const kernel_info& info) const
+    bool selected(const std::string& op_name, const kernel_info& info) const
     {
-        if(options.code_objects_only and ins->name() != "gpu::code_object")
+        if(options.code_objects_only and op_name != "gpu::code_object")
             return false;
         if(include and not std::regex_search(info.id, *include))
             return false;
@@ -346,6 +415,7 @@ struct tensor_dump_sink::impl
                       const kernel_info& info,
                       const argument& tensor,
                       std::size_t tensor_index,
+                      const std::vector<value_origin>& value_origins,
                       std::size_t invocation)
     {
         const auto& s = tensor.get_shape();
@@ -387,9 +457,16 @@ struct tensor_dump_sink::impl
             }
         }
 
-        const auto& symbols          = ins->get_debug_symbols();
-        const std::string origins    = manifest_field(join_strings(symbols, ","));
-        const std::string provenance = symbols.empty() ? "unresolved" : "node_origin_only";
+        const auto& symbols       = ins->get_debug_symbols();
+        const std::string origins = manifest_field(join_strings(symbols, ","));
+        // The strongest exact name is the one to compare by; the others are aliases of it.
+        auto primary =
+            std::min_element(value_origins.begin(),
+                             value_origins.end(),
+                             [](const auto& x, const auto& y) { return x.status < y.status; });
+        std::string provenance = symbols.empty() ? "unresolved" : "node_origin_only";
+        if(primary != value_origins.end())
+            provenance = to_string(primary->status);
 
         std::vector<std::string> row;
         row.push_back(std::to_string(seq));
@@ -401,7 +478,7 @@ struct tensor_dump_sink::impl
         row.push_back(join_sizes(s.lens()));
         row.push_back(std::to_string(data.size()));
         row.push_back(file);
-        row.push_back(""); // onnx_name: no exact value name is known at this point
+        row.push_back(primary == value_origins.end() ? "" : manifest_field(primary->name));
         row.push_back(provenance);
         row.push_back("migraphx");
         row.push_back(std::to_string(execution_id));
@@ -411,8 +488,10 @@ struct tensor_dump_sink::impl
         row.push_back(manifest_field(info.name));
         row.push_back(join_sizes(s.strides()));
         row.push_back("logical_row_major");
-        row.push_back(""); // graph_scope: only known together with an exact value name
+        row.push_back(primary == value_origins.end() ? "" : manifest_field(primary->scope));
         row.push_back(origins);
+        row.push_back(primary == value_origins.end() ? "" : std::to_string(primary->output_index));
+        row.push_back(value_origins.empty() ? "" : manifest_field(origins_json(value_origins)));
         manifest << join_strings(row, "\t") << '\n';
         manifest.flush();
         if(not manifest)
@@ -424,22 +503,36 @@ struct tensor_dump_sink::impl
 
     void dump(instruction_ref ins, const argument& output)
     {
-        if(output.empty() or never_dumped(ins->name()))
+        if(output.empty())
             return;
-        const auto info = describe(ins);
-        if(not selected(ins, info))
+
+        std::lock_guard<std::mutex> lock(mutex);
+        auto cached = infos.find(ins);
+        if(cached == infos.end())
+            cached = infos.emplace(ins, describe(ins)).first;
+        const auto& info = cached->second;
+        if(not info.selected)
             return;
 
         std::vector<argument> parts;
         flatten_tuple(output, parts);
+        const bool is_tuple    = output.get_shape().type() == shape::tuple_type;
+        const auto& sub_shapes = output.get_shape().sub_shapes();
+        const bool nested = std::any_of(sub_shapes.begin(), sub_shapes.end(), [](const shape& sub) {
+            return sub.type() == shape::tuple_type;
+        });
 
-        std::lock_guard<std::mutex> lock(mutex);
         const std::size_t invocation = invocations[ins]++;
         for(std::size_t i = 0; i < parts.size(); i++)
         {
             try
             {
-                write_tensor(ins, info, parts[i], i, invocation);
+                write_tensor(ins,
+                             info,
+                             parts[i],
+                             i,
+                             origins_of_component(ins, i, is_tuple, nested),
+                             invocation);
             }
             catch(const std::exception& e)
             {

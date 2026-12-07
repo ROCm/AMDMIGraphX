@@ -288,6 +288,8 @@ void module::assign(const module& m)
             }
         }
         add_debug_symbols(copy_ins, ins->get_debug_symbols());
+        for(const auto& origin : ins->get_value_origins())
+            copy_ins->add_value_origin(origin);
         ins_map[ins] = copy_ins;
     }
 }
@@ -548,6 +550,39 @@ instruction_ref module::replace_instruction(instruction_ref ins,
     return ins;
 }
 
+static bool same_logical_shape(const shape& x, const shape& y)
+{
+    if(x.type() != y.type() or x.dynamic() != y.dynamic())
+        return false;
+    if(x.type() == shape::tuple_type)
+        return x.sub_shapes().size() == y.sub_shapes().size() and
+               std::equal(x.sub_shapes().begin(),
+                          x.sub_shapes().end(),
+                          y.sub_shapes().begin(),
+                          [](const shape& a, const shape& b) { return same_logical_shape(a, b); });
+    if(x.dynamic())
+        return x.dyn_dims() == y.dyn_dims();
+    return x.lens() == y.lens();
+}
+
+// Replacing `ins` by `rep` keeps the value of `ins`, so `rep` is now the source value that `ins`
+// was. It is only an identity when the type and the lengths are the same; the layout may differ.
+static void propagate_value_origins(instruction_ref ins, instruction_ref rep)
+{
+    const auto origins = ins->get_value_origins();
+    if(origins.empty())
+        return;
+    const bool same = same_logical_shape(ins->get_shape(), rep->get_shape());
+    for(auto origin : origins)
+    {
+        if(not same)
+            origin.status = value_origin_status::transformed;
+        else if(origin.status == value_origin_status::verified_value)
+            origin.status = value_origin_status::identity_propagated;
+        rep->add_value_origin(origin);
+    }
+}
+
 instruction_ref module::replace_instruction(instruction_ref ins, instruction_ref rep)
 {
     impl->changed.notify();
@@ -566,6 +601,8 @@ instruction_ref module::replace_instruction(instruction_ref ins, instruction_ref
     {
         return rep;
     }
+
+    propagate_value_origins(ins, rep);
 
     if(has_debug_symbols())
     {

@@ -382,6 +382,21 @@ static bool is_type_packed_int4(const onnx::TensorProto& t)
     return t.data_type() == onnx::TensorProto::INT4 or t.data_type() == onnx::TensorProto::UINT4;
 }
 
+// Records that the result of an instruction is exactly the ONNX value with this name. Only done
+// where the parser itself bound the name, never inferred afterwards.
+static void add_onnx_value_origin(const onnx_parser& parser,
+                                  const module* mod,
+                                  instruction_ref ins,
+                                  const std::string& name,
+                                  std::size_t output_index,
+                                  const std::string& producer)
+{
+    if(not parser.use_debug_symbols or name.empty())
+        return;
+    ins->add_value_origin(
+        {mod->name(), name, output_index, producer, value_origin_status::verified_value});
+}
+
 static std::unordered_map<std::string, instruction_ref>
 parse_initializer(const onnx_parser& parser, module* mod, const onnx::GraphProto& graph)
 {
@@ -398,6 +413,7 @@ parse_initializer(const onnx_parser& parser, module* mod, const onnx::GraphProto
 
         if(is_type_packed_int4(f))
             lit = mod->add_instruction(migraphx::make_op("unpack_int4"), lit);
+        add_onnx_value_origin(parser, mod, lit, f.name(), 0, "initializer");
 
         mod_insts[f.name()] = lit;
         if(enabled(MIGRAPHX_TRACE_ONNX_PARSER{}))
@@ -548,9 +564,11 @@ parse_inputs(onnx_parser& parser,
                                std::to_string(s.elements()) + " elements, but " +
                                std::to_string(values.size()) + " values are given");
             mod_insts[name] = mod->add_literal(literal{s, values});
+            add_onnx_value_origin(parser, mod, mod_insts[name], name, 0, "input");
             continue;
         }
         mod_insts[name] = mod->add_parameter(name, s);
+        add_onnx_value_origin(parser, mod, mod_insts[name], name, 0, "input");
     }
     return mod_insts;
 }
@@ -868,6 +886,8 @@ onnx_parser::parse_graph(module* mod, const onnx::GraphProto& graph, bool inlini
                        result.begin(),
                        std::inserter(instructions, instructions.end()),
                        [](auto&& x, auto&& y) { return std::make_pair(x, y); });
+        for(std::size_t i = 0; i < output_num; i++)
+            add_onnx_value_origin(*this, mod, result[i], node.output(i), i, debug_symbol);
         std::vector<instruction_ref> added_instructions;
         if(this->use_debug_symbols or enabled(MIGRAPHX_TRACE_ONNX_PARSER{}))
         {

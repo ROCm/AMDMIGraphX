@@ -168,6 +168,7 @@ add_library(migraphx
     tmp_dir.cpp
     truncate_float.cpp
     value.cpp
+    value_origin.cpp
     verify_args.cpp
 )
 

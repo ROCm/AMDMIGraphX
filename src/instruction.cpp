@@ -34,6 +34,7 @@
 #include <migraphx/stringutils.hpp>
 #include <migraphx/iterator_for.hpp>
 #include <migraphx/pmr/unordered_map.hpp>
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <queue>
@@ -210,6 +211,21 @@ void instruction::add_debug_symbols(const std::set<std::string>& symbols)
 }
 
 void instruction::remove_debug_symbols() { debug_symbols.clear(); }
+
+const std::vector<value_origin>& instruction::get_value_origins() const { return value_origins; }
+
+void instruction::add_value_origin(const value_origin& origin)
+{
+    auto it = std::find_if(value_origins.begin(), value_origins.end(), [&](const auto& known) {
+        return known.same_value(origin);
+    });
+    if(it == value_origins.end())
+        value_origins.push_back(origin);
+    else if(origin.status < it->status) // the enumerators are ordered from the strongest
+        *it = origin;
+}
+
+void instruction::remove_value_origins() { value_origins.clear(); }
 
 bool operator==(const instruction& x, const instruction& y)
 {

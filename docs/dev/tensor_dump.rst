@@ -117,9 +117,12 @@ dump read this one. The columns after them are MIGraphX specific.
    * - ``file``
      - File name, relative to the dump directory.
    * - ``onnx_name``
-     - Name of the ONNX value this tensor is, only when it is known exactly. Empty otherwise.
+     - Name of the ONNX value this tensor is, only when it is known exactly (see below). Empty
+       otherwise. With several names, the one with the strongest ``provenance``, the first
+       recorded on a tie.
    * - ``provenance``
-     - Why ``onnx_name`` is what it is, see below.
+     - How well ``onnx_name`` is known: ``verified_value``, ``identity_propagated``,
+       ``transformed``, ``node_origin_only`` or ``unresolved`` (see below).
    * - ``backend``
      - ``migraphx``.
    * - ``execution_id``
@@ -137,15 +140,39 @@ dump read this one. The columns after them are MIGraphX specific.
    * - ``layout``
      - ``logical_row_major``.
    * - ``graph_scope``
-     - ONNX graph scope of ``onnx_name`` when it is known.
+     - Scope of ``onnx_name``: the module that the parser put the value in (``main``, or the
+       module of the branch or body of an ``If``/``Loop``). Empty without a name.
    * - ``onnx_node_origins``
      - Comma separated debug symbols of the instruction (see :ref:`debug-symbols`).
+   * - ``onnx_output_index``
+     - Index of the value among the outputs of its ONNX node (``Split``, ``TopK``, ...). Empty
+       without a name.
+   * - ``onnx_values``
+     - Every exact name the tensor has, as a JSON array of ``scope``, ``name``,
+       ``output_index``, ``producer`` and ``status``. A tensor can have several names, for
+       example when a rewrite replaced an operator by an existing instruction.
 
 Provenance
 ^^^^^^^^^^
 
 A name that a compiler attached is a hint, not proof that the values are that ONNX tensor. The
-``provenance`` column says what the dump knows:
+``provenance`` column says what the dump knows. Only ``verified_value`` and ``identity_propagated``
+may be used to match a tensor with the ONNX tensor of the same name automatically; the key is
+the triple (``graph_scope``, ``onnx_name``, ``onnx_output_index``).
+
+``verified_value``
+    The ONNX parser bound ``onnx_name`` to the result of this instruction. It is recorded when
+    the model is parsed with ``--debug-symbols`` and nowhere else.
+
+``identity_propagated``
+    A rewrite replaced the verified instruction by this one (``module::replace_instruction``), and
+    the type and the lengths did not change. The layout may differ, the dump resolves it. The
+    value is the named value up to the numerical difference of the rewrite (for example
+    reassociation or a lower precision).
+
+``transformed``
+    A rewrite carried the name to a result of another type or of other lengths. The values are
+    derived from the named value but are **not** that value; do not compare them.
 
 ``node_origin_only``
     The instruction has debug symbols (ONNX node names), listed in ``onnx_node_origins``. The
@@ -153,8 +180,28 @@ A name that a compiler attached is a hint, not proof that the values are that ON
     the neighbourhood of a problem, never to match two backends automatically.
 
 ``unresolved``
-    The instruction has no debug symbols, for example because the model was not parsed with
-    ``--debug-symbols``.
+    The instruction has no debug symbols and no name, for example because the model was not parsed
+    with ``--debug-symbols``.
+
+What gets a name
+^^^^^^^^^^^^^^^^
+
+* The parser names the instruction that it binds to every ``node.output(i)`` of every node
+  (``Split``, ``TopK``, ... have one name per output, with ``onnx_output_index``), to every graph
+  input and to every initializer. A node that parses into several instructions names only the one
+  that is the value of the ONNX output.
+* A name follows an instruction when a pass replaces the instruction in place (``replace_instruction``
+  with an operator) or by another instruction. When the replacement already has names, it gets the
+  others as well.
+* A fused kernel gets the name of the instruction that it replaced, which is the last operator
+  of the fused chain. The names of the values inside of the chain do not exist after the fusion:
+  nothing is dumped for them and nothing claims them.
+* A tuple result of a kernel is split into components, and a component takes the names of the
+  ``get_tuple_elem`` instructions that read it. A component that nothing reads has no name.
+* Names are saved with the instruction in an MXR file.
+
+If a pass does not use ``replace_instruction`` the name is not carried over, and the tensor falls
+back to ``node_origin_only``.
 
 Errors
 ------

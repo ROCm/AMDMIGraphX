@@ -905,6 +905,23 @@ value program::to_value(const serialize_context& sctx) const
                 {
                     node["debug_symbols"] = migraphx::to_value(ins->get_debug_symbols());
                 }
+                if(not ins->get_value_origins().empty())
+                {
+                    std::vector<value> origins;
+                    std::transform(ins->get_value_origins().begin(),
+                                   ins->get_value_origins().end(),
+                                   std::back_inserter(origins),
+                                   [](const value_origin& origin) {
+                                       value v;
+                                       v["scope"]        = origin.scope;
+                                       v["name"]         = origin.name;
+                                       v["output_index"] = origin.output_index;
+                                       v["producer"]     = origin.producer;
+                                       v["status"]       = to_string(origin.status);
+                                       return v;
+                                   });
+                    node["value_origins"] = origins;
+                }
                 nodes.push_back(node);
             },
             names);
@@ -1003,6 +1020,19 @@ static void mod_from_val(module_ref mod,
         if(node.contains("debug_symbols"))
         {
             output->add_debug_symbols(from_value<std::set<std::string>>(node.at("debug_symbols")));
+        }
+        if(node.contains("value_origins"))
+        {
+            for(const auto& v : node.at("value_origins"))
+            {
+                value_origin origin;
+                origin.scope        = v.at("scope").to<std::string>();
+                origin.name         = v.at("name").to<std::string>();
+                origin.output_index = v.at("output_index").to<std::size_t>();
+                origin.producer     = v.at("producer").to<std::string>();
+                origin.status = value_origin_status_from_string(v.at("status").to<std::string>());
+                output->add_value_origin(origin);
+            }
         }
         instructions[node.at("output").to<std::string>()] = output;
     }

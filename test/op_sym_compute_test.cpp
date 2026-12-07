@@ -149,6 +149,16 @@ TEST_CASE(op_sym_convert)
     });
 }
 
+TEST_CASE(op_sym_convert_from_bool)
+{
+    symbolic_tensor_value value{lit(0), lit(1)};
+    for(auto target_type : {shape::int32_type, shape::int64_type})
+        EXPECT(symbolic_compute(migraphx::make_op("convert", {{"target_type", target_type}}),
+                                shape{target_type, {2}},
+                                {shape{shape::bool_type, {2}}},
+                                {value}) == value);
+}
+
 TEST_CASE(op_sym_gather)
 {
     const auto s = var("S", {1, 16});
@@ -313,6 +323,19 @@ TEST_CASE(op_sym_sub)
            symbolic_tensor_value{s - lit(2), lit(2)});
 }
 
+TEST_CASE(op_sym_sub_int32)
+{
+    const auto s = var("S", {0, 8});
+    const shape output{shape::int32_type, {1}};
+    const std::vector<shape> inputs = {shape{shape::int32_type, {1}},
+                                       shape{shape::int32_type, {1}}};
+    EXPECT(symbolic_compute(migraphx::make_op("sub"),
+                            output,
+                            inputs,
+                            {symbolic_tensor_value{lit(10)}, symbolic_tensor_value{s}}) ==
+           symbolic_tensor_value{lit(10) - s});
+}
+
 TEST_CASE(op_sym_mul)
 {
     const auto s = var("S", {1, 16});
@@ -348,6 +371,17 @@ TEST_CASE(op_sym_equal)
                          {shape{shape::int64_type, {2}}, shape{shape::int64_type, {2}}},
                          {symbolic_tensor_value{s, lit(2)}, symbolic_tensor_value{s, lit(3)}});
     EXPECT(result == symbolic_tensor_value{lit(1), lit(0)});
+}
+
+TEST_CASE(op_sym_equal_disjoint_compound_range)
+{
+    const auto s = var("S", {1, 64});
+    auto result  = symbolic_compute(
+        migraphx::make_op("equal"),
+        shape{shape::int64_type, {2}},
+        {shape{shape::int64_type, {2}}, shape{shape::int64_type, {2}}},
+        {symbolic_tensor_value{s, s + lit(16)}, symbolic_tensor_value{lit(-1), lit(-1)}});
+    EXPECT(result == symbolic_tensor_value{lit(0), lit(0)});
 }
 
 TEST_CASE(op_sym_where)

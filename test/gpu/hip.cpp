@@ -129,10 +129,11 @@ TEST_CASE(cache_copy_loads_key_once)
 {
     migraphx::shape s{migraphx::shape::float_type, {2, 3}};
     std::vector<float> data = {1, 2, 3, 4, 5, 6};
-    std::size_t loads       = 0;
-    auto loader             = [&] {
+    migraphx::argument host{s, data.data()};
+    std::size_t loads = 0;
+    auto loader       = [&] {
         loads++;
-        return migraphx::argument{s, data.data()};
+        return host;
     };
 
     auto first  = migraphx::gpu::cache_copy("cache_copy_loads_key_once", loader);
@@ -140,7 +141,7 @@ TEST_CASE(cache_copy_loads_key_once)
     EXPECT(loads == 1);
     EXPECT(first.get_shape() == s);
     EXPECT(second.get_shape() == s);
-    EXPECT(first.data() != reinterpret_cast<char*>(data.data()));
+    EXPECT(first.data() != host.data());
     EXPECT(first.data() == second.data());
     EXPECT(migraphx::gpu::from_gpu(second).to_vector<float>() == data);
 }

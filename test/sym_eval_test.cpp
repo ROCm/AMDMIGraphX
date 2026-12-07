@@ -729,7 +729,9 @@ TEST_CASE(sym_eval_bounds_convert_fraction)
         migraphx::make_op("where"), small, float_literal(-2.5), float_literal(7.5));
     auto result = mm->add_instruction(
         migraphx::make_op("convert", {{"target_type", shape::int64_type}}), fraction);
-    EXPECT(result->sym_eval_bounds() == interval{-3, 8});
+    // The bounds are rounded outwards, to the whole numbers that hold -2.5 and 7.5
+    EXPECT(fraction->sym_eval_bounds() == interval{-3.0, 8.0});
+    EXPECT(result->sym_eval_bounds() == interval{-3.0, 8.0});
 }
 
 TEST_CASE(sym_eval_bounds_convert_rejects_wrap)
@@ -752,10 +754,13 @@ TEST_CASE(sym_eval_bounds_convert_rejects_inexact_float)
     auto x     = mm->add_parameter("x", shape{shape::float_type, {8}});
     auto small = add_compare(*mm, "less", add_count_above(*mm, x), add_int64(*mm, 4));
     // A float does not hold every whole number up to 2^24 + 2
-    auto wide   = mm->add_instruction(migraphx::make_op("where"),
-                                      small,
-                                      add_int64(*mm, 0),
-                                      add_int64(*mm, (int64_t{1} << 24) + 2));
+    auto wide = mm->add_instruction(migraphx::make_op("where"),
+                                    small,
+                                    add_int64(*mm, 0),
+                                    add_int64(*mm, (int64_t{1} << 24) + 2));
+    wide = mm->add_instruction(migraphx::make_op("convert", {{"target_type", shape::uint32_type}}),
+                               wide);
+    EXPECT(wide->sym_eval_bounds() == interval{0, (int64_t{1} << 24) + 2});
     auto result = mm->add_instruction(
         migraphx::make_op("convert", {{"target_type", shape::float_type}}), wide);
     EXPECT(not result->sym_eval_bounds().has_value());

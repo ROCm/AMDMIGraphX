@@ -565,16 +565,16 @@ static bool holds_whole_numbers(shape::type_t t, const sym::interval& i)
     return limits.contains(i.min) and limits.contains(i.max);
 }
 
-// A bound as a whole number, where round removes a fraction
+// A bound without a fraction, which round removes
 template <class F>
 static sym::scalar whole_bound(const sym::scalar& bound, F round)
 {
     return sym::scalar_invoke(
-        [&](auto x) {
+        [&](auto x) -> sym::scalar {
             if constexpr(std::is_integral<decltype(x)>{})
                 return x;
             else
-                return static_cast<int64_t>(round(x));
+                return round(x);
         },
         bound);
 }
@@ -588,9 +588,12 @@ struct bounded_unknowns
     // One element of each instruction, which stands for any of its elements
     std::unordered_map<const instruction*, sym_argument> elements = {};
 
+    // A symbol is a whole number, so a bound with a fraction is rounded outwards
     sym::expr unknown(const sym::interval& i)
     {
-        return sym::var("sym_eval_unknown_" + std::to_string(count++), i);
+        return sym::var("sym_eval_unknown_" + std::to_string(count++),
+                        sym::interval{whole_bound(i.min, MIGRAPHX_LIFT(std::floor)),
+                                      whole_bound(i.max, MIGRAPHX_LIFT(std::ceil))});
     }
 
     template <class F>
@@ -654,7 +657,7 @@ struct bounded_unknowns
                     merge_bounds(x[i].eval_interval_default(), y[i].eval_interval_default()));
             });
         }
-        // Keeps the bounds as whole numbers when neither type can change a whole number in them
+        // Keeps the bounds when neither type can change a whole number in them
         if(name == "convert" and args.size() == 1 and not args.front().empty())
         {
             const auto x    = args.front().get();
@@ -664,8 +667,7 @@ struct bounded_unknowns
                 if(not holds_whole_numbers(from, bounds) or
                    not holds_whole_numbers(s.type(), bounds))
                     return sym::expr{};
-                return unknown({whole_bound(bounds.min, MIGRAPHX_LIFT(std::floor)),
-                                whole_bound(bounds.max, MIGRAPHX_LIFT(std::ceil))});
+                return unknown(bounds);
             });
         }
         return {};

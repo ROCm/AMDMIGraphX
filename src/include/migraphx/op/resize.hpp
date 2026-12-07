@@ -357,11 +357,11 @@ struct resize
                        [&](const auto& dd, float s) -> shape::dynamic_dimension {
                            if(is_integer(s))
                                return dd * static_cast<std::size_t>(s);
-                           auto in  = dd.get_interval();
-                           auto min = static_cast<std::size_t>(in.min * s);
+                           auto in = dd.get_interval();
                            if(dd.is_symbolic())
-                               return sym::lit(min);
-                           return {min, static_cast<std::size_t>(in.max * s)};
+                               return sym::lit(static_cast<std::size_t>(in.min * s));
+                           return {static_cast<std::size_t>(in.min * s),
+                                   static_cast<std::size_t>(in.max * s)};
                        });
         return {input_s.type(), dds};
     }

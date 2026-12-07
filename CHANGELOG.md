@@ -20,6 +20,7 @@ Full documentation for MIGraphX is available at
 ### Changed
 
 * Changed symbolic evaluation of `add`, `sub`, `mul` and `div` to also compute int32 values, and of `convert` to also convert from `bool`, so sizes that tf2onnx computes in int32, such as the pad size after `NonMaxSuppression`, keep a symbolic or static dimension (#5511).
+* Changed ONNX `Range` parsing to give a length bounded by the inferred range of a run-time limit (such as a count of selected elements) a symbolic dimension, and to set `dynamic_range`'s `max_output` to the bound of that length, instead of an unbounded length (#5667).
 
 ### Resolved issues
 

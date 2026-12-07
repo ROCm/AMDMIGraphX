@@ -24,19 +24,37 @@
 #include <migraphx/onnx/op_parser.hpp>
 #include <migraphx/onnx/checks.hpp>
 #include <migraphx/ranges.hpp>
+#include <migraphx/float_equal.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/make_op.hpp>
+#include <cmath>
+#include <limits>
+#include <optional>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
 namespace onnx {
+
+// The largest length of a range that counts by one from a whole number start up to a limit
+// within limit_bounds
+static std::optional<int64_t> bounded_length(const sym::scalar& start,
+                                             const std::optional<sym::interval>& limit_bounds)
+{
+    const double first = sym::to<double>(start);
+    if(not limit_bounds.has_value() or not float_equal(first, std::trunc(first)))
+        return std::nullopt;
+    const double length = std::ceil(sym::to<double>(limit_bounds->max) - first);
+    if(not std::isfinite(length) or length >= std::numeric_limits<int>::max())
+        return std::nullopt;
+    return std::max<int64_t>(static_cast<int64_t>(length), 0);
+}
 
 struct parse_range : op_parser<parse_range>
 {
     std::vector<op_desc> operators() const { return {{"Range"}}; }
 
     instruction_ref parse(const op_desc& /*opd*/,
-                          const onnx_parser& /*parser*/,
+                          onnx_parser& parser,
                           onnx_parser::node_info info,
                           std::vector<instruction_ref> args) const
     {
@@ -68,6 +86,28 @@ struct parse_range : op_parser<parse_range>
                         return info.add_instruction(
                             make_op("dynamic_range", {{"output_dim", to_value(output_dim)}}), args);
                     }
+                }
+            }
+            auto single_value = [](const sym_argument& x) -> std::optional<sym::scalar> {
+                if(x.empty() or x.get().size() != 1)
+                    return std::nullopt;
+                return sym::fixed_value(x.get().front());
+            };
+            const auto start_value = single_value(start);
+            const auto delta_value = single_value(delta);
+            // A limit only known at run time gives a length symbol over the bounds of the limit
+            if(limit.empty() and start_value.has_value() and delta_value.has_value() and
+               sym::to<int64_t>(*delta_value) == 1)
+            {
+                const auto max_length = bounded_length(*start_value, args[1]->sym_eval_bounds());
+                if(max_length.has_value())
+                {
+                    const shape::dynamic_dimension output_dim{
+                        sym::var(parser.symbol_names.allocate(info.name), {0, *max_length})};
+                    return info.add_instruction(make_op("dynamic_range",
+                                                        {{"max_output", *max_length},
+                                                         {"output_dim", to_value(output_dim)}}),
+                                                args);
                 }
             }
             return info.add_instruction(make_op("dynamic_range"), args);

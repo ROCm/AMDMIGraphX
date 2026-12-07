@@ -25,9 +25,7 @@
 #define MIGRAPHX_GUARD_OPERATORS_MIN_HPP
 
 #include <migraphx/config.hpp>
-#include <migraphx/functional.hpp>
 #include <migraphx/op/binary.hpp>
-#include <migraphx/sym.hpp>
 #include <cmath>
 
 namespace migraphx {
@@ -46,9 +44,9 @@ struct min : binary<min>
     }
     auto apply() const
     {
-        return overloaded{
-            [](auto x, auto y) { return std::min(x, y); },
-            [](const sym::expr& x, const sym::expr& y) { return sym::resolve_min(x, y); },
+        return [](auto x, auto y) {
+            using std::min;
+            return min(x, y);
         };
     }
 };

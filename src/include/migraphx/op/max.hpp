@@ -25,9 +25,7 @@
 #define MIGRAPHX_GUARD_OPERATORS_MAX_HPP
 
 #include <migraphx/config.hpp>
-#include <migraphx/functional.hpp>
 #include <migraphx/op/binary.hpp>
-#include <migraphx/sym.hpp>
 #include <cmath>
 
 namespace migraphx {
@@ -46,9 +44,9 @@ struct max : binary<max>
     }
     auto apply() const
     {
-        return overloaded{
-            [](auto x, auto y) { return std::max(x, y); },
-            [](const sym::expr& x, const sym::expr& y) { return sym::resolve_max(x, y); },
+        return [](auto x, auto y) {
+            using std::max;
+            return max(x, y);
         };
     }
 };

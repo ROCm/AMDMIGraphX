@@ -588,12 +588,15 @@ struct bounded_unknowns
     // One element of each instruction, which stands for any of its elements
     std::unordered_map<const instruction*, sym_argument> elements = {};
 
-    // A symbol is a whole number, so a bound with a fraction is rounded outwards
+    // A symbol is a whole number, so a bound with a fraction is rounded outwards. A bound
+    // that is not a number gives no symbol.
     sym::expr unknown(const sym::interval& i)
     {
-        return sym::var("sym_eval_unknown_" + std::to_string(count++),
-                        sym::interval{whole_bound(i.min, MIGRAPHX_LIFT(std::floor)),
-                                      whole_bound(i.max, MIGRAPHX_LIFT(std::ceil))});
+        const sym::interval bounds{whole_bound(i.min, MIGRAPHX_LIFT(std::floor)),
+                                   whole_bound(i.max, MIGRAPHX_LIFT(std::ceil))};
+        if(not bounds.valid())
+            return {};
+        return sym::var("sym_eval_unknown_" + std::to_string(count++), bounds);
     }
 
     template <class F>

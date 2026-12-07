@@ -766,10 +766,10 @@ struct bounded_unknowns
 // any value in its range. Returns nullopt when the values cannot be resolved.
 std::optional<sym::interval> instruction::sym_eval_bounds() const
 {
-    const auto result = sym_eval_impl(*this, bounded_unknowns{});
-    if(result.empty())
+    const auto values = sym_eval_impl(*this, bounded_unknowns{});
+    if(values.empty())
         return std::nullopt;
-    return merge_bounds(result);
+    return merge_bounds(values);
 }
 
 void instruction::finalize(context& ctx)

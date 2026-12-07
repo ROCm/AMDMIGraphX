@@ -23,6 +23,8 @@
  */
 #include <migraphx/gpu/lower_reshape.hpp>
 #include <migraphx/dim_like.hpp>
+#include <migraphx/errors.hpp>
+#include <migraphx/iterator_for.hpp>
 #include <migraphx/matcher.hpp>
 #include <migraphx/module.hpp>
 #include <migraphx/instruction.hpp>
@@ -30,6 +32,7 @@
 #include <migraphx/permutation.hpp>
 #include <migraphx/ranges.hpp>
 #include <migraphx/reshape_dims.hpp>
+#include <migraphx/stringutils.hpp>
 #include <migraphx/sym.hpp>
 #include <migraphx/value.hpp>
 #include <algorithm>
@@ -174,7 +177,17 @@ struct find_reshape : match::supports_dynamic_shapes
 };
 } // namespace
 
-void lower_reshape::apply(module& m) const { match::find_matches(m, find_reshape{}); }
+void lower_reshape::apply(module& m) const
+{
+    match::find_matches(m, find_reshape{});
+    // Left in a GPU program, a two-input reshape copies on the host over device memory
+    for(auto ins : iterator_for(m))
+    {
+        if(ins->name() == "reshape" and ins->inputs().size() == 2)
+            MIGRAPHX_THROW("lower_reshape: reshape into " + to_string(ins->get_shape()) +
+                           " was not lowered to a device copy");
+    }
+}
 
 } // namespace gpu
 } // namespace MIGRAPHX_INLINE_NS

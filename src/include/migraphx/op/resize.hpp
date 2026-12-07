@@ -32,6 +32,8 @@
 #include <migraphx/literal.hpp>
 #include <migraphx/par_for.hpp>
 #include <migraphx/config.hpp>
+#include <migraphx/dyn_output.hpp>
+#include <migraphx/float_equal.hpp>
 #include <cmath>
 #include <utility>
 
@@ -339,6 +341,31 @@ struct resize
         return acc;
     }
 
+    shape compute_dyn_scales_shape(const shape& input_s) const
+    {
+        auto is_integer = [](float s) { return s >= 1 and float_equal(s, std::floor(s)); };
+        auto dds        = input_s.dyn_dims();
+        // A shape cannot mix symbolic and range dimensions
+        if(not std::equal(dds.begin(), dds.end(), scales.begin(), [&](const auto& dd, float s) {
+               return dd.is_fixed() or is_integer(s);
+           }))
+            dds = input_s.to_dynamic().dyn_dims();
+        std::transform(dds.begin(),
+                       dds.end(),
+                       scales.begin(),
+                       dds.begin(),
+                       [&](const auto& dd, float s) -> shape::dynamic_dimension {
+                           if(is_integer(s))
+                               return dd * static_cast<std::size_t>(s);
+                           auto in  = dd.get_interval();
+                           auto min = static_cast<std::size_t>(in.min * s);
+                           if(dd.is_symbolic())
+                               return sym::lit(min);
+                           return {min, static_cast<std::size_t>(in.max * s)};
+                       });
+        return {input_s.type(), dds};
+    }
+
     public:
     template <class Self, class F>
     static auto reflect(Self& self, F f)
@@ -362,13 +389,8 @@ struct resize
         // Inputs are X, sizes or scale, ROI and axes not supported.
         if(inputs.size() == 1)
         {
-            if(inputs.front().dynamic())
-            {
-                // Not supported at this point--needs different validity checking
-                MIGRAPHX_THROW("RESIZE: Single dynamic input not supported");
-            }
             const auto& input_s = inputs.front();
-            // No size/scale input.  Size/scale must be an attribute and so output will be static.
+            // No size/scale input.  Size/scale must be an attribute.
             if((sizes.empty()) == (scales.empty()))
                 MIGRAPHX_THROW(
                     "RESIZE: One and only one of sizes or scales attributes must be given");
@@ -376,12 +398,16 @@ struct resize
             {
                 if(sizes.size() != input_s.ndim())
                     MIGRAPHX_THROW("RESIZE: sizes attribute's size must match rank of input X");
+                if(input_s.dynamic())
+                    return {input_s.type(), sizes};
                 return input_s.with_lens(sizes);
             }
             else
             {
                 if(scales.size() != input_s.ndim())
                     MIGRAPHX_THROW("RESIZE: scales attribute's size must match rank of input X");
+                if(input_s.dynamic())
+                    return compute_dyn_scales_shape(input_s);
                 std::vector<size_t> lens;
                 std::transform(scales.begin(),
                                scales.end(),
@@ -404,24 +430,6 @@ struct resize
             if(inputs.front().ndim() != inputs.back().lens()[0])
                 MIGRAPHX_THROW("RESIZE: size/scale input's size must match rank of input X");
 
-            // The parser sets the scales attribute when the scales input is constant.
-            bool has_scales = scales.size() == inputs.front().ndim() and
-                              not shape::is_integral(inputs.back().type());
-
-            // Constant scales and a static input give a static output, as with 1 input.
-            if(has_scales and not inputs.front().dynamic())
-            {
-                std::vector<size_t> lens;
-                std::transform(scales.begin(),
-                               scales.end(),
-                               inputs.front().lens().begin(),
-                               std::back_inserter(lens),
-                               [](auto scale_i, size_t in_len) {
-                                   return static_cast<size_t>(scale_i * in_len);
-                               });
-                return {inputs.front().type(), lens};
-            }
-
             // Note:  a shape with {0, max_val} ranges can't really be allocated.  For the reference
             // target, this doesn't matter because the real output shape is determined in the
             // compute() method.  For any other target, there must be a compiler pass that replaces
@@ -430,35 +438,7 @@ struct resize
             auto input          = inputs.front().to_dynamic();
             std::vector<shape::dynamic_dimension> dyn_dims(input.ndim(), {0, max_val});
 
-            auto is_integer = [](float s) { return s >= 1 and s == std::floor(s); };
-            if(has_scales)
-            {
-                // Integer scales keep symbolic dimensions and optimals. A shape cannot mix symbolic
-                // and range dimensions, so other scales use the range dimensions of to_dynamic().
-                const auto& in_dds = std::all_of(scales.begin(), scales.end(), is_integer)
-                                         ? inputs.front().dyn_dims()
-                                         : input.dyn_dims();
-                std::transform(
-                    in_dds.begin(),
-                    in_dds.end(),
-                    scales.begin(),
-                    dyn_dims.begin(),
-                    [&](const auto& dd, float s) -> shape::dynamic_dimension {
-                        if(is_integer(s))
-                            return dd * static_cast<std::size_t>(s);
-                        auto in = dd.get_interval();
-                        std::set<std::size_t> opts;
-                        auto in_opts = dd.get_optimals();
-                        std::transform(in_opts.begin(),
-                                       in_opts.end(),
-                                       std::inserter(opts, opts.begin()),
-                                       [&](auto o) { return static_cast<std::size_t>(o * s); });
-                        return {static_cast<std::size_t>(in.min * s),
-                                in.max == max_val ? max_val : static_cast<std::size_t>(in.max * s),
-                                opts};
-                    });
-            }
-            else if(not scales.empty())
+            if(not scales.empty())
             {
                 for(std::size_t i = 0; i < scales.size(); i++)
                 {
@@ -475,8 +455,9 @@ struct resize
         }
     }
 
-    argument compute(shape output_shape, std::vector<argument> args) const
+    argument compute(const dyn_output& dyn_out, std::vector<argument> args) const
     {
+        shape output_shape = dyn_out.computed_shape;
         auto in_lens = args[0].get_shape().lens();
 
         // Scales are either given, or calculated from output shape
@@ -485,7 +466,6 @@ struct resize
         if(args.size() == 1)
         {
             // single input argument; sizes or scales is constant.
-            // In practice, the input is never a dynamic shape.
             if(scales.empty())
             {
                 std::transform(output_shape.lens().begin(),
@@ -500,7 +480,7 @@ struct resize
         else
         {
             std::vector<size_t> out_lens(in_lens.size());
-            // A scales attribute set with a scales input must have the same values as the input.
+            // TODO: Throw exception in compute_shape if scales are set
             vec_scale.clear();
             // 2 inputs; 2nd input is either sizes or scales.
             // First input may be dynamic.

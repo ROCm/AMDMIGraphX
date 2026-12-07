@@ -31,7 +31,7 @@ TEST_CASE(resize_downsample_f_dyn_test)
     std::vector<float> ds = {1.f, 1.f, 0.601, 0.601};
     migraphx::shape ss{migraphx::shape::float_type, {4}};
 
-    auto li = mm->add_literal(migraphx::literal{ss, ds});
+    mm->add_literal(migraphx::literal{ss, ds});
     mm->add_instruction(migraphx::make_op("undefined"));
 
     migraphx::shape sx{migraphx::shape::float_type, {{1, 4, {1, 4}}, {1, 1}, {5, 5}, {9, 9}}};
@@ -40,11 +40,9 @@ TEST_CASE(resize_downsample_f_dyn_test)
     auto r =
         mm->add_instruction(migraphx::make_op("resize",
                                               {{"scales", ds},
-                                               {"mode", "nearest"},
                                                {"nearest_mode", "floor"},
                                                {"coordinate_transformation_mode", "asymmetric"}}),
-                            inx,
-                            li);
+                            inx);
 
     mm->add_return({r});
     migraphx::onnx_options options;

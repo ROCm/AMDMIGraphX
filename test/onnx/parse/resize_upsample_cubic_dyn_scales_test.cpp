@@ -30,22 +30,20 @@ TEST_CASE(resize_upsample_cubic_dyn_scales_test)
 
     migraphx::shape ss{migraphx::shape::float_type, {4}};
     std::vector<float> ds = {1.0f, 1.0f, 2.0f, 2.0f};
-    auto li               = mm->add_literal(migraphx::literal(ss, ds));
+    mm->add_literal(migraphx::literal(ss, ds));
 
     migraphx::shape sx{migraphx::shape::float_type, {{1, 4}, {1, 1}, {2, 2}, {2, 2}}};
     auto x = mm->add_parameter("X", sx);
 
     mm->add_instruction(migraphx::make_op("undefined"));
 
-    // A dynamic input gives a 2-input resize that keeps the constant scales
     auto r =
         mm->add_instruction(migraphx::make_op("resize",
                                               {{"scales", ds},
                                                {"mode", "cubic"},
                                                {"coordinate_transformation_mode", "half_pixel"},
                                                {"cubic_coeff_a", -0.75f}}),
-                            x,
-                            li);
+                            x);
     mm->add_return({r});
 
     migraphx::onnx_options options;

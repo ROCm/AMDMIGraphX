@@ -26,12 +26,30 @@
 
 TEST_CASE(resize_upsample_concat_dyn_test)
 {
-    // Constant scales on a dynamic input give a known output shape, so the concat parses
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+
+    std::vector<float> ds = {1.0f, 1.0f, 2.0f, 2.0f};
+    mm->add_literal(migraphx::literal{migraphx::shape{migraphx::shape::float_type, {4}}, ds});
+    auto x = mm->add_parameter(
+        "X", migraphx::shape{migraphx::shape::float_type, {{1, 4}, {4, 4}, {8, 8}, {8, 8}}});
+    auto y = mm->add_parameter(
+        "Y", migraphx::shape{migraphx::shape::float_type, {{1, 4}, {4, 4}, {16, 16}, {16, 16}}});
+    mm->add_instruction(migraphx::make_op("undefined"));
+
+    auto r =
+        mm->add_instruction(migraphx::make_op("resize",
+                                              {{"scales", ds},
+                                               {"nearest_mode", "floor"},
+                                               {"coordinate_transformation_mode", "asymmetric"}}),
+                            x);
+    auto c = mm->add_instruction(migraphx::make_op("concat", {{"axis", 1}}), r, y);
+    mm->add_return({c});
+
     migraphx::onnx_options options;
     options.map_dyn_input_dims["X"] = {{1, 4}, {4, 4}, {8, 8}, {8, 8}};
     options.map_dyn_input_dims["Y"] = {{1, 4}, {4, 4}, {16, 16}, {16, 16}};
     auto prog                       = read_onnx("resize_upsample_concat_dyn_test.onnx", options);
 
-    migraphx::shape expected{migraphx::shape::float_type, {{1, 4}, {8, 8}, {16, 16}, {16, 16}}};
-    EXPECT(prog.get_output_shapes().front() == expected);
+    EXPECT(p == prog);
 }

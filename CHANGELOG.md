@@ -50,7 +50,7 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX models whose sibling subgraphs (for example the bodies of two `Loop` nodes) use the same parameter names, which failed with "subgraph ... has parameter name ... existing in parent graph" (#5103).
 * Fixed parsing ONNX `Tile` with symbolic shapes when its repeats are computed from the `Shape` of a dynamic input and every repeat has a fixed value (#5575).
 * Fixed parsing ONNX `GatherElements` with indices that have a dynamic shape, which failed with "lens() called on a dynamic shape" (#5576).
-* Fixed the ONNX parser dropping constant `Resize` scales when the input has a dynamic shape, which gave each output dimension the range `{0, max}` and made a following `Concat` fail to compile with "all input dimensions should match in axis 0" (#5640).
+* Fixed the ONNX parser dropping constant `Resize` scales when the input has a dynamic shape, which gave each output dimension the range `{0, max}` and made a following `Concat` fail to compile with "all input dimensions should match in axis 0" (#5664).
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

@@ -346,6 +346,44 @@ TEST_CASE(resize_upsample_test_4_1_input)
     EXPECT(migraphx::verify::verify_rms_range(res_data, golden));
 }
 
+TEST_CASE(resize_upsample_dyn_1_input)
+{
+    // same input and output as resize_upsample_test_4_1_input, with a dynamic batch
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {{1, 4}, {1, 1}, {3, 3}, {5, 5}}};
+    auto x = mm->add_parameter("X", s);
+    mm->add_instruction(migraphx::make_op("resize",
+                                          {{"scales", {1.0, 1.0, 1.601, 1.601}},
+                                           {"nearest_mode", "round_prefer_ceil"},
+                                           {"coordinate_transformation_mode", "half_pixel"}}),
+                        x);
+    p.compile(migraphx::make_target("ref"));
+
+    std::vector<float> data(2 * 3 * 5);
+    std::iota(data.begin(), data.end(), 0.1);
+    migraphx::parameter_map params;
+    params["X"] =
+        migraphx::argument(migraphx::shape{migraphx::shape::float_type, {2, 1, 3, 5}}, data.data());
+    auto result = p.eval(params).back();
+    EXPECT(result.get_shape().lens() == std::vector<std::size_t>{2, 1, 4, 8});
+
+    std::vector<float> res_data(2 * 1 * 4 * 8);
+    // clang-format off
+    std::vector<float> golden = {
+        0.1f,  0.1f,    1.1f,  2.1f,    2.1f,  3.1f,    4.1f,  4.1f,
+        0.1f,  0.1f,    1.1f,  2.1f,    2.1f,  3.1f,    4.1f,  4.1f,
+        5.1f,  5.1f,    6.1f,  7.1f,    7.1f,  8.1f,    9.1f,  9.1f,
+        10.1f,  10.1f,  11.1f,  12.1f,  12.1f,  13.1f,  14.1f,  14.1f,
+        15.1f,  15.1f,  16.1f,  17.1f,  17.1f,  18.1f,  19.1f,  19.1f,
+        15.1f,  15.1f,  16.1f,  17.1f,  17.1f,  18.1f,  19.1f,  19.1f,
+        20.1f,  20.1f,  21.1f,  22.1f,  22.1f,  23.1f,  24.1f,  24.1f,
+        25.1f,  25.1f,  26.1f,  27.1f,  27.1f,  28.1f,  29.1f,  29.1f};
+    // clang-format on
+    result.visit([&](auto output) { res_data.assign(output.begin(), output.end()); });
+    EXPECT(migraphx::verify::verify_rms_range(res_data, golden));
+}
+
 TEST_CASE(resize_optimize_test)
 {
     // matcher/optimized code should produce the same result as Resize op.

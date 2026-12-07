@@ -46,7 +46,7 @@ static std::optional<int64_t> bounded_length(const sym::scalar& start,
     const double length = std::ceil(sym::to<double>(limit_bounds->max) - first);
     if(not std::isfinite(length) or length >= std::numeric_limits<int>::max())
         return std::nullopt;
-    return std::max<int64_t>(static_cast<int64_t>(length), 0);
+    return std::max<int64_t>(length, 0);
 }
 
 struct parse_range : op_parser<parse_range>

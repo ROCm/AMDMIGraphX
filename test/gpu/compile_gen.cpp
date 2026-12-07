@@ -126,6 +126,16 @@ TEST_CASE(test_compute_factor_can_exceed_max_size)
     EXPECT(compute_factor(6, 4) == 6);
 }
 
+TEST_CASE(generate_pointwise_multibroadcast)
+{
+    migraphx::module m;
+    auto x = m.add_parameter("x", migraphx::shape{migraphx::shape::float_type});
+    auto y = m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {4}}}), x);
+    m.add_return({y});
+
+    EXPECT(not migraphx::gpu::gen::generate_pointwise(m, "pointwise").empty());
+}
+
 TEST_CASE(test_tile_fits_lds)
 {
     using migraphx::gpu::gen::tile;

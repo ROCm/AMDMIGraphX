@@ -56,16 +56,16 @@ struct quantizelinear
 
     shape compute_shape(std::vector<shape> inputs) const
     {
-        check_shapes{inputs, *this}.same_dims().has(2, 3);
+        check_shapes{inputs, *this, true}.same_dims().has(2, 3);
         if(inputs[0].type() != inputs[1].type())
         {
             MIGRAPHX_THROW("QUANTIZELINEAR: Scales and input must be the same type");
         }
-        if(inputs.size() == 3)
-        {
-            return inputs[0].with_lens(inputs[2].type(), inputs[0].lens());
-        }
-        return inputs[0].with_lens(out_type.value_or(shape::uint8_type), inputs[0].lens());
+        auto output_type =
+            inputs.size() == 3 ? inputs[2].type() : out_type.value_or(shape::uint8_type);
+        if(inputs[0].dynamic())
+            return {output_type, inputs[0].dyn_dims()};
+        return inputs[0].with_lens(output_type, inputs[0].lens());
     }
 
     template <class Output, class Input, class Scales, class ZeroPoints>

@@ -122,6 +122,60 @@ TEST_CASE(dynamic_code_object_multiple_outputs)
     }
 }
 
+TEST_CASE(dynamic_code_object_uses_lexical_parameter_order)
+{
+    std::vector<migraphx::shape::dynamic_dimension> dynamic_dims{{1, 4}};
+
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter("x", migraphx::shape{migraphx::shape::float_type, dynamic_dims});
+    auto scale =
+        mm->add_parameter("scale", migraphx::shape{migraphx::shape::float_type, dynamic_dims});
+    auto zero_point =
+        mm->add_parameter("zero_point", migraphx::shape{migraphx::shape::uint8_type, dynamic_dims});
+
+    auto* pointwise = p.create_module("main:pointwise0");
+    pointwise->set_bypass();
+    auto pointwise_zero =
+        pointwise->add_parameter("x2", migraphx::shape{migraphx::shape::uint8_type});
+    auto pointwise_x = pointwise->add_parameter("x0", migraphx::shape{migraphx::shape::float_type});
+    auto pointwise_scale =
+        pointwise->add_parameter("x1", migraphx::shape{migraphx::shape::float_type});
+    auto quantized = pointwise->add_instruction(
+        migraphx::make_op("quantizelinear"), pointwise_x, pointwise_scale, pointwise_zero);
+    pointwise->add_return({quantized});
+
+    auto result =
+        mm->add_instruction(migraphx::make_op("pointwise"), {x, scale, zero_point}, {pointwise});
+    mm->add_return({result});
+
+    auto target = migraphx::make_target("gpu");
+    migraphx::compile_options options;
+    options.backend_options["disable_range_based_splitting"] = true;
+    p.compile(target, options);
+    EXPECT(migraphx::any_of(migraphx::iterator_for(*p.get_main_module()),
+                            [](auto ins) { return ins->name() == "gpu::dynamic_code_object_op"; }));
+
+    std::vector<float> input_data       = {2.0f, 4.0f, 6.0f};
+    std::vector<float> scale_data       = {2.0f, 2.0f, 2.0f};
+    std::vector<std::uint8_t> zero_data = {1, 1, 1};
+    migraphx::parameter_map params;
+    params["x"] = target.copy_to(
+        migraphx::argument{migraphx::shape{migraphx::shape::float_type, {3}}, input_data.data()});
+    params["scale"] = target.copy_to(
+        migraphx::argument{migraphx::shape{migraphx::shape::float_type, {3}}, scale_data.data()});
+    params["zero_point"] = target.copy_to(
+        migraphx::argument{migraphx::shape{migraphx::shape::uint8_type, {3}}, zero_data.data()});
+    for(const auto& [name, s] : p.get_parameter_shapes())
+    {
+        if(params.count(name) == 0)
+            params[name] = target.allocate(s);
+    }
+
+    auto output = target.copy_from(p.eval(params).back());
+    EXPECT(output.to_vector<std::uint8_t>() == std::vector<std::uint8_t>{2, 3, 4});
+}
+
 TEST_CASE(dynamic_code_object_zero_output)
 {
     migraphx::program p;

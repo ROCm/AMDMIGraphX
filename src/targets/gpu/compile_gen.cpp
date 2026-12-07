@@ -374,6 +374,8 @@ static void generate_prepared_pointwise(cpp_generator& gg,
     g.add_point_op("less", "migraphx::abs(${0} < ${1})");
     g.add_point_op("greater", "migraphx::abs(${0} > ${1})");
     g.add_point_op("not", "migraphx::abs(not ${0})");
+    // Multibroadcast only affects indexing, which the pointwise kernel handles for its inputs
+    g.add_point_op("multibroadcast", "${0}");
     // Add explicit conversions
     g.fresult(
         [](const shape& s) { return "migraphx::convert<" + shape::cpp_type(s.type()) + ">"; });

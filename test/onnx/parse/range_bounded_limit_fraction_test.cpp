@@ -26,6 +26,7 @@
 
 TEST_CASE(range_bounded_limit_fraction_test)
 {
+    using migraphx::sym::var;
     const migraphx::shape scalar{migraphx::shape::float_type};
     migraphx::program p;
     auto* mm  = p.get_main_module();
@@ -45,8 +46,14 @@ TEST_CASE(range_bounded_limit_fraction_test)
     count      = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), count);
     auto limit = mm->add_instruction(
         migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), count);
-    // A start that is not whole leaves the length unbounded
-    auto ret = mm->add_instruction(migraphx::make_op("dynamic_range"), start, limit, delta);
+    // The limit is at most 8 and the start is -0.5, so the length is a symbol over [0, 9]
+    const migraphx::shape::dynamic_dimension length{var("main_Range_12", {0, 9})};
+    auto ret = mm->add_instruction(
+        migraphx::make_op("dynamic_range",
+                          {{"max_output", 9}, {"output_dim", migraphx::to_value(length)}}),
+        start,
+        limit,
+        delta);
     mm->add_return({ret});
 
     EXPECT(p == read_onnx("range_bounded_limit_fraction_test.onnx"));

@@ -15542,7 +15542,7 @@ def range_bounded_limit_wrap_test():
 
 @onnx_test()
 def range_bounded_limit_fraction_test():
-    # A start that is not whole leaves the length unbounded
+    # A start of -0.5 gives one more element than the limit's bound
     return range_bounded_limit_graph(
         [helper.make_node('Cast', ['count'], ['limit'], to=TensorProto.FLOAT)],
         start_type=TensorProto.FLOAT,

@@ -24,7 +24,6 @@
 #include <migraphx/onnx/op_parser.hpp>
 #include <migraphx/onnx/checks.hpp>
 #include <migraphx/ranges.hpp>
-#include <migraphx/float_equal.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/make_op.hpp>
 #include <cmath>
@@ -35,15 +34,13 @@ namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
 namespace onnx {
 
-// The largest length of a range that counts by one from a whole number start up to a limit
-// within limit_bounds
+// The largest length of a range that counts by one from start up to a limit within limit_bounds
 static std::optional<int64_t> bounded_length(const sym::scalar& start,
                                              const std::optional<sym::interval>& limit_bounds)
 {
-    const double first = sym::to<double>(start);
-    if(not limit_bounds.has_value() or not float_equal(first, std::trunc(first)))
+    if(not limit_bounds.has_value())
         return std::nullopt;
-    const double length = std::ceil(sym::to<double>(limit_bounds->max) - first);
+    const double length = std::ceil(sym::to<double>(limit_bounds->max) - sym::to<double>(start));
     if(not std::isfinite(length) or length >= std::numeric_limits<int>::max())
         return std::nullopt;
     return std::max<int64_t>(length, 0);

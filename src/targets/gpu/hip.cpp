@@ -32,8 +32,12 @@
 #if MIGRAPHX_USE_MIOPEN
 #include <miopen/miopen.h>
 #endif
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace migraphx {
@@ -73,25 +77,31 @@ static void* get_device_ptr(void* hptr)
     return result;
 }
 
-struct host_ptr_cache
+// Finds the objects that are still alive by key, without keeping them alive
+template <class Key, class T>
+struct weak_cache
 {
-    std::unordered_map<void*, std::weak_ptr<void>> cache;
-    std::mutex m;
-    std::shared_ptr<void> get(void* ptr)
+    std::shared_ptr<T> get(const Key& key)
     {
         std::lock_guard<std::mutex> lock(m);
-        auto it = cache.find(ptr);
+        auto it = cache.find(key);
         if(it != cache.end())
             return it->second.lock();
         return nullptr;
     }
 
-    void put(const std::shared_ptr<void>& p)
+    void put(const Key& key, const std::shared_ptr<T>& p)
     {
         std::lock_guard<std::mutex> lock(m);
-        cache[p.get()] = p;
+        cache[key] = p;
     }
+
+    private:
+    std::unordered_map<Key, std::weak_ptr<T>> cache;
+    std::mutex m;
 };
+
+using host_ptr_cache = weak_cache<void*, void>;
 
 static host_ptr_cache& get_host_ptr_cache()
 {
@@ -114,7 +124,7 @@ static std::shared_ptr<void> allocate_gpu(std::size_t sz, bool host = false)
     std::shared_ptr<void> result = share(hip_ptr{alloc_ptr});
     if(host)
     {
-        get_host_ptr_cache().put(result);
+        get_host_ptr_cache().put(result.get(), result);
     }
     return result;
 }
@@ -130,7 +140,7 @@ static std::shared_ptr<void> register_on_gpu(void* ptr, std::size_t sz)
     if(status != hipSuccess)
         MIGRAPHX_THROW("Gpu register failed: " + hip_error(status));
     result = share(hip_host_ptr{ptr});
-    get_host_ptr_cache().put(result);
+    get_host_ptr_cache().put(ptr, result);
     return result;
 }
 
@@ -206,6 +216,38 @@ argument to_gpu(const argument& arg, bool host)
         result = {arg.get_shape(), p};
     }
     return result;
+}
+
+using copy_cache = weak_cache<std::string, argument>;
+
+static copy_cache& get_copy_cache()
+{
+    static copy_cache cache;
+    return cache;
+}
+
+// An argument for the same data as arg that keeps the owner alive
+static argument share_owner(const argument& arg, const std::shared_ptr<argument>& owner)
+{
+    if(arg.get_shape().type() != shape::tuple_type)
+        return {arg.get_shape(), [arg, owner] { return arg.data(); }};
+    std::vector<argument> sub_objects = arg.get_sub_objects();
+    std::vector<argument> result;
+    migraphx::transform(sub_objects, std::back_inserter(result), [&](const argument& sub) {
+        return share_owner(sub, owner);
+    });
+    return {result};
+}
+
+argument cache_copy(const std::string& key, const std::function<argument()>& loader)
+{
+    auto data = get_copy_cache().get(key);
+    if(data == nullptr)
+    {
+        data = std::make_shared<argument>(to_gpu(loader()));
+        get_copy_cache().put(key, data);
+    }
+    return share_owner(*data, data);
 }
 
 argument from_gpu(const argument& arg)

@@ -37,7 +37,7 @@
 #include <migraphx/compression.hpp>
 #include <migraphx/md5.hpp>
 #include <migraphx/optional.hpp>
-#include <migraphx/par_for.hpp>
+#include <migraphx/simple_par_for.hpp>
 #include <migraphx/sqlite.hpp>
 #include <migraphx/stringutils.hpp>
 #include <algorithm>
@@ -97,8 +97,9 @@ constexpr const char* weights_insert_sql =
 constexpr const char* weights_load_sql =
     "SELECT compressed, data FROM weights_v1 WHERE key = ?1 ORDER BY chunk;";
 
-// Finds the tensors that can share one copy in the weights file. Equal keys do not prove equal
-// tensors, since md5 collisions can be constructed, so the writer compares the bytes as well.
+// Finds the tensors that can share one copy in the weights file or on the gpu. Equal keys do not
+// prove equal tensors, since md5 collisions can be constructed, so the writer compares the bytes
+// as well. Literals that stay in the program are shared on the key alone.
 std::string weights_key(const literal& l)
 {
     const auto& s = l.get_shape();
@@ -106,14 +107,13 @@ std::string weights_key(const literal& l)
            to_string_range(s.lens(), "x");
 }
 
-// Hashing is most of the cost of saving the weights, so the literals are hashed in parallel
+// Hashing is most of the cost of keying the literals, so they are hashed in parallel
 std::vector<std::string> weights_keys(const std::vector<instruction_ref>& literals)
 {
     std::vector<std::string> keys(literals.size());
-    // A grain of one literal, since a single large literal can be most of the work
-    par_for(literals.size(), 1, [&](std::size_t i) {
-        keys[i] = weights_key(literals[i]->get_literal());
-    });
+    // Each thread takes the next literal, since a single large literal can be most of the work
+    simple_par_for_dynamic(
+        literals.size(), [&](std::size_t i) { keys[i] = weights_key(literals[i]->get_literal()); });
     return keys;
 }
 
@@ -223,8 +223,9 @@ struct gpu_literal
 {
     argument data{};
     bool host = false;
-    // Set when the data is in a weights file instead of data; an empty data carries no shape
+    // Identifies the tensor, so that literals with the same key share one copy on the gpu
     std::string key{};
+    // Set when the data is in a weights file instead of data; an empty data carries no shape
     std::string path{};
     shape external_shape{};
 
@@ -287,15 +288,27 @@ struct gpu_literal
         return result;
     }
 
+    // A gpu copy belongs to the device it was made on, and the same key in another file can be
+    // another tensor
+    std::string cache_key(const context& ctx) const
+    {
+        auto file = path.empty() ? std::string{} : ctx.resolve_path(path).string();
+        return std::to_string(get_device_id()) + ":" + key + ":" + file;
+    }
+
+    argument load_data(context& ctx) const
+    {
+        return data.empty() ? load_data_from_file(ctx) : data;
+    }
+
     void finalize(context& ctx, const shape&, const std::vector<shape>&)
     {
-        auto d = data;
-        if(d.empty())
-            d = load_data_from_file(ctx);
         if(host)
-            gpu_data = register_on_gpu(d);
+            gpu_data = register_on_gpu(load_data(ctx));
+        else if(key.empty())
+            gpu_data = to_gpu(load_data(ctx));
         else
-            gpu_data = to_gpu(d);
+            gpu_data = cache_copy(cache_key(ctx), [&] { return load_data(ctx); });
     }
 
     friend std::ostream& operator<<(std::ostream& os, const gpu_literal& x)
@@ -305,7 +318,7 @@ struct gpu_literal
             os << ":host";
         else
             os << ":gpu";
-        if(not x.key.empty())
+        if(not x.path.empty())
             os << "[key=" << x.key << ",path=" << x.path << "]";
         return os;
     }
@@ -626,28 +639,30 @@ void write_literals::apply(module& m) const
     }
 
     auto literals = find_literals(m);
+    // The time to hash a literal follows its size. With the largest first the threads finish
+    // together, instead of one being left with a large literal at the end.
+    std::stable_sort(literals.begin(), literals.end(), by(std::greater<>{}, &literal_bytes));
+    auto keys = weights_keys(literals);
     // The writer is opened only for a module with literals, so one without them does not create
     // the file, and after the keys are hashed, so the file is not locked while hashing
-    std::vector<std::string> keys;
     optional<weights_writer> writer;
     if(not weights_file.empty() and not literals.empty())
     {
         assert(ctx != nullptr);
-        keys = weights_keys(literals);
         // The literals keep weights_file as given; only the file written here is resolved
         writer.emplace(
             ctx->resolve_path(weights_file), weights_chunk_bytes, compress_weights_level);
     }
-    assert(not writer.has_value() or keys.size() == literals.size());
 
     for(auto i : range(literals.size()))
     {
         auto ins    = literals[i];
         bool staged = enabled(MIGRAPHX_COPY_LITERALS{}) or contains(plan.staged, ins);
         auto s      = ins->get_shape();
-        gpu_literal lit{.host = staged or contains(plan.zero_copy, ins)};
+        gpu_literal lit{.host = staged or contains(plan.zero_copy, ins), .key = keys[i]};
         if(writer.has_value())
         {
+            // The file can have another tensor under the key, which gives this one another key
             lit.key            = writer->save(keys[i], ins->get_literal());
             lit.path           = weights_file;
             lit.external_shape = s;

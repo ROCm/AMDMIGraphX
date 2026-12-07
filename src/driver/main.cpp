@@ -68,6 +68,7 @@
 #include <migraphx/register_op.hpp>
 #include <migraphx/simplify_algebra.hpp>
 #include <migraphx/simplify_reshapes.hpp>
+#include <migraphx/tensor_dump.hpp>
 #include <migraphx/register_target.hpp>
 
 #include <migraphx/time.hpp>
@@ -1318,14 +1319,73 @@ struct compile : command<compile>
 struct run_cmd : command<run_cmd>
 {
     compiler c;
-    void parse(argument_parser& ap) { c.parse(ap); }
+    std::string tensor_dump_dir;
+    std::string tensor_dump_include;
+    std::string tensor_dump_exclude;
+    bool tensor_dump_code_objects_only       = false;
+    bool tensor_dump_warn_on_error           = false;
+    std::size_t tensor_dump_max_tensor_bytes = migraphx::tensor_dump_options{}.max_tensor_bytes;
+    std::size_t tensor_dump_max_total_bytes  = migraphx::tensor_dump_options{}.max_total_bytes;
+
+    void parse(argument_parser& ap)
+    {
+        ap(tensor_dump_dir,
+           {"--tensor-dump-dir"},
+           ap.help("Write the output of every instruction to this directory: a tensors.tsv "
+                   "manifest and one .bin file per tensor (logical row-major values). The "
+                   "directory must not already hold a dump."));
+        ap(tensor_dump_include,
+           {"--tensor-dump-filter"},
+           ap.help("Only dump instructions whose kernel id matches this regular expression"));
+        ap(tensor_dump_exclude,
+           {"--tensor-dump-exclude"},
+           ap.help("Do not dump instructions whose kernel id matches this regular expression"));
+        ap(tensor_dump_code_objects_only,
+           {"--tensor-dump-code-objects-only"},
+           ap.help("Only dump the results of gpu::code_object instructions"),
+           ap.set_value(true));
+        ap(tensor_dump_warn_on_error,
+           {"--tensor-dump-warn-on-error"},
+           ap.help("Warn and skip a tensor that cannot be dumped instead of failing the run"),
+           ap.set_value(true));
+        ap(tensor_dump_max_tensor_bytes,
+           {"--tensor-dump-max-tensor-bytes"},
+           ap.help("Largest tensor to dump, in bytes"));
+        ap(tensor_dump_max_total_bytes,
+           {"--tensor-dump-max-total-bytes"},
+           ap.help("Largest total size of the dump, in bytes"));
+        c.parse(ap);
+    }
 
     void run()
     {
         auto p = c.compile();
         log::info() << "Allocating params ...";
         auto m = c.params(p);
-        p.eval(m);
+        if(tensor_dump_dir.empty())
+        {
+            p.eval(m);
+        }
+        else
+        {
+            migraphx::tensor_dump_options options;
+            options.directory         = tensor_dump_dir;
+            options.include           = tensor_dump_include;
+            options.exclude           = tensor_dump_exclude;
+            options.code_objects_only = tensor_dump_code_objects_only;
+            options.max_tensor_bytes  = tensor_dump_max_tensor_bytes;
+            options.max_total_bytes   = tensor_dump_max_total_bytes;
+            options.on_error          = tensor_dump_warn_on_error
+                                            ? migraphx::tensor_dump_error_policy::warn_and_continue
+                                            : migraphx::tensor_dump_error_policy::fail;
+            migraphx::tensor_dump_sink sink{p, options};
+            sink.begin_execution();
+            migraphx::execution_environment env;
+            env.trace = sink.trace_callback();
+            p.eval(m, env);
+            log::info() << "Dumped " << sink.tensors_written() << " tensors ("
+                        << sink.bytes_written() << " bytes) to " << tensor_dump_dir;
+        }
         std::cout << p << std::endl;
     }
 };

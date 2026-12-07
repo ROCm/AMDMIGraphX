@@ -164,6 +164,7 @@ add_library(migraphx
     sym.cpp
     sym_argument.cpp
     target.cpp
+    tensor_dump.cpp
     tmp_dir.cpp
     truncate_float.cpp
     value.cpp

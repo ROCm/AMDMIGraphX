@@ -21,6 +21,9 @@ name: Copilot review
 # subagents run as the general-purpose custom agent in .github/agents/.
 
 on:
+  # zizmor: ignore[dangerous-triggers] only OWNER/MEMBER/COLLABORATOR comments
+  # start a run, and the "same_repo" gate below skips fork PRs, so the agent
+  # never runs on a checkout an outside contributor controls.
   issue_comment:
     types: [created]
   pull_request:
@@ -55,20 +58,33 @@ jobs:
           PR: ${{ github.event.pull_request.number || github.event.issue.number }}
           COMMENT: ${{ github.event.comment.body }}
           LABEL: ${{ github.event.label.name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           level=$( (grep -oiE '/code-review[[:space:]]+(low|medium|high|xhigh|max)\b' <<< "$COMMENT" || true) | head -n1 | awk '{print tolower($NF)}')
           [ -n "$level" ] || level=$( (grep -oE '^code-review-(low|medium|high|xhigh|max)$' <<< "$LABEL" || true) | sed 's/^code-review-//')
           echo "level=${level:-xhigh}" >> "$GITHUB_OUTPUT"
           echo "pr=$PR" >> "$GITHUB_OUTPUT"
+          # The comment trigger carries no PR head info, so look it up. Fork
+          # PRs are skipped: the checkout below would put fork-controlled
+          # agent and skill files in front of a run with a write token.
+          head_repo=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.head.repo.full_name // ""')
+          if [ "$head_repo" = "$GITHUB_REPOSITORY" ]; then
+            echo "same_repo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "same_repo=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping review: PR #$PR comes from ${head_repo:-a deleted fork}, not $GITHUB_REPOSITORY."
+          fi
 
       # The PR head with full history, so the skill can diff against origin/develop.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
+        if: steps.trigger.outputs.same_repo == 'true'
         with:
           ref: refs/pull/${{ steps.trigger.outputs.pr }}/head
           fetch-depth: 0
           persist-credentials: false
 
       - name: Install Copilot CLI
+        if: steps.trigger.outputs.same_repo == 'true'
         run: npm install -g @github/copilot
 
       # The skill runs at the chosen level and the model's reasoning effort
@@ -78,6 +94,7 @@ jobs:
       # and the denials (which win over allows) fence off anything that would
       # change the repo or the PR. Subagents inherit the same rules.
       - name: Copilot review
+        if: steps.trigger.outputs.same_repo == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           COPILOT_MODEL: claude-opus-5.5

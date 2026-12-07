@@ -1,0 +1,38 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+#
+# Reference: https://trivy.dev/latest/docs/configuration/filtering/#trivyignore
+#
+# One vulnerability, misconfiguration, or secret rule ID per line.
+# A line starting with # is a comment and suppresses nothing. Remove the
+# leading # to activate an example:
+#
+#   CVE-2019-14697 exp:2027-01-01
+#   AVD-DS-0002
+#   generic-unwanted-rule
+#
+# `exp:YYYY-MM-DD` limits a suppression to that date. After it, trivy
+# reports the finding again.
+#
+# This file sits beside the configured trivy.yml, so the scan uses it.
+# A .trivyignore at the repository root applies only when this file is
+# absent; the two are never merged.
+
+# --- Dockerfile misconfigurations -------------------------------------------
+# DS-0002 (no non-root USER): Dockerfile and tools/docker/*.dockerfile build
+# CI and developer build images that install into system prefixes and run
+# as root by design; they are not deployed as services.
+DS-0002
+# DS-0029 (apt-get without --no-install-recommends): in these images the
+# ROCm meta-packages pull required -dev packages only as Recommends
+# (rocblas-dev, hipblas-dev, hipblaslt-dev, miopen-hip-dev, rocsolver-dev,
+# rccl-dev, llvm-17-dev; the whole gcc toolchain in ort.dockerfile).
+# Adding the flag without listing those explicitly breaks the builds.
+DS-0029
+
+# --- Python dependency CVEs without a usable fix ------------------------------
+# soupsieve (docs/sphinx, docs build only): every fixed release (>=3.0.1)
+# needs Python >= 3.11, but the docs build runs Python 3.10
+# (docs/environment.yml). Revisit when the docs Python is upgraded.
+CVE-2026-126190 exp:2027-03-31
+CVE-2026-126191 exp:2027-03-31

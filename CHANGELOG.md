@@ -16,6 +16,10 @@ Full documentation for MIGraphX is available at
 * Added external weights for MXR files: `migraphx-driver --external-weights [N]` (`file_options::external_weights_threshold`, or `external_weights=N` in the Python `save`) saves each literal of at least N bytes (default `128K`; `K`, `M` and `G` suffixes accepted) to a separate weights file at 64-byte aligned offsets with an MD5 checksum, and loading maps the weights file read-only instead of reading it. Each save writes a new weights file `<stem>.<id><extension>` named after the base `<output>.data` (or `--external-weights-file`), publishes it before the MXR, and then deletes the weights files of the replaced MXR that are no longer referenced, so a loaded program never sees its weights change. Loading rejects external data files whose real location is outside the MXR's directory unless the directory is allowed with `--external-data-allow` (`file_options::external_data_allowed_paths`, `migraphx_file_options_add_external_data_allowed_path`, or `external_data_allowed_paths` in the Python `load`). `--reuse-external-data` saves references to the weights files the literals of a loaded MXR were read from. `migraphx-driver recompile` turns it on, together with `--external-weights`, for an MXR with external weights, so the recompiled MXR points at the weights file of the MXR it was recompiled from; setting `MIGRAPHX_RECOMPILE_INLINE_MXR` saves the weights as the given options say instead. `--verify-external-weights` checks the checksums on load as an integrity check against corruption (#5591).
 * Added `onnx_options::map_input_values` and the driver option `--input-value` to give an ONNX input values instead of making it a parameter, so an `If` on that input only parses the branch it takes, for example the merged decoder of a model with KV cache (#5548).
 
+### Changed
+
+* Changed symbolic evaluation of `add`, `sub`, `mul` and `div` to also compute int32 values, and of `convert` to also convert from `bool`, so sizes that tf2onnx computes in int32, such as the pad size after `NonMaxSuppression`, keep a symbolic or static dimension (#5511).
+
 ### Resolved issues
 
 * Fixed the names of the main module output parameters for output index 10 and higher, which are zero padded (for example `main:#output_:00010`) since ROCm 7.14, so a lookup of `main:#output_10` with `offload_copy=false` failed. The names are again `main:#output_10` and so on, as in ROCm 7.2 (#5628).
@@ -41,9 +45,11 @@ Full documentation for MIGraphX is available at
 * Fixed `simplify_reshapes` replacing a slice of a 1-D tensor broadcast to a higher rank with the bare slice, which failed compile with `Dimensions do not match` (#5558).
 * Fixed `eliminate_convert` removing nested converts that change the values, a round trip through bool or a truncation from a floating point to an integer type (for example `float -> bool -> float` returned the input instead of 0 or 1) (#5534).
 * Fixed GPU MLIR fusion of a dot or convolution in a branch of an `if` that reads values of the enclosing module, which failed with `gpu::mlir_op: Mismatched dims` because those inputs were dropped (#5547).
+* Fixed saved programs losing the order of their parameters: after `migraphx::load`, `get_parameter_names` returned them reversed or permuted, and a `loop` body, which takes its inputs in that order, read the iteration number as the condition and its other inputs from the wrong arguments.
 * Fixed a GPU `Loop` scan output staying all zeros when the loop body returns one of its parameters, a constant or a value of the outer graph as that scan output, for example a `Range` exported as a `Loop` (#5496).
 * Fixed parsing ONNX models whose sibling subgraphs (for example the bodies of two `Loop` nodes) use the same parameter names, which failed with "subgraph ... has parameter name ... existing in parent graph" (#5103).
 * Fixed parsing ONNX `Tile` with symbolic shapes when its repeats are computed from the `Shape` of a dynamic input and every repeat has a fixed value (#5575).
+* Fixed parsing ONNX `GatherElements` with indices that have a dynamic shape, which failed with "lens() called on a dynamic shape" (#5576).
 * Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
 
 ## MIGraphX 2.19 for ROCm 10.2.0

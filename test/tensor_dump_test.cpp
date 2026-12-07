@@ -769,6 +769,192 @@ TEST_CASE(dump_unnamed_tuple_component_stays_unnamed)
     EXPECT(rows[1].at("provenance") == "unresolved");
 }
 
+namespace {
+
+// out = relu(x + w); x, w, the sum and out are named
+migraphx::program make_named_chain()
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    auto x    = mm->add_parameter("x", s);
+    auto w    = mm->add_parameter("w", s);
+    auto add  = mm->add_instruction(migraphx::make_op("add"), x, w);
+    auto relu = mm->add_instruction(migraphx::make_op("relu"), add);
+    x->add_value_origin(make_origin("x"));
+    w->add_value_origin(make_origin("w"));
+    add->add_value_origin(make_origin("sum"));
+    relu->add_value_origin(make_origin("out"));
+    mm->add_return({relu});
+    p.compile(migraphx::make_target("ref"));
+    return p;
+}
+
+} // namespace
+
+TEST_CASE(dump_inputs_before_outputs)
+{
+    migraphx::tmp_dir td{"tensor-dump"};
+    auto p = make_named_chain();
+    migraphx::tensor_dump_options options;
+    options.directory   = td.path / "dump";
+    options.dump_inputs = true;
+    migraphx::tensor_dump_sink sink{p, options};
+    migraphx::execution_environment env;
+    sink.attach(env);
+    sink.begin_execution();
+    p.eval(make_params(p), env);
+
+    auto rows = read_manifest(options.directory);
+    // add: x, w, result; relu: sum, result
+    EXPECT(rows.size() == 5);
+    const std::vector<std::string> stages = {"input", "input", "output", "input", "output"};
+    const std::vector<std::string> names  = {"x", "w", "sum", "sum", "out"};
+    const std::vector<std::string> index  = {"0", "1", "0", "0", "0"};
+    for(std::size_t i = 0; i < rows.size(); i++)
+    {
+        EXPECT(rows[i].at("sequence") == std::to_string(i));
+        EXPECT(rows[i].at("stage") == stages[i]);
+        EXPECT(rows[i].at("onnx_name") == names[i]);
+        EXPECT(rows[i].at("index") == index[i]);
+        EXPECT(rows[i].at("provenance") == "verified_value");
+        EXPECT(rows[i].at("input_source") == (stages[i] == "input" ? "snapshot" : ""));
+    }
+    EXPECT(rows[0].at("kernel_id") == rows[2].at("kernel_id"));
+    EXPECT(rows[3].at("kernel_id") == rows[4].at("kernel_id"));
+    EXPECT(read_values<float>(options.directory, rows[0]) ==
+           std::vector<float>{-4, -3, -2, 1, 2, 3});
+    EXPECT(read_values<float>(options.directory, rows[1]) == std::vector<float>(6, 1.0f));
+    // the input of relu is the output of add
+    EXPECT(read_values<float>(options.directory, rows[3]) ==
+           read_values<float>(options.directory, rows[2]));
+}
+
+TEST_CASE(dump_inputs_off_by_default)
+{
+    migraphx::tmp_dir td{"tensor-dump"};
+    auto p = make_named_chain();
+    migraphx::tensor_dump_options options;
+    options.directory = td.path / "dump";
+    migraphx::tensor_dump_sink sink{p, options};
+    migraphx::execution_environment env;
+    sink.attach(env);
+    EXPECT(env.trace != nullptr);
+    EXPECT(env.trace_inputs == nullptr);
+    EXPECT(env.select_inputs == nullptr);
+    sink.begin_execution();
+    p.eval(make_params(p), env);
+    auto rows = read_manifest(options.directory);
+    EXPECT(rows.size() == 2);
+    EXPECT(std::all_of(
+        rows.begin(), rows.end(), [](const row& r) { return r.at("stage") == "output"; }));
+}
+
+TEST_CASE(dump_inputs_skips_constants_unless_asked)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter("x", s);
+    auto c   = mm->add_literal(migraphx::literal{s, {1, 2, 3, 4, 5, 6}});
+    auto add = mm->add_instruction(migraphx::make_op("add"), x, c);
+    mm->add_return({add});
+    p.compile(migraphx::make_target("ref"));
+
+    for(bool constants : {false, true})
+    {
+        migraphx::tmp_dir td{"tensor-dump"};
+        migraphx::tensor_dump_options options;
+        options.directory               = td.path / "dump";
+        options.dump_inputs             = true;
+        options.include_constant_inputs = constants;
+        migraphx::tensor_dump_sink sink{p, options};
+        migraphx::execution_environment env;
+        sink.attach(env);
+        sink.begin_execution();
+        p.eval(make_params(p), env);
+        auto rows = read_manifest(options.directory);
+        // x and the result, and the constant only when asked for
+        EXPECT(rows.size() == (constants ? 3 : 2));
+        if(constants)
+        {
+            EXPECT(rows[1].at("index") == "1");
+            EXPECT(rows[1].at("stage") == "input");
+            EXPECT(read_values<float>(options.directory, rows[1]) ==
+                   std::vector<float>{1, 2, 3, 4, 5, 6});
+        }
+    }
+}
+
+TEST_CASE(dump_inputs_skips_tuples)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2, 4}};
+    auto x = mm->add_parameter("x", s);
+    auto topk =
+        mm->add_instruction(migraphx::make_op("topk", {{"k", 2}, {"axis", 1}, {"largest", 1}}), x);
+    auto values = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), topk);
+    mm->add_return({values});
+    p.compile(migraphx::make_target("ref"));
+
+    migraphx::tmp_dir td{"tensor-dump"};
+    migraphx::tensor_dump_options options;
+    options.directory   = td.path / "dump";
+    options.dump_inputs = true;
+    options.include     = "^main_2_"; // get_tuple_elem, whose input is a tuple
+    migraphx::tensor_dump_sink sink{p, options};
+    migraphx::execution_environment env;
+    sink.attach(env);
+    migraphx::parameter_map params;
+    std::vector<float> input = {1, 4, 3, 2, 8, 5, 7, 6};
+    params["x"]              = migraphx::argument(s, input.data());
+    sink.begin_execution();
+    p.eval(params, env);
+
+    auto rows = read_manifest(options.directory);
+    EXPECT(rows.size() == 1);
+    EXPECT(rows[0].at("stage") == "output");
+}
+
+TEST_CASE(trace_inputs_runs_right_before_the_instruction)
+{
+    auto p = make_named_chain();
+    std::vector<std::string> events;
+    migraphx::execution_environment env;
+    env.trace_inputs = [&](migraphx::instruction_ref, const std::vector<migraphx::argument>& in) {
+        events.push_back("in:" + std::to_string(in.size()));
+    };
+    env.trace = [&](migraphx::instruction_ref, const migraphx::argument&) {
+        events.push_back("out");
+    };
+    p.eval(make_params(p), env);
+    // two parameters, then add (2 inputs), then relu (1 input); each result follows its inputs
+    EXPECT(events == std::vector<std::string>{"out", "out", "in:2", "out", "in:1", "out"});
+}
+
+TEST_CASE(trace_inputs_only_for_selected_instructions)
+{
+    auto p                     = make_named_chain();
+    std::size_t selected_calls = 0;
+    std::size_t input_calls    = 0;
+    std::size_t last_inputs    = 0;
+    migraphx::execution_environment env;
+    // select the instruction with one input: relu
+    env.select_inputs = [&](migraphx::instruction_ref ins) {
+        selected_calls++;
+        return ins->inputs().size() == 1;
+    };
+    env.trace_inputs = [&](migraphx::instruction_ref, const std::vector<migraphx::argument>& in) {
+        input_calls++;
+        last_inputs = in.size();
+    };
+    p.eval(make_params(p), env);
+    EXPECT(selected_calls == 2); // add and relu; parameters have no inputs to ask about
+    EXPECT(input_calls == 1);
+    EXPECT(last_inputs == 1);
+}
+
 TEST_CASE(disabled_dump_writes_nothing)
 {
     migraphx::tmp_dir td{"tensor-dump"};

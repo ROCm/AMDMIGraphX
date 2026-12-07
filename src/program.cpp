@@ -581,12 +581,16 @@ static bool is_compatible_shape(const shape& actual, const shape& expected)
 }
 #endif
 
+// Called with the inputs of an instruction right before it runs; null when nobody asked.
+using before_run_hook = std::function<void(instruction_ref, const std::vector<argument>&)>;
+
 template <class F>
 static std::vector<argument> generic_eval(const module* mod,
                                           std::vector<context>& ctx,
                                           const std::unordered_map<std::string, argument>& params,
                                           pmr::unordered_map<instruction_ref, argument>& results,
-                                          F trace)
+                                          F trace,
+                                          const before_run_hook* before = nullptr)
 {
     assert(mod->validate() == mod->end());
     std::vector<argument> values;
@@ -657,8 +661,11 @@ static std::vector<argument> generic_eval(const module* mod,
             const auto& mod_args = ins->module_inputs();
             auto module_eval     = [&](module_ref smod,
                                        const std::unordered_map<std::string, argument>& inputs) {
-                return generic_eval(smod, ctx, inputs, results, trace);
+                return generic_eval(smod, ctx, inputs, results, trace, before);
             };
+
+            if(before != nullptr and *before)
+                (*before)(ins, values);
 
             results.insert_or_assign(
                 ins, trace(ins, [&] {
@@ -681,7 +688,8 @@ template <class F>
 static std::vector<argument> generic_eval(const program& p,
                                           std::vector<context>& ctx,
                                           const std::unordered_map<std::string, argument>& params,
-                                          F trace)
+                                          F trace,
+                                          const before_run_hook* before = nullptr)
 {
     const module* mm = p.get_main_module();
 #if MIGRAPHX_HAS_PMR
@@ -694,7 +702,7 @@ static std::vector<argument> generic_eval(const program& p,
 #else
     pmr::unordered_map<instruction_ref, argument> results;
 #endif
-    return generic_eval(mm, ctx, params, results, trace);
+    return generic_eval(mm, ctx, params, results, trace, before);
 }
 
 std::size_t program::total_instructions() const
@@ -785,7 +793,25 @@ std::vector<argument> program::eval(const parameter_map& params,
 
     std::vector<argument> ret;
 
-    if(exec_env.trace or exec_env.substitute)
+    // The inputs of an instruction are copied to the host only for instructions that the caller
+    // selects, so a run that does not ask for them copies nothing.
+    before_run_hook before_run = nullptr;
+    if(exec_env.trace_inputs)
+    {
+        before_run = [&](instruction_ref ins, const std::vector<argument>& inputs) {
+            if(exec_env.select_inputs and not exec_env.select_inputs(ins))
+                return;
+            std::vector<argument> host;
+            host.reserve(inputs.size());
+            std::transform(
+                inputs.begin(), inputs.end(), std::back_inserter(host), [&](const argument& input) {
+                    return input.empty() ? input : copy_to_host(input, ins->get_target_id());
+                });
+            exec_env.trace_inputs(ins, host);
+        };
+    }
+
+    if(exec_env.trace or exec_env.substitute or exec_env.trace_inputs)
     {
         ret = generic_eval(*this, contexts, params, [&](instruction_ref ins, auto f) {
             const auto& ctx = contexts[ins->get_target_id()];
@@ -823,7 +849,7 @@ std::vector<argument> program::eval(const parameter_map& params,
                 }
             }
             return result;
-        });
+        }, &before_run);
     }
     else
     {

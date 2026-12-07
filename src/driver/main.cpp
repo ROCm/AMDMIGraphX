@@ -1323,6 +1323,8 @@ struct run_cmd : command<run_cmd>
     std::string tensor_dump_include;
     std::string tensor_dump_exclude;
     bool tensor_dump_code_objects_only       = false;
+    bool tensor_dump_inputs                  = false;
+    bool tensor_dump_constant_inputs         = false;
     bool tensor_dump_warn_on_error           = false;
     std::size_t tensor_dump_max_tensor_bytes = migraphx::tensor_dump_options{}.max_tensor_bytes;
     std::size_t tensor_dump_max_total_bytes  = migraphx::tensor_dump_options{}.max_total_bytes;
@@ -1343,6 +1345,15 @@ struct run_cmd : command<run_cmd>
         ap(tensor_dump_code_objects_only,
            {"--tensor-dump-code-objects-only"},
            ap.help("Only dump the results of gpu::code_object instructions"),
+           ap.set_value(true));
+        ap(tensor_dump_inputs,
+           {"--tensor-dump-inputs"},
+           ap.help("Also dump the inputs of every dumped instruction, copied right before it "
+                   "runs (constants, allocations and output parameters are skipped)"),
+           ap.set_value(true));
+        ap(tensor_dump_constant_inputs,
+           {"--tensor-dump-constant-inputs"},
+           ap.help("With --tensor-dump-inputs, also dump inputs that are constants (weights)"),
            ap.set_value(true));
         ap(tensor_dump_warn_on_error,
            {"--tensor-dump-warn-on-error"},
@@ -1369,19 +1380,21 @@ struct run_cmd : command<run_cmd>
         else
         {
             migraphx::tensor_dump_options options;
-            options.directory         = tensor_dump_dir;
-            options.include           = tensor_dump_include;
-            options.exclude           = tensor_dump_exclude;
-            options.code_objects_only = tensor_dump_code_objects_only;
-            options.max_tensor_bytes  = tensor_dump_max_tensor_bytes;
-            options.max_total_bytes   = tensor_dump_max_total_bytes;
-            options.on_error          = tensor_dump_warn_on_error
-                                            ? migraphx::tensor_dump_error_policy::warn_and_continue
-                                            : migraphx::tensor_dump_error_policy::fail;
+            options.directory               = tensor_dump_dir;
+            options.include                 = tensor_dump_include;
+            options.exclude                 = tensor_dump_exclude;
+            options.code_objects_only       = tensor_dump_code_objects_only;
+            options.dump_inputs             = tensor_dump_inputs;
+            options.include_constant_inputs = tensor_dump_constant_inputs;
+            options.max_tensor_bytes        = tensor_dump_max_tensor_bytes;
+            options.max_total_bytes         = tensor_dump_max_total_bytes;
+            options.on_error                = tensor_dump_warn_on_error
+                                                  ? migraphx::tensor_dump_error_policy::warn_and_continue
+                                                  : migraphx::tensor_dump_error_policy::fail;
             migraphx::tensor_dump_sink sink{p, options};
             sink.begin_execution();
             migraphx::execution_environment env;
-            env.trace = sink.trace_callback();
+            sink.attach(env);
             p.eval(m, env);
             log::info() << "Dumped " << sink.tensors_written() << " tensors ("
                         << sink.bytes_written() << " bytes) to " << tensor_dump_dir;

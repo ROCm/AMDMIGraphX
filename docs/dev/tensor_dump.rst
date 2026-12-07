@@ -42,6 +42,10 @@ cannot be mixed. These options only apply to ``run``:
      - Skip instructions whose ``kernel_id`` matches the regular expression.
    * - ``--tensor-dump-code-objects-only``
      - Only dump the results of ``gpu::code_object`` instructions.
+   * - ``--tensor-dump-inputs``
+     - Also dump the inputs of every dumped instruction (``stage`` ``input``), see below.
+   * - ``--tensor-dump-constant-inputs``
+     - With ``--tensor-dump-inputs``, also dump inputs that are constants (usually weights).
    * - ``--tensor-dump-warn-on-error``
      - Warn and skip a tensor that cannot be dumped. By default the run fails and names the tensor.
    * - ``--tensor-dump-max-tensor-bytes <n>``
@@ -61,7 +65,7 @@ With the C++ API
     migraphx::tensor_dump_sink sink{prog, options};
 
     migraphx::execution_environment env;
-    env.trace = sink.trace_callback();
+    sink.attach(env); // sets env.trace, and with dump_inputs env.select_inputs and env.trace_inputs
     sink.begin_execution();
     prog.eval(params, env);
 
@@ -71,9 +75,34 @@ uses it. Call ``begin_execution`` before each evaluation so the rows of the runs
 What is dumped
 --------------
 
-The output of every instruction that is the result of a kernel or an operator: builtins
+The output (and with ``dump_inputs`` the inputs) of every instruction that is the result of a kernel or an operator: builtins
 (``@param``, ``@literal``, ``@return``, ...) and allocations are not dumped. A tuple result is
 written as one tensor per component, with ``index`` 0, 1, ...
+
+Inputs
+^^^^^^
+
+With ``tensor_dump_options::dump_inputs`` (``--tensor-dump-inputs``) the inputs of every dumped
+instruction are written too, as a snapshot **right before the instruction runs**
+(``stage`` ``input``, ``index`` is the position in ``instruction::inputs``, ``input_source``
+``snapshot``). They are written before the outputs of the same instruction, so a call is its
+input rows followed by its output rows, as in the HIP-EP dump.
+
+The snapshot is a copy that the program makes only for instructions that the dump selects
+(``execution_environment::select_inputs``, ``execution_environment::trace_inputs``); a run
+without them copies nothing. The copy is the value the instruction reads, so a kernel that
+changes its input in place cannot hide it. These inputs are skipped, because they hold no
+usable value before the instruction runs or are not a tensor:
+
+* allocations, scratch memory (``load``), and the output parameters of the program,
+* the argument that a code object writes its result to (``output_arg``),
+* tuples (their components are the outputs of the instruction that made them),
+* constants (``@literal``, usually weights), unless ``include_constant_inputs`` is set.
+
+An input is named after the instruction that produced it, with the same provenance rules as
+an output, so an input that a rewrite changed (for example a layout copy) is only
+``node_origin_only``, and the original value appears as the input of the instruction that made the
+copy.
 
 Every tensor file holds the elements in **logical row-major order**: the strides of the source
 tensor (a transposed or broadcast view, a slice) are resolved while writing and the elements are
@@ -104,7 +133,7 @@ dump read this one. The columns after them are MIGraphX specific.
    * - ``kernel_id``
      - ``<module>_<instruction index>_<symbol or operator name>``.
    * - ``stage``
-     - ``output``.
+     - ``output``, or ``input`` (a snapshot taken before the instruction ran).
    * - ``index``
      - Tensor index within the instruction (tuple component).
    * - ``dtype``
@@ -147,6 +176,8 @@ dump read this one. The columns after them are MIGraphX specific.
    * - ``onnx_output_index``
      - Index of the value among the outputs of its ONNX node (``Split``, ``TopK``, ...). Empty
        without a name.
+   * - ``input_source``
+     - ``snapshot`` for an input row, empty for an output row.
    * - ``onnx_values``
      - Every exact name the tensor has, as a JSON array of ``scope``, ``name``,
        ``output_index``, ``producer`` and ``status``. A tensor can have several names, for

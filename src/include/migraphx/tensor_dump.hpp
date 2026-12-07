@@ -26,6 +26,7 @@
 
 #include <migraphx/argument.hpp>
 #include <migraphx/config.hpp>
+#include <migraphx/execution_environment.hpp>
 #include <migraphx/filesystem.hpp>
 #include <migraphx/instruction_ref.hpp>
 #include <cstddef>
@@ -61,6 +62,13 @@ struct MIGRAPHX_EXPORT tensor_dump_options
     std::string exclude;
     /// Only dump the results of `gpu::code_object` instructions.
     bool code_objects_only = false;
+    /// Also dump the inputs of the selected instructions, copied right before they run
+    /// (`stage` is `input`). Needs `tensor_dump_sink::attach`. Inputs that hold nothing yet
+    /// (allocations, scratch memory, output parameters), tuples, and constants are skipped.
+    bool dump_inputs = false;
+    /// With `dump_inputs`, also dump inputs that are constants of the program (`@literal`),
+    /// which are usually the weights.
+    bool include_constant_inputs = false;
     /// A single tensor larger than this many bytes is an error (see `on_error`).
     std::size_t max_tensor_bytes = std::size_t{1} << 30u;
     /// Once the dump holds this many bytes, every further tensor is an error (see `on_error`).
@@ -93,6 +101,10 @@ struct MIGRAPHX_EXPORT tensor_dump_sink
 
     /// A function for `execution_environment::trace` that forwards to this sink.
     std::function<void(instruction_ref, const argument&)> trace_callback() const;
+
+    /// Sets the callbacks of `env` that this sink needs: `trace` for the outputs, and with
+    /// `dump_inputs` also `select_inputs` and `trace_inputs`.
+    void attach(execution_environment& env) const;
 
     /// Number of tensor files written so far.
     std::size_t tensors_written() const;

@@ -32,6 +32,7 @@
 #include <migraphx/stringutils.hpp>
 #include <migraphx/value.hpp>
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -52,7 +53,7 @@ constexpr const char* manifest_name = "tensors.tsv";
 constexpr const char* manifest_header =
     "sequence\tkernel_kind\tkernel_id\tstage\tindex\tdtype\tdims\tbytes\tfile\tonnx_name\t"
     "provenance\tbackend\texecution_id\tinvocation_id\tmodule\tinstruction_id\tkernel_name\t"
-    "strides\tlayout\tgraph_scope\tonnx_node_origins\tonnx_output_index\tonnx_values";
+    "strides\tlayout\tgraph_scope\tonnx_node_origins\tonnx_output_index\tonnx_values\tinput_source";
 
 struct instruction_location
 {
@@ -64,6 +65,13 @@ struct kernel_info
 {
     bool dumpable = false;
     bool selected = false;
+    // A constant of the program (`@literal`).
+    bool constant = false;
+    // The result holds nothing before the instruction that fills it has run: an allocation, a
+    // scratch `load`, or an output parameter of the program.
+    bool uninitialized = false;
+    // Index of the argument that a code object writes its result to, if it says so.
+    std::optional<std::size_t> output_arg;
     std::string kind;
     std::string name;
     std::string id;
@@ -376,9 +384,18 @@ struct tensor_dump_sink::impl
         const auto& op_name = op.name;
         const auto symbol   = op_name == "gpu::code_object" ? code_object_symbol(op) : "";
         info.dumpable       = not never_dumped(op_name);
-        info.kind           = classify_kernel(op_name, symbol);
-        info.name           = symbol.empty() ? op_name : symbol;
-        auto it             = locations.find(ins);
+        info.constant       = op_name == "@literal";
+        info.uninitialized =
+            contains(op_name, "allocate") or op_name == "load" or op_name == "@outline" or
+            op_name == "@comment" or
+            (op_name == "@param" and op.attributes.contains("parameter") and
+             starts_with(op.attributes.at("parameter").to<std::string>(), "main:#output_"));
+        if(op_name == "gpu::code_object" and op.attributes.contains("output_arg") and
+           op.attributes.at("output_arg").to<std::int64_t>() >= 0)
+            info.output_arg = op.attributes.at("output_arg").to<std::size_t>();
+        info.kind = classify_kernel(op_name, symbol);
+        info.name = symbol.empty() ? op_name : symbol;
+        auto it   = locations.find(ins);
         if(it == locations.end())
         {
             info.module_name    = "unknown";
@@ -410,17 +427,29 @@ struct tensor_dump_sink::impl
         MIGRAPHX_THROW("TENSOR_DUMP: " + what + ": " + reason);
     }
 
-    // Writes one tensor. The caller holds the mutex.
-    void write_tensor(instruction_ref ins,
+    const kernel_info& info_of(instruction_ref ins)
+    {
+        auto cached = infos.find(ins);
+        if(cached == infos.end())
+            cached = infos.emplace(ins, describe(ins)).first;
+        return cached->second;
+    }
+
+    // Writes one tensor of an instruction. `source` is the instruction whose names and debug
+    // symbols describe the tensor: the instruction itself for an output, the producer for an input.
+    // The caller holds the mutex.
+    void write_tensor(instruction_ref source,
                       const kernel_info& info,
                       const argument& tensor,
+                      const std::string& stage,
                       std::size_t tensor_index,
                       const std::vector<value_origin>& value_origins,
-                      std::size_t invocation)
+                      std::size_t invocation,
+                      const std::string& input_source)
     {
         const auto& s = tensor.get_shape();
         const std::string what =
-            info.id + " output " + std::to_string(tensor_index) + " " + to_string(s);
+            info.id + " " + stage + " " + std::to_string(tensor_index) + " " + to_string(s);
         if(s.dynamic())
             fail(what, "dynamic shapes cannot be dumped");
         const std::size_t nbytes = s.elements() * s.type_size();
@@ -435,7 +464,6 @@ struct tensor_dump_sink::impl
 
         const auto data         = gather_logical_row_major(tensor);
         const std::size_t seq   = sequence++;
-        const std::string stage = "output";
         const std::string dtype = tensor_dump_dtype_name(s.type());
         const std::string file  = [&] {
             std::string seq_text = std::to_string(seq);
@@ -457,7 +485,7 @@ struct tensor_dump_sink::impl
             }
         }
 
-        const auto& symbols       = ins->get_debug_symbols();
+        const auto& symbols       = source->get_debug_symbols();
         const std::string origins = manifest_field(join_strings(symbols, ","));
         // The strongest exact name is the one to compare by; the others are aliases of it.
         auto primary =
@@ -492,6 +520,7 @@ struct tensor_dump_sink::impl
         row.push_back(origins);
         row.push_back(primary == value_origins.end() ? "" : std::to_string(primary->output_index));
         row.push_back(value_origins.empty() ? "" : manifest_field(origins_json(value_origins)));
+        row.push_back(input_source);
         manifest << join_strings(row, "\t") << '\n';
         manifest.flush();
         if(not manifest)
@@ -507,10 +536,7 @@ struct tensor_dump_sink::impl
             return;
 
         std::lock_guard<std::mutex> lock(mutex);
-        auto cached = infos.find(ins);
-        if(cached == infos.end())
-            cached = infos.emplace(ins, describe(ins)).first;
-        const auto& info = cached->second;
+        const auto& info = info_of(ins);
         if(not info.selected)
             return;
 
@@ -525,21 +551,73 @@ struct tensor_dump_sink::impl
         const std::size_t invocation = invocations[ins]++;
         for(std::size_t i = 0; i < parts.size(); i++)
         {
-            try
-            {
+            guarded([&] {
                 write_tensor(ins,
                              info,
                              parts[i],
+                             "output",
                              i,
                              origins_of_component(ins, i, is_tuple, nested),
-                             invocation);
-            }
-            catch(const std::exception& e)
-            {
-                if(options.on_error == tensor_dump_error_policy::fail)
-                    throw;
-                log::warn() << e.what();
-            }
+                             invocation,
+                             "");
+            });
+        }
+    }
+
+    // Runs one write under the error policy.
+    template <class F>
+    void guarded(F f) const
+    {
+        try
+        {
+            f();
+        }
+        catch(const std::exception& e)
+        {
+            if(options.on_error == tensor_dump_error_policy::fail)
+                throw;
+            log::warn() << e.what();
+        }
+    }
+
+    bool wants_inputs(instruction_ref ins)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return options.dump_inputs and info_of(ins).selected;
+    }
+
+    // Writes the inputs of an instruction that is about to run, as they are before it touches
+    // them. Inputs that hold nothing yet (allocations, scratch memory, output parameters, the
+    // argument a code object writes to), constants (unless asked for), and tuples are skipped.
+    void dump_inputs(instruction_ref ins, const std::vector<argument>& inputs)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto& info = info_of(ins);
+        if(not options.dump_inputs or not info.selected)
+            return;
+        const auto& producers        = ins->inputs();
+        const std::size_t invocation = invocations[ins]; // the run that is about to start
+        for(std::size_t k = 0; k < inputs.size() and k < producers.size(); k++)
+        {
+            const auto& arg = inputs[k];
+            if(arg.empty() or arg.get_shape().type() == shape::tuple_type or arg.data() == nullptr)
+                continue;
+            const auto& producer = info_of(producers[k]);
+            if(producer.uninitialized or
+               (producer.constant and not options.include_constant_inputs))
+                continue;
+            if(info.output_arg and *info.output_arg == k)
+                continue;
+            guarded([&] {
+                write_tensor(producers[k],
+                             info,
+                             arg,
+                             "input",
+                             k,
+                             producers[k]->get_value_origins(),
+                             invocation,
+                             "snapshot");
+            });
         }
     }
 };
@@ -561,6 +639,17 @@ void tensor_dump_sink::begin_execution()
 void tensor_dump_sink::operator()(instruction_ref ins, const argument& output) const
 {
     state->dump(ins, output);
+}
+
+void tensor_dump_sink::attach(execution_environment& env) const
+{
+    env.trace = trace_callback();
+    if(not state->options.dump_inputs)
+        return;
+    env.select_inputs = [s = state](instruction_ref ins) { return s->wants_inputs(ins); };
+    env.trace_inputs  = [s = state](instruction_ref ins, const std::vector<argument>& inputs) {
+        s->dump_inputs(ins, inputs);
+    };
 }
 
 std::function<void(instruction_ref, const argument&)> tensor_dump_sink::trace_callback() const

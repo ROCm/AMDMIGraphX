@@ -702,7 +702,7 @@ struct bounded_unknowns
             if(not result.valid())
                 result = pointwise(ins, s, args);
         }
-        else if(ins.name() == "reduce_sum")
+        else if(ins.name() == "reduce_sum" and inputs.size() == 1)
         {
             const auto x = element(*inputs.front());
             if(not x.empty())

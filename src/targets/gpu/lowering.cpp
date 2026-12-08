@@ -546,11 +546,16 @@ struct miopen_apply
 
         bool center_point_box = ins->get_operator().to_value().at("center_point_box").to<bool>();
 
+        // The sort needs the score threshold when it can be above zero. With the threshold
+        // as an input it sorts with a size that is set at runtime, which is also faster for
+        // several classes or batches of more than 1024 boxes.
+        std::vector<instruction_ref> sort_inputs = {inputs[0], inputs[1]};
+        const bool has_score_threshold =
+            not inputs[4]->can_eval() or inputs[4]->eval().at<float>() > 0.0f;
+        if(has_score_threshold or (num_batches * num_classes > 1 and num_boxes > 1024))
+            sort_inputs.push_back(inputs[4]);
         auto sorted = mod->insert_instruction(
-            ins,
-            make_op("gpu::nms_sort", {{"center_point_box", center_point_box}}),
-            inputs[0],
-            inputs[1]);
+            ins, make_op("gpu::nms_sort", {{"center_point_box", center_point_box}}), sort_inputs);
         sorted = insert_precompile_op(sorted);
 
         auto filter = mod->insert_instruction(ins,

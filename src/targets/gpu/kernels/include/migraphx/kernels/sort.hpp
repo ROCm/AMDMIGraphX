@@ -167,6 +167,30 @@ struct bitonic_sort
             });
         });
     }
+
+    // Same as above for the first n elements of the buffer, where n is only
+    // known at runtime (n must be a power of 2).
+    template <class SwapAt>
+    __device__ void block_sort_by_index(index idx, index_int n, SwapAt swap_at) const
+    {
+        MIGRAPHX_ASSERT(is_power_of_2(n));
+        for(index_int k = 2; k <= n; k *= 2)
+        {
+            for(index_int j = k / 2; j > 0; j /= 2)
+            {
+                idx.local_stride(n, [&](auto tid) {
+                    index_int partner = tid ^ j;
+                    if(partner > tid)
+                    {
+                        const bool reverse = (tid & k) != 0;
+                        if(reverse ^ compare_function(tid, partner))
+                            swap_at(tid, partner);
+                    }
+                });
+                __syncthreads();
+            }
+        }
+    }
 };
 
 MIGRAPHX_AUTO_DEDUCE(bitonic_sort);

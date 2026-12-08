@@ -38,6 +38,7 @@
 #include <test.hpp>
 
 #include <algorithm>
+#include <numeric>
 
 static std::pair<std::vector<int64_t>, int64_t>
 run_gpu_nms(migraphx::program p, const migraphx::parameter_map& host_params = {})
@@ -1557,6 +1558,179 @@ TEST_CASE(nms_chain_overlap_max_output_test)
     indices.resize(static_cast<std::size_t>(num_selected) * 3);
     EXPECT(indices == gold);
     EXPECT(num_selected == 40);
+}
+
+// Only the boxes that reach the score threshold are sorted. Boxes 0 and 2 are below it, so
+// box 5 is not removed by box 0.
+TEST_CASE(nms_score_threshold_overlap_test)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape boxes_s{migraphx::shape::float_type, {1, 6, 4}};
+    migraphx::shape scores_s{migraphx::shape::float_type, {1, 1, 6}};
+
+    auto boxes_p         = mm->add_parameter("boxes", boxes_s);
+    auto scores_p        = mm->add_parameter("scores", scores_s);
+    auto max_out_l       = mm->add_literal(int64_t{6});
+    auto iou_threshold   = mm->add_literal(0.5f);
+    auto score_threshold = mm->add_literal(0.4f);
+
+    auto nms = mm->add_instruction(migraphx::make_op("nonmaxsuppression"),
+                                   boxes_p,
+                                   scores_p,
+                                   max_out_l,
+                                   iou_threshold,
+                                   score_threshold);
+    add_nms_return(mm, nms);
+
+    // Corner format [y1, x1, y2, x2]
+    std::vector<float> boxes_vec  = {0.0f, 0.0f, 1.0f, 1.0f,  // 0
+                                     0.0f, 2.0f, 1.0f, 3.0f,  // 1
+                                     0.0f, 4.0f, 1.0f, 5.0f,  // 2
+                                     2.0f, 4.0f, 3.0f, 5.0f,  // 3
+                                     0.0f, 2.1f, 1.0f, 3.1f,  // 4 overlaps 1
+                                     0.0f, 0.1f, 1.0f, 1.1f}; // 5 overlaps 0
+    std::vector<float> scores_vec = {0.2f, 0.9f, 0.1f, 0.7f, 0.8f, 0.5f};
+
+    migraphx::parameter_map host_params;
+    host_params["boxes"]  = migraphx::argument(boxes_s, boxes_vec.data());
+    host_params["scores"] = migraphx::argument(scores_s, scores_vec.data());
+
+    auto [indices, num_selected] = run_gpu_nms(std::move(p), host_params);
+    indices.resize(static_cast<std::size_t>(num_selected) * 3);
+    std::vector<int64_t> gold = {0, 0, 1, 0, 0, 3, 0, 0, 5};
+    EXPECT(indices == gold);
+    EXPECT(num_selected == 3);
+}
+
+// The number of boxes that reach the score threshold differs per class: some with tied scores
+// and one right at the threshold in class 0, none in class 1 and all in class 2. No boxes
+// overlap, so the output is the boxes that reach the threshold in sorted order.
+TEST_CASE(nms_score_threshold_per_class_test)
+{
+    const std::size_t num_boxes   = 3000;
+    const std::size_t num_classes = 3;
+    const float threshold         = 0.4f;
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape boxes_s{migraphx::shape::float_type, {1, num_boxes, 4}};
+    migraphx::shape scores_s{migraphx::shape::float_type, {1, num_classes, num_boxes}};
+
+    auto boxes_p         = mm->add_parameter("boxes", boxes_s);
+    auto scores_p        = mm->add_parameter("scores", scores_s);
+    auto max_out_l       = mm->add_literal(int64_t{3000});
+    auto iou_threshold   = mm->add_literal(0.5f);
+    auto score_threshold = mm->add_literal(threshold);
+    auto nms             = mm->add_instruction(migraphx::make_op("nonmaxsuppression"),
+                                               boxes_p,
+                                               scores_p,
+                                               max_out_l,
+                                               iou_threshold,
+                                               score_threshold);
+    add_nms_return(mm, nms);
+
+    std::vector<float> boxes_vec(num_boxes * 4, 0.0f);
+    std::vector<float> scores_vec(num_classes * num_boxes);
+    for(std::size_t i = 0; i < num_boxes; ++i)
+    {
+        // [y1, x1, y2, x2]: unit boxes that are 2 apart
+        const auto x1        = 2.0f * static_cast<float>(i);
+        boxes_vec[i * 4 + 1] = x1;
+        boxes_vec[i * 4 + 2] = 1.0f;
+        boxes_vec[i * 4 + 3] = x1 + 1.0f;
+        // class 0: every 7th box reaches the threshold, with 4 different scores
+        scores_vec[i] = (i % 7 == 0) ? 0.5f + 0.1f * static_cast<float>((i / 7) % 4) : 0.2f;
+        // class 1: no box reaches the threshold
+        scores_vec[num_boxes + i] = 0.3f;
+        // class 2: every box reaches the threshold, each with a different score
+        scores_vec[2 * num_boxes + i] =
+            0.4f + 0.5f * static_cast<float>((i * 37) % num_boxes) / static_cast<float>(num_boxes);
+    }
+    scores_vec[1] = threshold;
+
+    std::vector<int64_t> gold;
+    for(std::size_t c = 0; c < num_classes; ++c)
+    {
+        const auto* class_scores = scores_vec.data() + c * num_boxes;
+        std::vector<int64_t> kept;
+        for(std::size_t i = 0; i < num_boxes; ++i)
+        {
+            if(class_scores[i] >= threshold)
+                kept.push_back(static_cast<int64_t>(i));
+        }
+        std::stable_sort(kept.begin(), kept.end(), [&](auto i, auto j) {
+            return class_scores[i] > class_scores[j];
+        });
+        for(auto i : kept)
+            gold.insert(gold.end(), {0, static_cast<int64_t>(c), i});
+    }
+
+    migraphx::parameter_map host_params;
+    host_params["boxes"]  = migraphx::argument(boxes_s, boxes_vec.data());
+    host_params["scores"] = migraphx::argument(scores_s, scores_vec.data());
+
+    auto [indices, num_selected] = run_gpu_nms(std::move(p), host_params);
+    indices.resize(static_cast<std::size_t>(num_selected) * 3);
+    EXPECT(indices == gold);
+    EXPECT(num_selected == 3430);
+}
+
+// Several classes of more than 1024 boxes without a score threshold. No boxes overlap, so the
+// output is all the boxes of each class in sorted order.
+TEST_CASE(nms_many_boxes_multi_class_test)
+{
+    const std::size_t num_boxes   = 1500;
+    const std::size_t num_classes = 2;
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape boxes_s{migraphx::shape::float_type, {1, num_boxes, 4}};
+    migraphx::shape scores_s{migraphx::shape::float_type, {1, num_classes, num_boxes}};
+
+    auto boxes_p       = mm->add_parameter("boxes", boxes_s);
+    auto scores_p      = mm->add_parameter("scores", scores_s);
+    auto max_out_l     = mm->add_literal(int64_t{1500});
+    auto iou_threshold = mm->add_literal(0.5f);
+    auto nms           = mm->add_instruction(
+        migraphx::make_op("nonmaxsuppression"), boxes_p, scores_p, max_out_l, iou_threshold);
+    add_nms_return(mm, nms);
+
+    std::vector<float> boxes_vec(num_boxes * 4, 0.0f);
+    std::vector<float> scores_vec(num_classes * num_boxes);
+    for(std::size_t i = 0; i < num_boxes; ++i)
+    {
+        // [y1, x1, y2, x2]: unit boxes that are 2 apart
+        const auto x1        = 2.0f * static_cast<float>(i);
+        boxes_vec[i * 4 + 1] = x1;
+        boxes_vec[i * 4 + 2] = 1.0f;
+        boxes_vec[i * 4 + 3] = x1 + 1.0f;
+        // A different order of the scores for each class
+        scores_vec[i] =
+            0.1f + 0.8f * static_cast<float>((i * 37) % num_boxes) / static_cast<float>(num_boxes);
+        scores_vec[num_boxes + i] = 0.1f + 0.8f * static_cast<float>((i * 7 + 3) % num_boxes) /
+                                               static_cast<float>(num_boxes);
+    }
+
+    std::vector<int64_t> gold;
+    for(std::size_t c = 0; c < num_classes; ++c)
+    {
+        const auto* class_scores = scores_vec.data() + c * num_boxes;
+        std::vector<int64_t> order(num_boxes);
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](auto i, auto j) {
+            return class_scores[i] > class_scores[j];
+        });
+        for(auto i : order)
+            gold.insert(gold.end(), {0, static_cast<int64_t>(c), i});
+    }
+
+    migraphx::parameter_map host_params;
+    host_params["boxes"]  = migraphx::argument(boxes_s, boxes_vec.data());
+    host_params["scores"] = migraphx::argument(scores_s, scores_vec.data());
+
+    auto [indices, num_selected] = run_gpu_nms(std::move(p), host_params);
+    indices.resize(static_cast<std::size_t>(num_selected) * 3);
+    EXPECT(indices == gold);
+    EXPECT(num_selected == 3000);
 }
 
 TEST_CASE(nms_many_boxes_runs_on_gpu)

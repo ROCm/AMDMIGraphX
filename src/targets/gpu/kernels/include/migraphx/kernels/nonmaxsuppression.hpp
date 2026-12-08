@@ -202,6 +202,120 @@ __device__ void nonmaxsuppression_sort(const Boxes boxes_tv,
     });
 }
 
+// Same as above with the score threshold as an input. With a threshold above
+// zero only the boxes that reach it are copied, to the front in any order, and
+// only those are sorted. The filter drops the other boxes, so they only get a
+// sentinel score.
+// score_thr_p:    dims([1])
+template <bool CenterPointBox,
+          index_int NumBatches,
+          index_int NumClasses,
+          index_int NumBoxes,
+          index_int AlignedNumBoxes,
+          class Boxes,
+          class Scores,
+          class ScoreThr,
+          class SortedScores,
+          class SortedBoxes,
+          class SortedIndices>
+__device__ void nonmaxsuppression_sort(const Boxes boxes_tv,
+                                       const Scores scores_tv,
+                                       const ScoreThr score_thr_p,
+                                       SortedScores sorted_scores,
+                                       SortedBoxes sorted_boxes,
+                                       SortedIndices sorted_indices)
+{
+    static_assert(NumBatches > 0);
+    static_assert(NumClasses > 0);
+    static_assert(NumBoxes > 1);
+    static_assert(AlignedNumBoxes > 1);
+
+    auto idx                 = make_index();
+    const index_int block_id = idx.group;
+    const int batch_idx      = block_id / NumClasses;
+    const int class_idx      = block_id % NumClasses;
+    const float score_thr    = score_thr_p[0];
+    const index_int nlocal   = idx.nlocal();
+
+    // numpy indexing: scores[batch_idx, class_idx, :]
+    const auto my_scores =
+        slice_tensor(scores_tv, array<index_int, 3>{batch_idx, class_idx, 0}, slice_axes<2>());
+
+    slice_schedule<per_block>(idx, slice_axes<1>())(
+        sorted_scores, sorted_indices)([&](auto my_sorted_scores, auto my_sorted_indices) {
+        slice_schedule<per_block>(idx, slice_axes<1, 2>())(sorted_boxes)([&](auto my_sorted_boxes) {
+            // Copy box i to position pos of sorted_*
+            auto copy_box = [&](index_int pos, index_int i) {
+                const auto box = nms_normalize_box<CenterPointBox>(
+                    slice_tensor(boxes_tv, array<index_int, 3>{batch_idx, i, 0}, slice_axes<2>()));
+                my_sorted_scores[pos] = my_scores[i];
+                for(index_int k = 0; k < 4; ++k)
+                    my_sorted_boxes[array<index_int, 3>{0, pos, k}] = box[k];
+                my_sorted_indices[pos] = i;
+            };
+            // Initialize sorted_* in place.
+            index_int count = NumBoxes;
+            // Match the filter: only filter by score when score_threshold > 0.
+            if(score_thr > 0.f)
+            {
+                // Each thread counts its boxes that reach the threshold. The prefix sum of
+                // the counts gives the thread its positions.
+                index_int my_count = 0;
+                idx.local_stride(NumBoxes, [&](auto i) {
+                    if(my_scores[i] >= score_thr)
+                        my_count++;
+                });
+                index_int pos = 0;
+                count         = block_scan(
+                    idx,
+                    op::sum{},
+                    0,
+                    nlocal,
+                    [&](auto) -> index_int { return my_count; },
+                    [&](auto, auto value) { pos = value - my_count; });
+                idx.local_stride(NumBoxes, [&](auto i) {
+                    if(my_scores[i] >= score_thr)
+                        copy_box(pos++, i);
+                });
+            }
+            else
+            {
+                idx.local_stride(NumBoxes, [&](auto i) { copy_box(i, i); });
+            }
+            // Pad the positions that are sorted with sentinels. The positions after them only
+            // need the score.
+            const index_int sort_size = bit_ceil(count);
+            idx.local_stride(AlignedNumBoxes - count, [&](auto i) {
+                using scores_type     = typename SortedScores::type;
+                using boxes_type      = typename SortedBoxes::type;
+                using indices_type    = typename SortedIndices::type;
+                const index_int pos   = count + i;
+                my_sorted_scores[pos] = numeric_lowest<scores_type>();
+                if(pos >= sort_size)
+                    return;
+                for(index_int k = 0; k < 4; ++k)
+                    my_sorted_boxes[array<index_int, 3>{0, pos, k}] = boxes_type{0};
+                my_sorted_indices[pos] = numeric_max<indices_type>();
+            });
+            __syncthreads();
+
+            // Sort by (score DESC, original-index ASC) -- matches ORT's tie-break.
+            auto cmp = [&](index_int i, index_int j) {
+                return nms_sorted_compare(my_sorted_scores, my_sorted_indices, i, j);
+            };
+            auto swp = [&](index_int i, index_int j) {
+                nms_sorted_swap(my_sorted_scores, my_sorted_indices, my_sorted_boxes, i, j);
+            };
+            // With a single block the sort of all the boxes is called with a constant size,
+            // which is slightly faster. With several blocks it is slower than the runtime size.
+            if(sort_size < AlignedNumBoxes or NumBatches * NumClasses > 1)
+                bitonic_sort{cmp}.block_sort_by_index(idx, sort_size, swp);
+            else
+                bitonic_sort{cmp}.block_sort_by_index(idx, AlignedNumBoxes, swp);
+        });
+    });
+}
+
 template <class Box>
 __device__ inline auto load_box(Box sorted_boxes, index_int i)
 {

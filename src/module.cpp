@@ -261,7 +261,7 @@ void module::assign(const module& m)
             auto s      = ins->get_shape();
             copy_ins    = impl->insert(impl->instructions.end(),
                                        {builtin::param{name, order}, std::move(s), {}});
-            impl->nparams++;
+            impl->nparams = std::max(impl->nparams, order + 1);
         }
         else if(ins->name() == "@outline")
         {

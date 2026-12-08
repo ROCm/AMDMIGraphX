@@ -175,6 +175,48 @@ TEST_CASE(parameter_added_after_load)
     EXPECT(p2.get_parameter_names() == std::vector<std::string>{"x", "y", "w"});
 }
 
+// Drops the "order" of every @param operator, as in a file saved before it was reflected
+static migraphx::value strip_param_order(const migraphx::value& v)
+{
+    if(v.is_object())
+    {
+        migraphx::value r = migraphx::value::object{};
+        for(const auto& e : v)
+        {
+            if(e.get_key() == "order" and v.contains("parameter"))
+                continue;
+            r[e.get_key()] = strip_param_order(e);
+        }
+        return r;
+    }
+    if(v.is_array())
+    {
+        std::vector<migraphx::value> a;
+        std::transform(v.begin(), v.end(), std::back_inserter(a), [](const auto& e) {
+            return strip_param_order(e);
+        });
+        return migraphx::value(a);
+    }
+    return v;
+}
+
+TEST_CASE(parameter_without_order_keeps_file_position)
+{
+    migraphx::program p1;
+    auto* mm1 = p1.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2}};
+    auto x = mm1->add_parameter("x", s);
+    auto y = mm1->add_parameter("y", s);
+    mm1->add_return({mm1->add_instruction(migraphx::make_op("add"), x, y)});
+
+    migraphx::program p2;
+    p2.from_value(strip_param_order(p1.to_value()));
+    auto names = p2.get_parameter_names();
+    EXPECT(names == std::vector<std::string>{"y", "x"});
+    p2.sort();
+    EXPECT(p2.get_parameter_names() == names);
+}
+
 TEST_CASE(symbolic_shape_msgpack_roundtrip)
 {
     using migraphx::shape;

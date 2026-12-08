@@ -53,6 +53,10 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX `Tile` with symbolic shapes when its repeats are computed from the `Shape` of a dynamic input and every repeat has a fixed value (#5575).
 * Fixed parsing ONNX `GatherElements` with indices that have a dynamic shape, which failed with "lens() called on a dynamic shape" (#5576).
 
+### Optimized
+
+* Optimized `loop` (ONNX `Loop`) when its inputs and its body only depend on constants, such as a `Range` exported as a `Loop`: `inline_module` evaluates the loop at compile time and replaces its outputs with literals, so the loop no longer runs on every inference (#5680).
+
 ## MIGraphX 2.19 for ROCm 10.2.0
 
 ### Added

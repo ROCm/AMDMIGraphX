@@ -29,11 +29,11 @@
 #include <migraphx/argument.hpp>
 #include <migraphx/tensor_view.hpp>
 #include <migraphx/raw_data.hpp>
-#include <migraphx/make_shared_array.hpp>
 #include <migraphx/errors.hpp>
 #include <migraphx/config.hpp>
 
 #include <algorithm>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -62,7 +62,7 @@ struct literal : raw_data<literal>
     literal(U x) : m_shape(ShapeType)
     {
         static_assert(std::is_trivially_copyable<T>{}, "Literals can only be trivial types");
-        auto b                           = make_shared_array<char>(sizeof(T));
+        auto b                           = allocate(sizeof(T));
         *(reinterpret_cast<T*>(b.get())) = x;
         buffer                           = std::move(b);
     }
@@ -93,7 +93,7 @@ struct literal : raw_data<literal>
     {
         literal result;
         result.m_shape = s;
-        result.buffer  = make_shared_array<char>(x, x + s.bytes());
+        result.buffer  = copy_buffer(x, x + s.bytes());
         return result;
     }
 
@@ -109,7 +109,7 @@ struct literal : raw_data<literal>
         result.m_shape = s;
         if(s.standard())
         {
-            result.buffer = make_shared_array<char>(x, x + nbytes);
+            result.buffer = copy_buffer(x, x + nbytes);
             return result;
         }
         // x may not be aligned for the element type, so copy it into typed storage first
@@ -147,11 +147,7 @@ struct literal : raw_data<literal>
     std::vector<literal> get_sub_objects() const { return {}; }
 
     /// Convert the data to an argument
-    argument get_argument() const
-    {
-        auto b = make_shared_array<char>(buffer.get(), buffer.get() + m_shape.bytes());
-        return {m_shape, [b]() { return b.get(); }};
-    }
+    MIGRAPHX_EXPORT argument get_argument() const;
 
     /// An argument aliasing the data without copying it. The data may be a read-only mapping, so
     /// the argument must only be read.
@@ -162,6 +158,20 @@ struct literal : raw_data<literal>
     shape m_shape;
     std::shared_ptr<const external_data_source> m_source = nullptr;
 
+    // Buffers and the closures owning them are created out of line so their control blocks are
+    // migraphx code: a literal can outlive the library that built it.
+    MIGRAPHX_EXPORT static std::shared_ptr<char> allocate(std::size_t bytes);
+
+    template <class Iterator>
+    static std::shared_ptr<char> copy_buffer(Iterator start, Iterator last)
+    {
+        static_assert(sizeof(typename std::iterator_traits<Iterator>::value_type) == 1,
+                      "copy_buffer copies bytes");
+        auto b = allocate(std::distance(start, last));
+        std::copy(start, last, b.get());
+        return b;
+    }
+
     // Keeps the same data ordering as the given container. Fewer values than the shape's
     // elements fills only the leading elements; the rest remain zero.
     template <class Iterator>
@@ -171,7 +181,7 @@ struct literal : raw_data<literal>
             MIGRAPHX_THROW("literal: number of values " +
                            std::to_string(std::distance(start, end)) + " exceeds shape elements " +
                            std::to_string(m_shape.elements()));
-        auto b = make_shared_array<char>(m_shape.bytes());
+        auto b = allocate(m_shape.bytes());
         m_shape.visit_type([&](auto as) {
             auto output = make_view(m_shape, as.from(b.get()));
             std::copy(start, end, output.begin());

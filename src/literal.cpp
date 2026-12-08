@@ -23,6 +23,7 @@
  */
 #include <migraphx/literal.hpp>
 #include <migraphx/external_data.hpp>
+#include <migraphx/make_shared_array.hpp>
 #include <migraphx/mapped_file.hpp>
 #include <migraphx/stringutils.hpp>
 
@@ -51,11 +52,18 @@ literal::from_mapped_file(const shape& s, std::shared_ptr<mapped_file> file, ext
     if(ext.offset % s.type_size() == 0)
         result.buffer = std::shared_ptr<const char>(file, start);
     else
-        result.buffer = make_shared_array<char>(start, start + ext.size);
+        result.buffer = copy_buffer(start, start + ext.size);
     result.m_source = std::make_shared<external_data_source>(
         external_data_source{std::move(ext), std::move(file)});
     return result;
 }
+
+std::shared_ptr<char> literal::allocate(std::size_t bytes)
+{
+    return make_shared_array<char>(bytes);
+}
+
+argument literal::get_argument() const { return share_argument().copy(); }
 
 const external_data* literal::get_external_data() const
 {

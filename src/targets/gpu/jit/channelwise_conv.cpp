@@ -335,23 +335,39 @@ struct channelwise_conv_solutions
 
     void add_channels_last()
     {
+        // Every candidate is a separate hiprtc compile. On wave64 (gfx9, measured on gfx950 with
+        // yolov10n) these three shapes stay within 3% of the best of the full grid on average
+        // and the rest only adds compile time.
+        const bool wave64                              = wave == 64;
+        std::vector<std::array<std::size_t, 3>> shapes = {{4, 16, 2}, {4, 16, 4}, {2, 32, 2}};
+        if(not wave64)
+        {
+            shapes.clear();
+            for(std::size_t tile_h : {2, 4, 8, 16})
+            {
+                for(std::size_t tile_w : {16, 32, 64})
+                {
+                    for(std::size_t opt : {2, 4, 8, 16})
+                        shapes.push_back({tile_h, tile_w, opt});
+                }
+            }
+        }
         // Lanes run over channels first, so blocks need fewer spatial lanes and
         // more outputs per lane to amortize the per-lane setup
         auto tile_cs = problem.default_channel_tiles();
         for(auto tile_c : tile_cs)
         {
             auto lanes = tile_c / problem.default_channel_vector(tile_c);
-            for(auto tile_h : {2, 4, 8, 16})
+            for(auto [tile_h, tile_w, opt] : shapes)
             {
-                for(auto tile_w : {16, 32, 64})
-                {
-                    if(tile_h * tile_w * lanes < 128)
-                        continue;
-                    for(auto opt : {2, 4, 8, 16})
-                        add(tile_h, tile_w, opt, tile_c, 1);
-                }
+                if(tile_h * tile_w * lanes < 128)
+                    continue;
+                add(tile_h, tile_w, opt, tile_c, 1);
             }
         }
+        // On wave64 the extra tiles below only won for filters wider than 3 (7x7)
+        if(wave64 and problem.row_taps() <= 3)
+            return;
         // Strided single-channel tiles still win when the data stays in cache and the
         // filter is large enough for per-lane weights to dominate
         add(8, 32, 1, 1, 1);

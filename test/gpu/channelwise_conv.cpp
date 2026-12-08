@@ -652,11 +652,17 @@ TEST_CASE(channelwise_conv_stride_tuning)
     migraphx::gpu::context ctx;
     auto tc = migraphx::gpu::get_tuning_config(ctx, ins, op, false);
     EXPECT(tc.has_value());
-    EXPECT(tc->solutions.size() > 4);
+    // wave64 tunes a short list of shapes, and on devices with a large shared memory the default
+    // channel tile does not shrink
+    const bool wave64 = ctx.get_current_device().get_wavefront_size() == 64;
+    EXPECT(tc->solutions.size() > (wave64 ? 2 : 4));
     EXPECT(unique_solutions(tc->solutions));
-    EXPECT(std::any_of(tc->solutions.begin(), tc->solutions.end(), [](const migraphx::value& s) {
-        return s.at("tile_c").to<std::size_t>() <= 16 and s.at("tile_w").to<std::size_t>() >= 32;
-    }));
+    if(not wave64)
+        EXPECT(
+            std::any_of(tc->solutions.begin(), tc->solutions.end(), [](const migraphx::value& s) {
+                return s.at("tile_c").to<std::size_t>() <= 16 and
+                       s.at("tile_w").to<std::size_t>() >= 32;
+            }));
 }
 
 // A stride-1 channels-last float problem keeps the 32-channel lane tiles whose own halo
@@ -683,10 +689,36 @@ TEST_CASE(channelwise_conv_float_tuning_keeps_largest_channel_tile)
     EXPECT(unique_solutions(tc->solutions));
     EXPECT(has_solution(
         tc->solutions,
-        {{"tile_h", 2}, {"tile_w", 16}, {"noutputs", 4}, {"tile_c", 32}, {"nrows", 1}}));
-    EXPECT(has_solution(
-        tc->solutions,
         {{"tile_h", 4}, {"tile_w", 16}, {"noutputs", 4}, {"tile_c", 32}, {"nrows", 1}}));
+    if(ctx.get_current_device().get_wavefront_size() != 64)
+        EXPECT(has_solution(
+            tc->solutions,
+            {{"tile_h", 2}, {"tile_w", 16}, {"noutputs", 4}, {"tile_c", 32}, {"nrows", 1}}));
+}
+
+// On wave64 a 3x3 channels-last problem only tunes the few shapes that won on gfx950
+TEST_CASE(channelwise_conv_wave64_tuning_is_short)
+{
+    std::vector<int64_t> perm = {0, 2, 3, 1};
+    auto x_shape =
+        migraphx::shape::from_permutation(migraphx::shape::half_type, {1, 96, 257, 257}, perm);
+    auto w_shape =
+        migraphx::shape::from_permutation(migraphx::shape::half_type, {96, 1, 3, 3}, perm);
+    conv_attrs attrs{{1, 1, 1, 1}};
+    auto out_shape = conv_output(x_shape, w_shape, attrs);
+    auto op        = migraphx::make_op("gpu::channelwise_conv", attrs.to_value());
+    migraphx::program p;
+    auto* mm   = p.get_main_module();
+    auto x     = mm->add_parameter("x", x_shape);
+    auto w     = mm->add_parameter("w", w_shape);
+    auto alloc = mm->add_parameter("output", out_shape);
+    auto ins   = mm->add_instruction(make_precompile_op(op), x, w, alloc);
+    migraphx::gpu::context ctx;
+    auto tc = migraphx::gpu::get_tuning_config(ctx, ins, op, false);
+    EXPECT(tc.has_value());
+    EXPECT(not tc->solutions.empty());
+    if(ctx.get_current_device().get_wavefront_size() == 64)
+        EXPECT(tc->solutions.size() <= 6);
 }
 
 // Dilation and padding of 16 keep the shapes of dilation and padding of 1 but grow the

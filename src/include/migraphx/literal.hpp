@@ -29,11 +29,11 @@
 #include <migraphx/argument.hpp>
 #include <migraphx/tensor_view.hpp>
 #include <migraphx/raw_data.hpp>
-#include <migraphx/make_shared_array.hpp>
 #include <migraphx/errors.hpp>
 #include <migraphx/config.hpp>
 
 #include <algorithm>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -158,13 +158,15 @@ struct literal : raw_data<literal>
     shape m_shape;
     std::shared_ptr<const external_data_source> m_source = nullptr;
 
-    // Out of line so the buffer's deleter lives in migraphx and not in whichever library built
-    // the literal: a literal can outlive that library, e.g. migraphx_onnx after FreeLibrary.
+    // Buffers and the closures owning them are created out of line so their control blocks are
+    // migraphx code: a literal can outlive the library that built it.
     MIGRAPHX_EXPORT static std::shared_ptr<char> allocate(std::size_t bytes);
 
     template <class Iterator>
     static std::shared_ptr<char> copy_buffer(Iterator start, Iterator last)
     {
+        static_assert(sizeof(typename std::iterator_traits<Iterator>::value_type) == 1,
+                      "copy_buffer copies bytes");
         auto b = allocate(std::distance(start, last));
         std::copy(start, last, b.get());
         return b;

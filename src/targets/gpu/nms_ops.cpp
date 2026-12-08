@@ -34,7 +34,8 @@ namespace gpu {
 
 // Sort boxes per (batch, class) into per-class sorted_scores / sorted_boxes /
 // sorted_indices tensors.
-// inputs = {boxes, scores}
+// inputs = {boxes, scores} or {boxes, scores, score_threshold}. Without the
+// score threshold all the boxes are sorted.
 struct nms_sort
 {
     bool center_point_box = false;
@@ -49,7 +50,7 @@ struct nms_sort
 
     shape compute_shape(const std::vector<shape>& inputs) const
     {
-        check_shapes{inputs, *this}.has(2);
+        check_shapes{inputs, *this}.has(2, 3);
         const auto& boxes_s  = inputs.at(0);
         const auto& scores_s = inputs.at(1);
         if(boxes_s.lens().size() != 3 or scores_s.lens().size() != 3)

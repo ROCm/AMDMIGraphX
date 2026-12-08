@@ -56,6 +56,7 @@ Full documentation for MIGraphX is available at
 ### Optimized
 
 * Optimized `NonMaxSuppression` on the GPU: the filter kernel compares each box only with the boxes that are selected before it, 32 selected boxes at a time, instead of first comparing every pair of boxes (#5684).
+* Optimized the `NonMaxSuppression` sort kernel on the GPU: with a score threshold it only sorts the boxes that reach the threshold, and the sort of several classes or batches of more than 1024 boxes is faster (#5686).
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

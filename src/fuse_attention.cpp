@@ -1698,26 +1698,6 @@ instruction_ref view_source(instruction_ref ins)
     return it == path.end() ? path.back() : *it;
 }
 
-// A multibroadcast on the view path above ins that adds elements, ie a head repeat
-// of a grouped-query cache. The path is followed out of the group through the
-// group input of the parameter it ends at.
-bool repeats_heads(instruction_ref group, instruction_ref ins)
-{
-    auto grows = [](instruction_ref x) {
-        return x->name() == "multibroadcast" and
-               x->inputs().front()->get_shape().elements() < x->get_shape().elements();
-    };
-    auto input_path = get_input_path(ins);
-    const std::vector<instruction_ref> path(input_path.begin(), input_path.end());
-    if(std::any_of(path.begin(), path.end(), grows))
-        return true;
-    const auto source = path.back();
-    if(source->name() != "@param")
-        return false;
-    auto outer = get_input_path(group_input_of(group, source));
-    return std::any_of(outer.begin(), outer.end(), grows);
-}
-
 // The group input holding the past length: the parameter that the key positions
 // are compared against in the kv-cache mask, greater(range, past). Fails unless
 // every such comparison reads the same parameter.
@@ -1793,7 +1773,11 @@ struct find_kv_cache_flash_decoding
             {
                 auto n = std::to_string(i);
                 n.insert(0, digits - n.size(), '0');
-                params.push_back(branch->add_parameter("x" + n, inputs[i]->get_shape()));
+                // later passes can change an input's strides (eg fusing the
+                // pointwise ops that make Q), so the branches take standard inputs
+                // and gpu lowering copies any input that isn't standard by then
+                params.push_back(
+                    branch->add_parameter("x" + n, inputs[i]->get_shape().as_standard()));
             }
             return std::make_pair(branch, params);
         };
@@ -1821,8 +1805,13 @@ struct find_kv_cache_flash_decoding
 
         std::vector<instruction_ref> args{index->second};
         args.insert(args.end(), inputs.begin(), inputs.end());
-        auto select = mm.insert_instruction(
-            attn_group_ins, make_op("select_module_index"), args, {unsplit_mod, split_mod});
+        // exact_inputs = false: until gpu lowering the inputs only have to match the
+        // branch params in type and lens, since their strides can still change
+        auto select =
+            mm.insert_instruction(attn_group_ins,
+                                  make_op("select_module_index", {{"exact_inputs", false}}),
+                                  args,
+                                  {unsplit_mod, split_mod});
         mm.replace_instruction(attn_group_ins, make_op("get_tuple_elem", {{"index", 0}}), {select});
     }
 
@@ -1841,10 +1830,6 @@ struct find_kv_cache_flash_decoding
         // The query split is applied to the copied query. A query that is also the key
         // or the value would split that shared instruction.
         if(operands->q == operands->k or operands->q == operands->v)
-            return;
-        // A grouped-query cache splits into a layout rocMLIR does not detect as
-        // split-kv attention, and the result is wrong, so it stays unsplit
-        if(repeats_heads(attn_group_ins, operands->k) or repeats_heads(attn_group_ins, operands->v))
             return;
 
         const auto actual_groups = config.num_groups(operands->sequence_length);

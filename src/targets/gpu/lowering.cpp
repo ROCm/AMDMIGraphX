@@ -43,6 +43,7 @@
 #include <migraphx/op/dot.hpp>
 #include <migraphx/op/if_op.hpp>
 #include <migraphx/op/quant_dot.hpp>
+#include <migraphx/op/select_module_index.hpp>
 
 #include <migraphx/gpu/context.hpp>
 #include <migraphx/gpu/lowering.hpp>
@@ -700,10 +701,35 @@ struct miopen_apply
                 loaded != index_outputs.end()
                     ? *loaded
                     : mod->insert_instruction(ins, make_op("hip::load_scalar"), inputs.front());
+            // the submodules read their parameters' layout, so copy any input that
+            // only matches in type and lens (params are standard). Then set
+            // exact_inputs, otherwise eliminate_contiguous could remove a copy the
+            // submodules need.
+            auto op = any_cast<op::select_module_index>(ins->get_operator());
+            if(not op.exact_inputs)
+            {
+                const auto& mods        = ins->module_inputs();
+                const auto param_names  = op.get_input_parameter_names(mods.front());
+                const auto param_shapes = mods.front()->get_parameter_shapes();
+                for(std::size_t i = 0; i < param_names.size(); ++i)
+                {
+                    auto& input    = inputs.at(i + 1);
+                    const auto& ps = param_shapes.at(param_names[i]);
+                    if(input->get_shape() == ps)
+                        continue;
+                    if(not ps.standard())
+                        MIGRAPHX_THROW("select_module_index: parameter " + param_names[i] +
+                                       " is not standard, so input " +
+                                       to_string(input->get_shape()) + " cannot be copied to it");
+                    input = mod->insert_instruction(
+                        ins, make_op("gpu::contiguous"), input, insert_allocation(ins, ps));
+                }
+                op.exact_inputs = true;
+            }
             auto s      = ins->get_shape();
             auto output = insert_allocation(ins, s);
             inputs.push_back(output);
-            return mod->replace_instruction(ins, ins->get_operator(), inputs, ins->module_inputs());
+            return mod->replace_instruction(ins, op, inputs, ins->module_inputs());
         });
     }
 

@@ -999,9 +999,9 @@ TEST_CASE(kv_flash_decoding_unsupported_seqlens_broadcast)
     EXPECT(not has_kv_flash_decoding);
 }
 
-// Head size equals the cache length, so the sequence axis is not unique and the
-// head-repeat view cannot be rebuilt. The cache is also grouped-query, which is never
-// split, so the attention is left as it is.
+// Head size == cache length, so the sequence axis can't be found by size alone. The
+// split rebuilds the views from the cache parameter instead, so it still finds the
+// sequence axis and splits the grouped-query cache into 2 chunks of 2.
 TEST_CASE(kv_flash_decoding_ambiguous_cache_axis)
 {
     migraphx::shape s_half{migraphx::shape::half_type, {1}};
@@ -1081,16 +1081,22 @@ TEST_CASE(kv_flash_decoding_ambiguous_cache_axis)
             mm->add_instruction(migraphx::make_op("reshape", {{"dims", {1, 1, 16}}}), tsp_out);
         mm->add_return({rsp_out, cpp_k, cpp_v});
     }
-    migraphx::program p2 = p;
     run_pass(p,
              {.attn_enabled              = true,
               .flash_decoding_enabled    = true,
               .flash_decoding_num_splits = 2,
               .flash_decoding_threshold  = 1});
 
-    run_pass(p2, {.attn_enabled = true});
-
-    EXPECT(p.sort() == p2.sort());
+    const auto* mod  = p.get_main_module();
+    const auto group = std::find_if(mod->begin(), mod->end(), [](const auto& ins) {
+        return ins.name() == "group" and not ins.module_inputs().empty() and
+               ins.module_inputs().front()->name().find("flash_decoding") != std::string::npos;
+    });
+    EXPECT(group != mod->end());
+    if(group == mod->end())
+        return;
+    EXPECT(group->get_shape().sub_shapes().front().lens() ==
+           std::vector<std::size_t>{1, 4, 2, 1, 4});
 }
 
 TEST_CASE(gemm_multi_use_pw_softmax_gemm)
@@ -5139,8 +5145,8 @@ TEST_CASE(kv_cache_attention_packed_gqa)
     EXPECT(p1.sort() == p2.sort());
 }
 
-// Grouped-head cache. rocMLIR does not detect the split of a head-repeated cache as
-// split-kv attention and the result is wrong, so even a forced split leaves it unsplit.
+// GQA cache (4 q heads, 2 kv heads). The cache is split along the sequence and each
+// chunk keeps the kv head repeat, so rocMLIR sees GQA + split-kv.
 TEST_CASE(kv_flash_decoding_packed_gqa)
 {
     migraphx::shape s_half{migraphx::shape::half_type, {1}};
@@ -5220,11 +5226,129 @@ TEST_CASE(kv_flash_decoding_packed_gqa)
             mm->add_instruction(migraphx::make_op("reshape", {{"dims", {1, 1, 16}}}), tsp_out);
         mm->add_return({rsp_out, cpp_k, cpp_v});
     }
-    migraphx::program p2 = p1;
     run_pass(
         p1, {.attn_enabled = true, .flash_decoding_enabled = true, .flash_decoding_num_splits = 2});
-    run_pass(p2, {.attn_enabled = true});
 
+    migraphx::program p2;
+    {
+        auto* mm   = p2.get_main_module();
+        auto sl    = mm->add_parameter("sl", s_sl);
+        auto rope  = mm->add_parameter("rope", s_rope);
+        auto slc_k = mm->add_instruction(
+            migraphx::make_op("slice", {{"axes", {1}}, {"starts", {4}}, {"ends", {6}}}), rope);
+        auto past_k = mm->add_parameter("past_k", s_cache);
+        auto cpp_k  = mm->add_instruction(
+            migraphx::make_op("concat_past_present", {{"kv_num_heads", 2}}), slc_k, sl, past_k);
+        auto cur_v  = mm->add_parameter("cur_v", s_cur_v);
+        auto past_v = mm->add_parameter("past_v", s_cache);
+        auto cpp_v  = mm->add_instruction(
+            migraphx::make_op("concat_past_present", {{"kv_num_heads", 2}}), cur_v, sl, past_v);
+        auto group = add_group(
+            p2,
+            "main:attn0_kv_flash_decoding",
+            "kv_cache_attention",
+            {rope, cpp_v, cpp_k, sl},
+            [=](auto* gm, const auto& inputs) {
+                auto ninf = gm->add_literal(
+                    migraphx::literal{s_half, {-std::numeric_limits<float>::infinity()}});
+                auto scale = gm->add_literal(migraphx::literal{s_half, {0.5}});
+                auto range = gm->add_literal(migraphx::literal{s_range, {0, 1, 2, 3, 4, 5, 6, 7}});
+                // K and V: split the sequence into 2 chunks, then repeat each kv head 2x
+                // like the unsplit graph: [1, 2, 8, 4] -> [1, 2, 1, 2, 4, 4] -> [1, 4, 2, 4, 4]
+                auto k_split = gm->add_instruction(
+                    migraphx::make_op("reshape", {{"dims", {1, 2, 1, 2, 4, 4}}}), inputs.at(2));
+                auto k_tsp = gm->add_instruction(
+                    migraphx::make_op("transpose", {{"permutation", {0, 1, 2, 3, 5, 4}}}), k_split);
+                auto k_bc = gm->add_instruction(
+                    migraphx::make_op("multibroadcast", {{"out_lens", {1, 2, 2, 2, 4, 4}}}), k_tsp);
+                auto k = gm->add_instruction(
+                    migraphx::make_op("reshape", {{"dims", {1, 4, 2, 4, 4}}}), k_bc);
+                auto v_split = gm->add_instruction(
+                    migraphx::make_op("reshape", {{"dims", {1, 2, 1, 2, 4, 4}}}), inputs.at(1));
+                auto v_bc = gm->add_instruction(
+                    migraphx::make_op("multibroadcast", {{"out_lens", {1, 2, 2, 2, 4, 4}}}),
+                    v_split);
+                auto v = gm->add_instruction(
+                    migraphx::make_op("reshape", {{"dims", {1, 4, 2, 4, 4}}}), v_bc);
+                auto q = gm->add_instruction(
+                    migraphx::make_op("slice", {{"axes", {1}}, {"starts", {0}}, {"ends", {4}}}),
+                    inputs.at(0));
+                auto q_unsq =
+                    gm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), q);
+                auto q_bc = gm->add_instruction(
+                    migraphx::make_op("multibroadcast", {{"out_lens", {1, 4, 2, 1, 4}}}), q_unsq);
+                auto gemm1   = gm->add_instruction(migraphx::make_op("dot"), q_bc, k);
+                auto bc_ninf = gm->add_instruction(
+                    migraphx::make_op("multibroadcast", {{"out_lens", {1, 4, 2, 1, 4}}}), ninf);
+                auto bc_scale = gm->add_instruction(
+                    migraphx::make_op("multibroadcast", {{"out_lens", {1, 4, 2, 1, 4}}}), scale);
+                auto cvt_scores = gm->add_instruction(
+                    migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}),
+                    gemm1);
+                auto cvt_scale = gm->add_instruction(
+                    migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}),
+                    bc_scale);
+                auto scaled = gm->add_instruction(migraphx::make_op("mul"), cvt_scores, cvt_scale);
+                auto bc_sl  = gm->add_instruction(
+                    migraphx::make_op("multibroadcast", {{"out_lens", {8}}}), inputs.at(3));
+                auto grtr     = gm->add_instruction(migraphx::make_op("greater"), range, bc_sl);
+                auto cvt_grtr = gm->add_instruction(
+                    migraphx::make_op("convert", {{"target_type", migraphx::shape::bool_type}}),
+                    grtr);
+                auto mask_split =
+                    gm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 4}}}), cvt_grtr);
+                auto mask_unsq = gm->add_instruction(
+                    migraphx::make_op("unsqueeze", {{"axes", {1}}}), mask_split);
+                auto bc_grtr = gm->add_instruction(
+                    migraphx::make_op("multibroadcast", {{"out_lens", {1, 4, 2, 1, 4}}}),
+                    mask_unsq);
+                auto cvt_ninf = gm->add_instruction(
+                    migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}),
+                    bc_ninf);
+                auto where =
+                    gm->add_instruction(migraphx::make_op("where"), bc_grtr, cvt_ninf, scaled);
+                auto rmax =
+                    gm->add_instruction(migraphx::make_op("reduce_max", {{"axes", {4}}}), where);
+                auto bc_rm = gm->add_instruction(
+                    migraphx::make_op("multibroadcast", {{"out_lens", {1, 4, 2, 1, 4}}}), rmax);
+                auto sub = gm->add_instruction(migraphx::make_op("sub"), where, bc_rm);
+                auto exp = gm->add_instruction(migraphx::make_op("exp"), sub);
+                auto rsum =
+                    gm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {4}}}), exp);
+                auto bc_rs = gm->add_instruction(
+                    migraphx::make_op("multibroadcast", {{"out_lens", {1, 4, 2, 1, 4}}}), rsum);
+                auto div    = gm->add_instruction(migraphx::make_op("div"), exp, bc_rs);
+                auto cvt_sm = gm->add_instruction(
+                    migraphx::make_op("convert", {{"target_type", migraphx::shape::half_type}}),
+                    div);
+                auto gemm2 = gm->add_instruction(migraphx::make_op("dot"), cvt_sm, v);
+                auto log   = gm->add_instruction(migraphx::make_op("log"), rsum);
+                auto lse   = gm->add_instruction(migraphx::make_op("add"), rmax, log);
+                return std::vector<migraphx::instruction_ref>{gemm2, lse};
+            });
+        auto o_prime =
+            mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), group);
+        auto lse = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), group);
+        auto k2_max    = mm->add_instruction(migraphx::make_op("reduce_max", {{"axes", {2}}}), lse);
+        auto k2_max_bc = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 4, 2, 1, 1}}}), k2_max);
+        auto k2_sub    = mm->add_instruction(migraphx::make_op("sub"), lse, k2_max_bc);
+        auto k2_exp    = mm->add_instruction(migraphx::make_op("exp"), k2_sub);
+        auto k2_exp_bc = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 4, 2, 1, 4}}}), k2_exp);
+        auto k2_cvt = mm->add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::half_type}}), k2_exp_bc);
+        auto k2_mul = mm->add_instruction(migraphx::make_op("mul"), o_prime, k2_cvt);
+        auto k2_num = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {2}}}), k2_mul);
+        auto k2_den = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {2}}}), k2_cvt);
+        auto k2_div = mm->add_instruction(migraphx::make_op("div"), k2_num, k2_den);
+        auto squeezed = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {2}}}), k2_div);
+        auto tsp_out  = mm->add_instruction(
+            migraphx::make_op("transpose", {{"permutation", {0, 2, 1, 3}}}), squeezed);
+        auto rsp_out =
+            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {1, 1, 16}}}), tsp_out);
+        mm->add_return({rsp_out, cpp_k, cpp_v});
+    }
     EXPECT(p1.sort() == p2.sort());
 }
 

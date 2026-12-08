@@ -44,14 +44,20 @@ namespace op {
 /// submodule for index 4 and the second for index 8; any other index throws.
 /// When index_map is empty, the index is the submodule's position, so index 0
 /// runs the first submodule.
+///
+/// exact_inputs: each data input has to have exactly its submodule parameter's shape.
+/// When false, only type and lens have to match (same as group), so passes can still
+/// change an input's strides. The submodules are compiled for their parameter layout
+/// though, so lowering has to make the inputs match and then set exact_inputs.
 struct select_module_index
 {
     std::vector<std::size_t> index_map;
+    bool exact_inputs = true;
 
     template <class Self, class F>
     static auto reflect(Self& self, F f)
     {
-        return pack(f(self.index_map, "index_map"));
+        return pack(f(self.index_map, "index_map"), f(self.exact_inputs, "exact_inputs"));
     }
 
     std::string name() const { return "select_module_index"; }
@@ -114,12 +120,16 @@ struct select_module_index
         auto mismatched = std::find_if(mods.begin(), mods.end(), [&](module_ref mod) {
             auto names        = get_input_parameter_names(mod);
             auto param_shapes = mod->get_parameter_shapes();
-            return not std::equal(
-                names.begin(),
-                names.end(),
-                data_shapes.begin(),
-                data_shapes.end(),
-                [&](const auto& name, const auto& s) { return param_shapes.at(name) == s; });
+            return not std::equal(names.begin(),
+                                  names.end(),
+                                  data_shapes.begin(),
+                                  data_shapes.end(),
+                                  [&](const auto& name, const auto& s) {
+                                      const auto& ps = param_shapes.at(name);
+                                      if(exact_inputs)
+                                          return ps == s;
+                                      return ps.type() == s.type() and ps.lens() == s.lens();
+                                  });
         });
         if(mismatched != mods.end())
         {

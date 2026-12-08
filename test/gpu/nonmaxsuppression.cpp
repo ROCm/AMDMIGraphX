@@ -1464,7 +1464,102 @@ TEST_CASE(nms_mask_word_boundary_test)
     EXPECT(num_selected == 1);
 }
 
-TEST_CASE(nms_large_iou_mask_uses_gpu_bitmask)
+// Every second box is a copy of the box before it, so there are selected and removed boxes
+// in each 32-box word of the removed bits and on both sides of the word boundaries.
+TEST_CASE(nms_alternating_word_boundary_test)
+{
+    const std::size_t num_boxes = 70;
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape boxes_s{migraphx::shape::float_type, {1, num_boxes, 4}};
+    migraphx::shape scores_s{migraphx::shape::float_type, {1, 1, num_boxes}};
+
+    auto boxes_p         = mm->add_parameter("boxes", boxes_s);
+    auto scores_p        = mm->add_parameter("scores", scores_s);
+    auto max_out_l       = mm->add_literal(int64_t{70});
+    auto iou_threshold   = mm->add_literal(0.5f);
+    auto score_threshold = mm->add_literal(0.0f);
+    auto nms             = mm->add_instruction(migraphx::make_op("nonmaxsuppression"),
+                                               boxes_p,
+                                               scores_p,
+                                               max_out_l,
+                                               iou_threshold,
+                                               score_threshold);
+    add_nms_return(mm, nms);
+
+    std::vector<float> boxes_vec(num_boxes * 4, 0.0f);
+    std::vector<float> scores_vec(num_boxes);
+    std::vector<int64_t> gold(num_boxes / 2 * 3, 0);
+    for(std::size_t i = 0; i < num_boxes; ++i)
+    {
+        // [y1, x1, y2, x2]: unit boxes that are 2 apart
+        const auto x1        = static_cast<float>(2 * (i / 2));
+        boxes_vec[i * 4 + 1] = x1;
+        boxes_vec[i * 4 + 2] = 1.0f;
+        boxes_vec[i * 4 + 3] = x1 + 1.0f;
+        scores_vec[i]        = 1.0f - 0.01f * static_cast<float>(i);
+        if(i % 2 == 0)
+            gold[i / 2 * 3 + 2] = static_cast<int64_t>(i);
+    }
+    migraphx::parameter_map host_params;
+    host_params["boxes"]  = migraphx::argument(boxes_s, boxes_vec.data());
+    host_params["scores"] = migraphx::argument(scores_s, scores_vec.data());
+
+    auto [indices, num_selected] = run_gpu_nms(std::move(p), host_params);
+    indices.resize(static_cast<std::size_t>(num_selected) * 3);
+    EXPECT(indices == gold);
+    EXPECT(num_selected == 35);
+}
+
+// Each box overlaps only the boxes next to it, so a box is removed by the selected box right
+// before it. The limit on the number of selected boxes is reached between two word boundaries.
+TEST_CASE(nms_chain_overlap_max_output_test)
+{
+    const std::size_t num_boxes  = 100;
+    const std::size_t max_output = 40;
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape boxes_s{migraphx::shape::float_type, {1, num_boxes, 4}};
+    migraphx::shape scores_s{migraphx::shape::float_type, {1, 1, num_boxes}};
+
+    auto boxes_p         = mm->add_parameter("boxes", boxes_s);
+    auto scores_p        = mm->add_parameter("scores", scores_s);
+    auto max_out_l       = mm->add_literal(int64_t{40});
+    auto iou_threshold   = mm->add_literal(0.5f);
+    auto score_threshold = mm->add_literal(0.0f);
+    auto nms             = mm->add_instruction(migraphx::make_op("nonmaxsuppression"),
+                                               boxes_p,
+                                               scores_p,
+                                               max_out_l,
+                                               iou_threshold,
+                                               score_threshold);
+    add_nms_return(mm, nms);
+
+    std::vector<float> boxes_vec(num_boxes * 4, 0.0f);
+    std::vector<float> scores_vec(num_boxes);
+    std::vector<int64_t> gold(max_output * 3, 0);
+    for(std::size_t i = 0; i < num_boxes; ++i)
+    {
+        // [y1, x1, y2, x2]: unit boxes that are 0.3 apart
+        const auto x1        = 0.3f * static_cast<float>(i);
+        boxes_vec[i * 4 + 1] = x1;
+        boxes_vec[i * 4 + 2] = 1.0f;
+        boxes_vec[i * 4 + 3] = x1 + 1.0f;
+        scores_vec[i]        = 1.0f - 0.005f * static_cast<float>(i);
+        if(i % 2 == 0 and i / 2 < max_output)
+            gold[i / 2 * 3 + 2] = static_cast<int64_t>(i);
+    }
+    migraphx::parameter_map host_params;
+    host_params["boxes"]  = migraphx::argument(boxes_s, boxes_vec.data());
+    host_params["scores"] = migraphx::argument(scores_s, scores_vec.data());
+
+    auto [indices, num_selected] = run_gpu_nms(std::move(p), host_params);
+    indices.resize(static_cast<std::size_t>(num_selected) * 3);
+    EXPECT(indices == gold);
+    EXPECT(num_selected == 40);
+}
+
+TEST_CASE(nms_many_boxes_runs_on_gpu)
 {
     migraphx::program p;
     auto* mm       = p.get_main_module();
@@ -1492,28 +1587,54 @@ TEST_CASE(nms_large_iou_mask_uses_gpu_bitmask)
         return op.name() == "gpu::nms_filter";
     });
     EXPECT(filter != mm->end());
-    if(filter != mm->end())
-    {
-        EXPECT(filter->inputs().at(4)->get_shape() ==
-               migraphx::shape{migraphx::shape::uint32_type, {80, 7156490}});
-    }
     EXPECT(std::none_of(mm->begin(), mm->end(), [](const auto& ins) {
         return ins.name() == "hip::copy_from_gpu";
     }));
 }
 
-TEST_CASE(nms_unaddressable_bitmask_falls_back_to_host)
+TEST_CASE(nms_unaddressable_sorted_boxes_falls_back_to_host)
 {
     migraphx::program p;
     auto* mm     = p.get_main_module();
-    auto boxes   = mm->add_parameter("boxes", {migraphx::shape::float_type, {1, 8192, 4}});
-    auto scores  = mm->add_parameter("scores", {migraphx::shape::float_type, {1, 8192, 8192}});
+    auto boxes   = mm->add_parameter("boxes", {migraphx::shape::float_type, {1, 262144, 4}});
+    auto scores  = mm->add_parameter("scores", {migraphx::shape::float_type, {1, 8192, 262144}});
     auto nms     = mm->add_instruction(migraphx::make_op("nonmaxsuppression"), boxes, scores);
     auto indices = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), nms);
     auto count   = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), nms);
     mm->add_return({indices, count});
 
     auto ctx = migraphx::gpu::context{};
+    migraphx::run_passes(*mm,
+                         {migraphx::gpu::lowering{&ctx, false},
+                          migraphx::gpu::eliminate_device_copy{},
+                          migraphx::dead_code_elimination{}});
+
+    EXPECT(std::none_of(mm->begin(), mm->end(), [](const auto& ins) {
+        if(ins.name() != "gpu::precompile_op")
+            return false;
+        auto op = migraphx::from_value<migraphx::operation>(ins.get_operator().to_value().at("op"));
+        return op.name() == "gpu::nms_filter";
+    }));
+    EXPECT(std::any_of(mm->begin(), mm->end(), [](const auto& ins) {
+        return ins.name() == "hip::copy_from_gpu";
+    }));
+}
+
+// The filter kernel keeps one bit per box in the block shared memory
+TEST_CASE(nms_boxes_over_shared_memory_fall_back_to_host)
+{
+    auto ctx = migraphx::gpu::context{};
+    const std::size_t num_boxes =
+        ctx.get_current_device().get_max_shared_memory_per_block() * 8 + 1;
+    migraphx::program p;
+    auto* mm     = p.get_main_module();
+    auto boxes   = mm->add_parameter("boxes", {migraphx::shape::float_type, {1, num_boxes, 4}});
+    auto scores  = mm->add_parameter("scores", {migraphx::shape::float_type, {1, 1, num_boxes}});
+    auto nms     = mm->add_instruction(migraphx::make_op("nonmaxsuppression"), boxes, scores);
+    auto indices = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), nms);
+    auto count   = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), nms);
+    mm->add_return({indices, count});
+
     migraphx::run_passes(*mm,
                          {migraphx::gpu::lowering{&ctx, false},
                           migraphx::gpu::eliminate_device_copy{},

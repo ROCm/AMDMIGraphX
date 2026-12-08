@@ -53,6 +53,10 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX `Tile` with symbolic shapes when its repeats are computed from the `Shape` of a dynamic input and every repeat has a fixed value (#5575).
 * Fixed parsing ONNX `GatherElements` with indices that have a dynamic shape, which failed with "lens() called on a dynamic shape" (#5576).
 
+### Optimized
+
+* Optimized `NonMaxSuppression` on the GPU: the filter kernel compares each box only with the boxes that are selected before it, 32 selected boxes at a time, instead of first comparing every pair of boxes (#5684).
+
 ## MIGraphX 2.19 for ROCm 10.2.0
 
 ### Added

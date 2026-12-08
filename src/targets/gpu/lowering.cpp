@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <limits>
 
+#include <migraphx/bit.hpp>
 #include <migraphx/manage_ptr.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/literal.hpp>
@@ -489,13 +490,18 @@ struct miopen_apply
             if(num_boxes < 2 or num_bc == 0 or num_bc > 8192)
                 return lower_tuple_op_to_ref(ins);
 
-            constexpr std::size_t mask_bits = std::numeric_limits<std::uint32_t>::digits;
-            const auto col_blocks           = num_boxes / mask_bits + (num_boxes % mask_bits != 0);
+            // The filter kernel keeps one bit per box in the block shared memory, where 2 KB are
+            // left for its other data.
+            constexpr std::size_t filter_shared_bytes = 2048;
+            const auto max_shared_bytes =
+                get_context().get_current_device().get_max_shared_memory_per_block();
+            if(max_shared_bytes < filter_shared_bytes or
+               num_boxes > (max_shared_bytes - filter_shared_bytes) * 8)
+                return lower_tuple_op_to_ref(ins);
             constexpr auto max_kernel_elements = std::numeric_limits<std::uint32_t>::max();
-            // GPU tensor views use 32-bit element indices. Check the rectangular mask without
-            // overflowing the host-side size calculation.
-            if(num_boxes > max_kernel_elements / col_blocks or
-               num_bc > max_kernel_elements / (num_boxes * col_blocks))
+            // GPU tensor views use 32-bit element indices, and the sorted boxes are the largest
+            // view of the kernels.
+            if(num_bc > max_kernel_elements / (bit_ceil(num_boxes) * 4))
                 return lower_tuple_op_to_ref(ins);
             return lower_nms_to_gpu_pipeline(ins);
         });
@@ -540,13 +546,6 @@ struct miopen_apply
 
         bool center_point_box = ins->get_operator().to_value().at("center_point_box").to<bool>();
 
-        // Scratch mask; replace_allocate later turns it into hip::allocate.
-        constexpr std::size_t mask_bits = std::numeric_limits<std::uint32_t>::digits;
-        const auto col_blocks =
-            num_boxes / mask_bits + static_cast<std::size_t>(num_boxes % mask_bits != 0);
-        shape mask_shape{shape::uint32_type, {num_batches * num_classes, num_boxes * col_blocks}};
-        auto mask_alloc = insert_allocation(ins, mask_shape);
-
         auto sorted = mod->insert_instruction(
             ins,
             make_op("gpu::nms_sort", {{"center_point_box", center_point_box}}),
@@ -562,8 +561,7 @@ struct miopen_apply
                                               sorted,
                                               inputs[2],
                                               inputs[3],
-                                              inputs[4],
-                                              mask_alloc);
+                                              inputs[4]);
         filter      = insert_precompile_op(filter);
 
         auto raw_output =

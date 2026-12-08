@@ -57,6 +57,17 @@ literal::from_mapped_file(const shape& s, std::shared_ptr<mapped_file> file, ext
     return result;
 }
 
+std::shared_ptr<char> literal::allocate(std::size_t bytes)
+{
+    return make_shared_array<char>(bytes);
+}
+
+argument literal::get_argument() const
+{
+    auto b = copy_buffer(buffer.get(), buffer.get() + m_shape.bytes());
+    return {m_shape, [b]() { return b.get(); }};
+}
+
 const external_data* literal::get_external_data() const
 {
     return m_source == nullptr ? nullptr : &m_source->ref;

@@ -15431,36 +15431,15 @@ def randomuniformlike_type_error_test():
     return ([node], [input], [output])
 
 
-@onnx_test()
-def range_bounded_limit_test():
-    # The limit is a count of the elements of x above 0.5, only known at run time but at most 8
-    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
-    out = helper.make_tensor_value_info('y', TensorProto.INT64, ['M'])
-
-    half = helper.make_tensor('half', TensorProto.FLOAT, [], [0.5])
-    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
-    start = helper.make_tensor('start', TensorProto.INT64, [], [0])
-    delta = helper.make_tensor('delta', TensorProto.INT64, [], [1])
-
-    nodes = [
-        helper.make_node('Greater', ['x', 'half'], ['above']),
-        helper.make_node('Cast', ['above'], ['above_int'],
-                         to=TensorProto.INT64),
-        helper.make_node('ReduceSum', ['above_int', 'axes'], ['count'],
-                         keepdims=0),
-        helper.make_node('Range', ['start', 'count', 'delta'], ['y']),
-    ]
-
-    return (nodes, [x], [out], [half, axes, start, delta])
-
-
 def range_bounded_limit_graph(limit_nodes,
                               start_type=TensorProto.INT64,
                               start_value=0,
                               inputs=None,
                               inits=None,
-                              delta_value=1):
-    # count is the number of elements of x above 0.5, at most 8; limit_nodes compute the limit
+                              delta_value=1,
+                              limit_name='limit'):
+    # count is the number of elements of x above 0.5, at most 8; limit_nodes compute the limit,
+    # which is the input of Range named limit_name
     x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
     out = helper.make_tensor_value_info('y', start_type, ['M'])
 
@@ -15476,7 +15455,7 @@ def range_bounded_limit_graph(limit_nodes,
         helper.make_node('ReduceSum', ['above_int', 'axes'], ['count'],
                          keepdims=0),
     ] + limit_nodes + [
-        helper.make_node('Range', ['start', 'limit', 'delta'], ['y'])
+        helper.make_node('Range', ['start', limit_name, 'delta'], ['y'])
     ]
 
     return (nodes, [x] + (inputs or []), [out],
@@ -15484,10 +15463,25 @@ def range_bounded_limit_graph(limit_nodes,
 
 
 @onnx_test()
+def range_bounded_limit_test():
+    # The limit is the count, only known at run time but at most 8
+    return range_bounded_limit_graph([], limit_name='count')
+
+
+@onnx_test()
 def range_bounded_limit_start_above_test():
     # The start is above every value the limit can take, so the range is empty
     return range_bounded_limit_graph(
         [helper.make_node('Identity', ['count'], ['limit'])], start_value=10)
+
+
+@onnx_test()
+def range_bounded_limit_start_far_above_test():
+    # The limit minus a start of 1e30 is below the smallest int64, so the range is empty
+    return range_bounded_limit_graph(
+        [helper.make_node('Cast', ['count'], ['limit'], to=TensorProto.FLOAT)],
+        start_type=TensorProto.FLOAT,
+        start_value=1e30)
 
 
 @onnx_test()

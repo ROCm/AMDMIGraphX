@@ -38,7 +38,5 @@ TEST_CASE(range_bounded_limit_verify_test)
 
     auto result = p.eval(pp).back();
     EXPECT(result.get_shape().lens() == std::vector<std::size_t>{4});
-    std::vector<int64_t> result_vector;
-    result.visit([&](auto output) { result_vector.assign(output.begin(), output.end()); });
-    EXPECT(result_vector == std::vector<int64_t>{0, 1, 2, 3});
+    EXPECT(result.to_vector<int64_t>() == std::vector<int64_t>{0, 1, 2, 3});
 }

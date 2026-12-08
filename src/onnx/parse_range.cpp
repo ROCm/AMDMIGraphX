@@ -41,9 +41,18 @@ static std::optional<int64_t> bounded_length(const sym::scalar& start,
     if(not limit_bounds.has_value())
         return std::nullopt;
     const double length = std::ceil(sym::to<double>(limit_bounds->max) - sym::to<double>(start));
+    // A longer bound is no tighter than the default max_output of dynamic_range
     if(not std::isfinite(length) or length >= std::numeric_limits<int>::max())
         return std::nullopt;
-    return std::max<int64_t>(length, 0);
+    return std::llround(std::max(length, 0.0));
+}
+
+// The value of x when it is one fixed element
+static std::optional<sym::scalar> single_value(const sym_argument& x)
+{
+    if(x.empty() or x.get().size() != 1)
+        return std::nullopt;
+    return sym::fixed_value(x.get().front());
 }
 
 struct parse_range : op_parser<parse_range>
@@ -61,19 +70,15 @@ struct parse_range : op_parser<parse_range>
 
         if(start_arg.empty() or limit_arg.empty() or delta_arg.empty())
         {
-            const auto start = args[0]->sym_eval();
-            const auto limit = args[1]->sym_eval();
-            const auto delta = args[2]->sym_eval();
-            if(not start.empty() and not limit.empty() and not delta.empty())
+            const auto start       = args[0]->sym_eval();
+            const auto limit       = args[1]->sym_eval();
+            const auto delta_value = single_value(args[2]->sym_eval());
+            const bool unit_delta = delta_value.has_value() and sym::to<int64_t>(*delta_value) == 1;
+            if(unit_delta and not start.empty() and not limit.empty())
             {
                 const auto start_values = start.get();
                 const auto limit_values = limit.get();
-                const auto delta_values = delta.get();
-                const auto delta_value  = delta_values.size() == 1
-                                              ? sym::fixed_value(delta_values.front())
-                                              : std::nullopt;
-                if(start_values.size() == 1 and limit_values.size() == 1 and
-                   delta_value.has_value() and sym::to<int64_t>(*delta_value) == 1)
+                if(start_values.size() == 1 and limit_values.size() == 1)
                 {
                     const auto output_length = limit_values.front() - start_values.front();
                     const auto output_bounds = output_length.eval_interval();
@@ -85,16 +90,9 @@ struct parse_range : op_parser<parse_range>
                     }
                 }
             }
-            auto single_value = [](const sym_argument& x) -> std::optional<sym::scalar> {
-                if(x.empty() or x.get().size() != 1)
-                    return std::nullopt;
-                return sym::fixed_value(x.get().front());
-            };
             const auto start_value = single_value(start);
-            const auto delta_value = single_value(delta);
-            // A limit only known at run time gives a length symbol over the bounds of the limit
-            if(limit.empty() and start_value.has_value() and delta_value.has_value() and
-               sym::to<int64_t>(*delta_value) == 1)
+            // A limit only known at run time gives a length symbol from the bounds of the limit
+            if(unit_delta and limit.empty() and start_value.has_value())
             {
                 const auto max_length = bounded_length(*start_value, args[1]->sym_eval_bounds());
                 if(max_length.has_value())

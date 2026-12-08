@@ -695,16 +695,18 @@ TEST_CASE(sym_eval_bounds_dynamic_view_of_matrix)
         "x",
         shape{shape::float_type, {shape::dynamic_dimension{s}, shape::dynamic_dimension{lit(4)}}});
     auto flags = add_dynamic_flags(*mm, x);
-    // The count of the flags that a view of them holds
-    auto count = [&](const migraphx::operation& view) {
-        return add_matrix_sum(*mm, mm->add_instruction(view, flags))->sym_eval_bounds();
-    };
-    EXPECT(count(migraphx::make_op("identity")) == interval{0, 64});
-    EXPECT(count(migraphx::make_op("contiguous")) == interval{0, 64});
-    EXPECT(count(migraphx::make_op("flatten", {{"axis", 1}})) == interval{0, 64});
-    EXPECT(count(migraphx::make_op("reshape", {{"dims", {-1, 2}}})) == interval{0, 64});
-    EXPECT(count(migraphx::make_op("slice", {{"axes", {1}}, {"starts", {0}}, {"ends", {2}}})) ==
-           interval{0, 32});
+    // Each sum counts the flags that a view of them holds
+    auto identity = mm->add_instruction(migraphx::make_op("identity"), flags);
+    EXPECT(add_matrix_sum(*mm, identity)->sym_eval_bounds() == interval{0, 64});
+    auto contiguous = mm->add_instruction(migraphx::make_op("contiguous"), flags);
+    EXPECT(add_matrix_sum(*mm, contiguous)->sym_eval_bounds() == interval{0, 64});
+    auto flatten = mm->add_instruction(migraphx::make_op("flatten", {{"axis", 1}}), flags);
+    EXPECT(add_matrix_sum(*mm, flatten)->sym_eval_bounds() == interval{0, 64});
+    auto reshape = mm->add_instruction(migraphx::make_op("reshape", {{"dims", {-1, 2}}}), flags);
+    EXPECT(add_matrix_sum(*mm, reshape)->sym_eval_bounds() == interval{0, 64});
+    auto slice = mm->add_instruction(
+        migraphx::make_op("slice", {{"axes", {1}}, {"starts", {0}}, {"ends", {2}}}), flags);
+    EXPECT(add_matrix_sum(*mm, slice)->sym_eval_bounds() == interval{0, 32});
 
     auto y    = mm->add_parameter("y", shape{shape::float_type, {shape::dynamic_dimension{s}}});
     auto rows = mm->add_instruction(
@@ -730,18 +732,23 @@ TEST_CASE(sym_eval_bounds_reduce_sum_variable_axes)
     auto axes  = mm->add_parameter("axes", shape{shape::int64_type, {1}});
     auto index = mm->add_literal(migraphx::literal{shape{shape::int64_type}, {0}});
     // The first element of a sum of flags along axes that are only known at run time
-    auto sum_first = [&](migraphx::instruction_ref x) {
-        auto flags = mm->add_instruction(
-            migraphx::make_op("convert", {{"target_type", shape::bool_type}}), x);
-        flags = mm->add_instruction(
-            migraphx::make_op("convert", {{"target_type", shape::int64_type}}), flags);
-        auto sum = mm->add_instruction(migraphx::make_op("reduce_sum"), flags, axes);
-        return mm->add_instruction(migraphx::make_op("gather", {{"axis", 0}}), sum, index);
-    };
     auto x = mm->add_parameter("x", shape{shape::float_type, {8}});
+    auto x_flags =
+        mm->add_instruction(migraphx::make_op("convert", {{"target_type", shape::bool_type}}), x);
+    x_flags = mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", shape::int64_type}}), x_flags);
+    auto x_sum   = mm->add_instruction(migraphx::make_op("reduce_sum"), x_flags, axes);
+    auto x_first = mm->add_instruction(migraphx::make_op("gather", {{"axis", 0}}), x_sum, index);
+    EXPECT(not x_first->sym_eval_bounds().has_value());
+
     auto y = mm->add_parameter("y", shape{shape::float_type, {shape::dynamic_dimension{1, 16}}});
-    EXPECT(not sum_first(x)->sym_eval_bounds().has_value());
-    EXPECT(not sum_first(y)->sym_eval_bounds().has_value());
+    auto y_flags =
+        mm->add_instruction(migraphx::make_op("convert", {{"target_type", shape::bool_type}}), y);
+    y_flags = mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", shape::int64_type}}), y_flags);
+    auto y_sum   = mm->add_instruction(migraphx::make_op("reduce_sum"), y_flags, axes);
+    auto y_first = mm->add_instruction(migraphx::make_op("gather", {{"axis", 0}}), y_sum, index);
+    EXPECT(not y_first->sym_eval_bounds().has_value());
 }
 
 TEST_CASE(sym_eval_bounds_view)
@@ -799,16 +806,14 @@ TEST_CASE(sym_eval_bounds_convert_to_float)
 TEST_CASE(sym_eval_bounds_convert_fraction)
 {
     migraphx::program p;
-    auto* mm           = p.get_main_module();
-    auto x             = mm->add_parameter("x", shape{shape::float_type, {8}});
-    auto small         = add_compare(*mm, "less", add_count_above(*mm, x), add_int64(*mm, 4));
-    auto float_literal = [&](float value) {
-        return mm->add_literal(
-            migraphx::literal{shape{shape::float_type, {1}}, std::vector<float>{value}});
-    };
-    auto fraction = mm->add_instruction(
-        migraphx::make_op("where"), small, float_literal(-2.5), float_literal(7.5));
-    auto result = mm->add_instruction(
+    auto* mm   = p.get_main_module();
+    auto x     = mm->add_parameter("x", shape{shape::float_type, {8}});
+    auto small = add_compare(*mm, "less", add_count_above(*mm, x), add_int64(*mm, 4));
+    const shape scalar{shape::float_type, {1}};
+    auto low      = mm->add_literal(migraphx::literal{scalar, std::vector<float>{-2.5}});
+    auto high     = mm->add_literal(migraphx::literal{scalar, std::vector<float>{7.5}});
+    auto fraction = mm->add_instruction(migraphx::make_op("where"), small, low, high);
+    auto result   = mm->add_instruction(
         migraphx::make_op("convert", {{"target_type", shape::int64_type}}), fraction);
     // The bounds are rounded outwards, to the whole numbers that hold -2.5 and 7.5
     EXPECT(fraction->sym_eval_bounds() == interval{-3.0, 8.0});
@@ -874,6 +879,16 @@ TEST_CASE(sym_eval_bounds_nan)
                                                     {std::numeric_limits<float>::quiet_NaN()}});
     auto result = mm->add_instruction(migraphx::make_op("where"), small, one, nan);
     EXPECT(not result->sym_eval_bounds().has_value());
+}
+
+TEST_CASE(sym_eval_bounds_no_elements)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x =
+        mm->add_literal(migraphx::literal{shape{shape::int64_type, {1}}, std::vector<int64_t>{1}});
+    auto none = mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {0}}}), x);
+    EXPECT(not none->sym_eval_bounds().has_value());
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

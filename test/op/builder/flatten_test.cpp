@@ -102,10 +102,22 @@ TEST_CASE(flatten_symbolic_no_source_op_builder_test)
     using dd = migraphx::shape::dynamic_dimension;
     auto n   = migraphx::sym::var("n", {1, 4});
     migraphx::module mm;
-    mm.add_parameter("x", {migraphx::shape::float_type, {dd{n * 2}, dd{migraphx::sym::lit(3)}}});
+    auto x = mm.add_parameter(
+        "x", {migraphx::shape::float_type, {dd{n * 2}, dd{migraphx::sym::lit(3)}}});
+    mm.add_instruction(migraphx::make_op("flatten", {{"axis", 0}}), x);
 
-    EXPECT(test::throws<migraphx::exception>(
-        [&] { make_op_module("flatten", {{"axis", 0}}, mm.get_parameters()); }, "no shape source"));
+    EXPECT(mm == make_op_module("flatten", {{"axis", 0}}, mm.get_parameters()));
+}
+
+TEST_CASE(flatten_zero_elements_op_builder_test)
+{
+    migraphx::module mm;
+    auto x = mm.add_parameter("x", {migraphx::shape::float_type, {2, 3, 0}});
+    mm.add_instruction(migraphx::make_op("flatten", {{"axis", 1}}), x);
+
+    auto built = make_op_module("flatten", {{"axis", 1}}, mm.get_parameters());
+    EXPECT(mm == built);
+    EXPECT(std::prev(built.end())->get_shape().lens() == std::vector<std::size_t>{2, 0});
 }
 
 TEST_CASE(flatten_range_dynamic_op_builder_test)

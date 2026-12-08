@@ -26,6 +26,7 @@
 #include <migraphx/op/builder/insert.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/instruction.hpp>
+#include <migraphx/runtime_shape.hpp>
 #include <migraphx/symbolic_shape_helpers.hpp>
 #include <numeric>
 
@@ -54,8 +55,15 @@ struct flatten : op_builder<flatten>
             MIGRAPHX_THROW("flatten op-builder: axis " + std::to_string(axis) +
                            " is out of range for rank " + std::to_string(rank));
 
+        auto add_flatten_op = [&]() -> std::vector<instruction_ref> {
+            return {m.insert_instruction(ins, make_op("flatten", {{"axis", n_axis}}), args)};
+        };
+
         if(not s.dynamic())
         {
+            // A reshape dim of 0 copies the input dimension, so it cannot describe an empty one
+            if(s.elements() == 0)
+                return add_flatten_op();
             const auto& lens          = s.lens();
             std::vector<int64_t> dims = {
                 std::accumulate(
@@ -67,22 +75,22 @@ struct flatten : op_builder<flatten>
 
         // A range-based dynamic shape has no expressions to compute the output from
         if(not s.symbolic())
-            return {m.insert_instruction(ins, make_op("flatten", {{"axis", n_axis}}), args)};
+            return add_flatten_op();
 
-        // Same run-time reshape as the ONNX Reshape parser emits for a symbolic input
-        auto dims                       = s.sym_dims();
-        std::vector<sym::expr> out_dims = {
+        auto dims                        = s.sym_dims();
+        std::vector<sym::expr> out_exprs = {
             std::accumulate(dims.begin(), dims.begin() + n_axis, sym::lit(1), std::multiplies<>{}),
             std::accumulate(dims.begin() + n_axis, dims.end(), sym::lit(1), std::multiplies<>{})};
-        auto sources = find_expression_sources(m, args, out_dims);
-        if(not sources.has_value())
-            MIGRAPHX_THROW("flatten op-builder: symbolic dimension has no shape source");
-        shape out_shape{s.type(), {shape::dynamic_dimension{out_dims[0]}, {out_dims[1]}}};
-        auto resolved_dims = m.insert_instruction(
-            ins, make_op("eval_expr_from_shape", {{"expressions", to_value(out_dims)}}), *sources);
-        auto allocation = m.insert_instruction(
-            ins, make_op("allocate", {{"shape", to_value(out_shape)}}), resolved_dims);
-        return {m.insert_instruction(ins, make_op("reshape"), args.at(0), allocation)};
+        auto sources = find_expression_sources(m, args, out_exprs);
+        if(sources.has_value())
+        {
+            std::vector<shape::dynamic_dimension> out_dims = {{out_exprs[0]}, {out_exprs[1]}};
+            auto result = try_insert_runtime_reshape(m, ins, args.at(0), out_dims, *sources);
+            if(result.has_value())
+                return {*result};
+        }
+        // No instruction gives the variables of the output dimensions, so keep the operator
+        return add_flatten_op();
     }
 };
 

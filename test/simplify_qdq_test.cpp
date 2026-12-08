@@ -22,6 +22,9 @@
  * THE SOFTWARE.
  */
 #include <migraphx/simplify_qdq.hpp>
+#include <limits>
+#include <iterator>
+#include <algorithm>
 #include <migraphx/program.hpp>
 #include <migraphx/register_target.hpp>
 #include <migraphx/instruction.hpp>
@@ -62,6 +65,32 @@ static migraphx::instruction_ref init_zero_point(migraphx::module& m,
         migraphx::make_op("multibroadcast", {{"out_lens", q_ins->get_shape().lens()}}), zp);
 }
 
+// The clip simplify_qdq puts in place of an integral quantizelinear/dequantizelinear pair: x
+// clipped to the range quantizelinear saturates to, [(qmin - zp) * scale, (qmax - zp) * scale],
+// with the bounds broadcast like the scale (one value per tensor, or per channel along `axis`).
+template <class Q>
+static migraphx::instruction_ref add_saturation_clip(migraphx::module& m,
+                                                     migraphx::instruction_ref x,
+                                                     const std::vector<float>& scales,
+                                                     double zp        = 0,
+                                                     std::size_t axis = 1)
+{
+    auto bound = [&](double q) {
+        std::vector<float> values;
+        std::transform(scales.begin(), scales.end(), std::back_inserter(values), [&](float sc) {
+            return static_cast<float>((q - zp) * sc);
+        });
+        migraphx::shape bs = values.size() == 1
+                                 ? migraphx::shape{migraphx::shape::float_type}
+                                 : migraphx::shape{migraphx::shape::float_type, {values.size()}};
+        return m.add_literal(migraphx::literal{bs, values});
+    };
+    auto lens = x->get_shape().lens();
+    auto lo   = broadcast_scale(m, bound(std::numeric_limits<Q>::lowest()), lens, axis);
+    auto hi   = broadcast_scale(m, bound(std::numeric_limits<Q>::max()), lens, axis);
+    return m.add_instruction(migraphx::make_op("clip"), x, lo, hi);
+}
+
 TEST_CASE(remove_qdq)
 {
     migraphx::shape sh1{migraphx::shape::float_type, {100, 100}};
@@ -82,17 +111,151 @@ TEST_CASE(remove_qdq)
         m1.add_return({add});
     }
 
+    // The q/dq pairs are replaced by a clip to the range quantizelinear saturates to: for int8
+    // with scale 0.5 and zero point 0 that is [-128 * 0.5, 127 * 0.5] = [-64, 63.5]. The bounds
+    // are constants broadcast like the scale.
     migraphx::module m2;
     {
         auto t1 = m2.add_parameter("t1", sh1);
         auto t2 = m2.add_parameter("t2", sh2);
 
-        auto add = m2.add_instruction(migraphx::make_op("add"), t1, t2);
+        auto lo1 =
+            m2.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sh1.lens()}}),
+                               m2.add_literal(-64.0f));
+        auto hi1 = m2.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sh1.lens()}}), m2.add_literal(63.5f));
+        auto c1 = m2.add_instruction(migraphx::make_op("clip"), t1, lo1, hi1);
+
+        auto lo2 =
+            m2.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sh2.lens()}}),
+                               m2.add_literal(-64.0f));
+        auto hi2 = m2.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sh2.lens()}}), m2.add_literal(63.5f));
+        auto c2 = m2.add_instruction(migraphx::make_op("clip"), t2, lo2, hi2);
+
+        auto add = m2.add_instruction(migraphx::make_op("add"), c1, c2);
         m2.add_return({add});
     }
 
     run_pass(m1);
-    EXPECT(m1 == m2);
+    EXPECT(m1.sort() == m2.sort());
+}
+
+// Regression: removing a q/dq pair must keep quantizelinear's saturation. Values outside the
+// int8 range of scale 0.5 ([-64, 63.5]) must be clamped, as the original q/dq pair does.
+TEST_CASE(remove_qdq_keeps_saturation)
+{
+    migraphx::shape sx{migraphx::shape::float_type, {8}};
+    migraphx::program p1;
+    {
+        auto* mm   = p1.get_main_module();
+        auto x     = mm->add_parameter("x", sx);
+        auto scale = mm->add_literal(0.5f);
+        auto zero  = mm->add_literal(std::int8_t{0});
+        auto q     = add_quantize_op(*mm, "quantizelinear", x, scale, zero);
+        auto dq    = add_quantize_op(*mm, "dequantizelinear", q, scale, zero);
+        auto r     = mm->add_instruction(migraphx::make_op("relu"), dq);
+        mm->add_return({r});
+    }
+    migraphx::program p2 = p1;
+    run_pass(*p2.get_main_module());
+    EXPECT(std::none_of(p2.get_main_module()->begin(),
+                        p2.get_main_module()->end(),
+                        [](const auto& ins) { return ins.name() == "quantizelinear"; }));
+
+    std::vector<float> xv = {-100.0f, -64.5f, -10.2f, 0.0f, 0.25f, 10.3f, 63.5f, 100.0f};
+    migraphx::parameter_map params{{"x", migraphx::argument{sx, xv.data()}}};
+    p1.compile(migraphx::make_target("ref"));
+    p2.compile(migraphx::make_target("ref"));
+    auto r1 = p1.eval(params).back().to_vector<float>();
+    auto r2 = p2.eval(params).back().to_vector<float>();
+    // Only the rounding to the quantization grid is dropped: results agree within half a step.
+    EXPECT(std::equal(r1.begin(), r1.end(), r2.begin(), r2.end(), [](float a, float b) {
+        return std::abs(a - b) <= 0.25f;
+    }));
+}
+
+// Same for an int16 activation with per-channel scales (the A16W8 pattern).
+TEST_CASE(remove_qdq_keeps_saturation_int16_per_channel)
+{
+    migraphx::shape sx{migraphx::shape::float_type, {2, 4}};
+    migraphx::program p1;
+    {
+        auto* mm   = p1.get_main_module();
+        auto x     = mm->add_parameter("x", sx);
+        auto scale = mm->add_literal(migraphx::literal{
+            migraphx::shape{migraphx::shape::float_type, {4}}, {1e-4f, 2e-4f, 1e-3f, 1e-2f}});
+        auto zero  = mm->add_literal(migraphx::literal{
+            migraphx::shape{migraphx::shape::int16_type, {4}}, {0, 100, -100, 0}});
+        auto q     = add_quantize_op(*mm, "quantizelinear", x, scale, zero, 1);
+        auto dq    = add_quantize_op(*mm, "dequantizelinear", q, scale, zero, 1);
+        auto r     = mm->add_instruction(migraphx::make_op("relu"), dq);
+        mm->add_return({r});
+    }
+    migraphx::program p2 = p1;
+    run_pass(*p2.get_main_module());
+    EXPECT(std::none_of(p2.get_main_module()->begin(),
+                        p2.get_main_module()->end(),
+                        [](const auto& ins) { return ins.name() == "quantizelinear"; }));
+
+    // Channel ranges: [-3.2768, 3.2767], [-6.5736, 6.5334], [-32.668, 32.867], [-327.68, 327.67]
+    std::vector<float> xv = {6.0f, 7.0f, 40.0f, 400.0f, 1.0f, -7.0f, 20.0f, -500.0f};
+    migraphx::parameter_map params{{"x", migraphx::argument{sx, xv.data()}}};
+    p1.compile(migraphx::make_target("ref"));
+    p2.compile(migraphx::make_target("ref"));
+    auto r1 = p1.eval(params).back().to_vector<float>();
+    auto r2 = p2.eval(params).back().to_vector<float>();
+    EXPECT(std::equal(r1.begin(), r1.end(), r2.begin(), r2.end(), [](float a, float b) {
+        return std::abs(a - b) <= 0.0051f; // half of the largest step (1e-2) plus float slack
+    }));
+}
+
+// Back-to-back pairs (requantization) fold into one clip with the intersected range:
+// int8 at scale 0.5 is [-64, 63.5], int8 at scale 0.25 is [-32, 31.75].
+TEST_CASE(remove_qdq_back_to_back_pairs)
+{
+    migraphx::shape sx{migraphx::shape::float_type, {8}};
+    migraphx::program p1;
+    {
+        auto* mm    = p1.get_main_module();
+        auto x      = mm->add_parameter("x", sx);
+        auto scale1 = mm->add_literal(0.5f);
+        auto scale2 = mm->add_literal(0.25f);
+        auto zero   = mm->add_literal(std::int8_t{0});
+        auto q1     = add_quantize_op(*mm, "quantizelinear", x, scale1, zero);
+        auto dq1    = add_quantize_op(*mm, "dequantizelinear", q1, scale1, zero);
+        auto q2     = add_quantize_op(*mm, "quantizelinear", dq1, scale2, zero);
+        auto dq2    = add_quantize_op(*mm, "dequantizelinear", q2, scale2, zero);
+        auto r      = mm->add_instruction(migraphx::make_op("relu"), dq2);
+        mm->add_return({r});
+    }
+    migraphx::program p2 = p1;
+    run_pass(*p2.get_main_module());
+
+    migraphx::module expected;
+    {
+        auto x = expected.add_parameter("x", sx);
+        auto lo =
+            expected.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sx.lens()}}),
+                                     expected.add_literal(-32.0f));
+        auto hi =
+            expected.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sx.lens()}}),
+                                     expected.add_literal(31.75f));
+        auto c = expected.add_instruction(migraphx::make_op("clip"), x, lo, hi);
+        auto r = expected.add_instruction(migraphx::make_op("relu"), c);
+        expected.add_return({r});
+    }
+    EXPECT(p2.get_main_module()->sort() == expected.sort());
+
+    std::vector<float> xv = {-100.0f, -40.0f, -10.2f, 0.0f, 0.3f, 10.3f, 40.0f, 100.0f};
+    migraphx::parameter_map params{{"x", migraphx::argument{sx, xv.data()}}};
+    p1.compile(migraphx::make_target("ref"));
+    p2.compile(migraphx::make_target("ref"));
+    auto r1 = p1.eval(params).back().to_vector<float>();
+    auto r2 = p2.eval(params).back().to_vector<float>();
+    EXPECT(std::equal(r1.begin(), r1.end(), r2.begin(), r2.end(), [](float a, float b) {
+        return std::abs(a - b) <= 0.25f; // rounding of both pairs dropped: within 0.25 + 0.125
+    }));
 }
 
 TEST_CASE(qdq_different_scales)
@@ -468,12 +631,16 @@ TEST_CASE(dot_multi_scale_unsupported_axis)
     {
         auto t1  = m2.add_parameter("t1", sh1);
         auto t2  = m2.add_parameter("t2", sh2);
-        auto dot = m2.add_instruction(migraphx::make_op("dot"), t1, t2);
+        // The pairs cannot become a quant_dot (scale on the reduction axis); they become clips.
+        auto c1 = add_saturation_clip<std::int8_t>(
+            m2, t1, migraphx::generate_literal(sh3, 0).to_vector<float>(), 0, 1);
+        auto c2  = add_saturation_clip<std::int8_t>(m2, t2, {0.4f});
+        auto dot = m2.add_instruction(migraphx::make_op("dot"), c1, c2);
         m2.add_return({dot});
     }
 
     run_pass(m1);
-    EXPECT(m1 == m2);
+    EXPECT(m1.sort() == m2.sort());
 }
 
 TEST_CASE(dot_asymmetric_first_arg)
@@ -649,12 +816,14 @@ TEST_CASE(dot_uint8)
     {
         auto t1  = m2.add_parameter("t1", sh1);
         auto t2  = m2.add_parameter("t2", sh2);
-        auto dot = m2.add_instruction(migraphx::make_op("dot"), t1, t2);
+        auto c1  = add_saturation_clip<std::uint8_t>(m2, t1, {0.5f});
+        auto c2  = add_saturation_clip<std::uint8_t>(m2, t2, {0.5f});
+        auto dot = m2.add_instruction(migraphx::make_op("dot"), c1, c2);
         m2.add_return({dot});
     }
 
     run_pass(m1);
-    EXPECT(m1 == m2);
+    EXPECT(m1.sort() == m2.sort());
 }
 
 TEST_CASE(dot_add)
@@ -695,12 +864,14 @@ TEST_CASE(dot_add)
         auto dot       = m2.add_instruction(migraphx::make_op("quant_dot"), q1, q2);
         auto out_scale = add_scale_mul(m2, scale, scale, 1, 1, dot->get_shape().lens());
         auto d3        = add_quantize_op(m2, "dequantizelinear", dot, out_scale);
-        auto add       = m2.add_instruction(migraphx::make_op("add"), d3, ab);
+        // The q3/d3 pair after the dot still saturates its output to the int8 range.
+        auto c3  = add_saturation_clip<std::int8_t>(m2, d3, {0.5f});
+        auto add = m2.add_instruction(migraphx::make_op("add"), c3, ab);
         m2.add_return({add});
     }
 
     run_pass(m1);
-    EXPECT(m1 == m2);
+    EXPECT(m1.sort() == m2.sort());
 }
 
 TEST_CASE(dot_add_multiple_dq_use)
@@ -752,11 +923,13 @@ TEST_CASE(dot_add_multiple_dq_use)
         auto dot_2       = m2.add_instruction(migraphx::make_op("quant_dot"), d3_q, q1);
         auto out_scale_2 = add_scale_mul(m2, scale, scale, 1, 1, dot_2->get_shape().lens());
         auto d4          = add_quantize_op(m2, "dequantizelinear", dot_2, out_scale_2);
-        auto add         = m2.add_instruction(migraphx::make_op("add"), d4, t1);
+        // d1's other use keeps the saturation of the q1/d1 pair.
+        auto c1  = add_saturation_clip<std::int8_t>(m2, t1, {0.5f});
+        auto add = m2.add_instruction(migraphx::make_op("add"), d4, c1);
         m2.add_return({add});
     }
     run_pass(m1);
-    EXPECT(m1 == m2);
+    EXPECT(m1.sort() == m2.sort());
 }
 
 TEST_CASE(conv)
@@ -961,19 +1134,21 @@ TEST_CASE(conv_multi_scale_unsupported_axis)
         auto scale   = m2.add_literal(migraphx::generate_literal(s8, 0));
 
         auto d1 = add_quantize_op(m2, "dequantizelinear", weights, scale);
+        auto ci = add_saturation_clip<std::int8_t>(
+            m2, input, migraphx::generate_literal(s8, 0).to_vector<float>(), 0, 1);
         auto c1 = m2.add_instruction(migraphx::make_op("convolution",
                                                        {{"padding", {0, 0, 0, 0}},
                                                         {"stride", {1, 1}},
                                                         {"dilation", {1, 1}},
                                                         {"group", 1},
                                                         {"padding_mode", 0}}),
-                                     input,
+                                     ci,
                                      d1);
         m2.add_return({c1});
     }
 
     run_pass(m1);
-    EXPECT(m1 == m2);
+    EXPECT(m1.sort() == m2.sort());
 }
 
 TEST_CASE(conv_bias_add)
@@ -1138,12 +1313,14 @@ TEST_CASE(conv_pooling_dot)
         auto d9         = add_quantize_op(m2, "dequantizelinear", dot, out_scale2);
         auto mb1 =
             m2.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {1, 1000}}}), d3);
-        auto a2 = m2.add_instruction(migraphx::make_op("add"), d9, mb1);
+        // The q5/d9 pair after the dot still saturates its output to the int8 range.
+        auto c9 = add_saturation_clip<std::int8_t>(m2, d9, {0.5f});
+        auto a2 = m2.add_instruction(migraphx::make_op("add"), c9, mb1);
         m2.add_return({a2});
     }
 
     run_pass(m1);
-    EXPECT(m1 == m2);
+    EXPECT(m1.sort() == m2.sort());
 }
 
 TEST_CASE(mobilenet_snippet)
@@ -2001,12 +2178,15 @@ TEST_CASE(qdq_computed_scale)
     {
         auto a   = m2.add_parameter("a", sh);
         auto b   = m2.add_parameter("b", sh);
-        auto add = m2.add_instruction(migraphx::make_op("add"), a, b);
+        // The scale is computed, but from constants, so the clip bounds are still known.
+        auto ca  = add_saturation_clip<std::int8_t>(m2, a, {0.5f});
+        auto cb  = add_saturation_clip<std::int8_t>(m2, b, {0.5f});
+        auto add = m2.add_instruction(migraphx::make_op("add"), ca, cb);
         m2.add_return({add});
     }
 
     run_pass(m1);
-    EXPECT(m1 == m2);
+    EXPECT(m1.sort() == m2.sort());
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

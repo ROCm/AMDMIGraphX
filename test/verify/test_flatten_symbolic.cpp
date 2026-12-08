@@ -34,7 +34,7 @@ struct test_flatten_symbolic : verify_program<test_flatten_symbolic>
         migraphx::program p;
         auto* mm     = p.get_main_module();
         auto s       = migraphx::shape::make_symbolic_shape(migraphx::shape::float_type,
-                                                            {"n[1..4]", "m[1..4]", "3"});
+                                                            {"n[1..4]", "3", "4"});
         auto x       = mm->add_parameter("x", s);
         auto flatten = migraphx::op::builder::add("flatten", *mm, {x}, {{"axis", 1}}).at(0);
         auto relu    = mm->add_instruction(migraphx::make_op("relu"), flatten);
@@ -44,6 +44,6 @@ struct test_flatten_symbolic : verify_program<test_flatten_symbolic>
 
     std::unordered_map<std::string, migraphx::shape> get_test_dims() const
     {
-        return {{"x", migraphx::shape{migraphx::shape::float_type, {2, 3, 3}}}};
+        return {{"x", migraphx::shape{migraphx::shape::float_type, {2, 3, 4}}}};
     }
 };

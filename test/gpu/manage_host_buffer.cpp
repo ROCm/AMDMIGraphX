@@ -95,4 +95,66 @@ TEST_CASE(arguments_lifetime)
     EXPECT(f(x));
 }
 
+// x + 1, compiled with offload copy (inputs and outputs in host memory).
+static migraphx::program make_offload_add_one(const migraphx::shape& s)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter("x", s);
+    auto one = mm->add_literal(migraphx::literal{s, std::vector<float>(s.elements(), 1.0f)});
+    mm->add_return({mm->add_instruction(migraphx::make_op("add"), x, one)});
+    migraphx::compile_options options;
+    options.offload_copy = true;
+    p.compile(migraphx::make_target("gpu"), options);
+    return p;
+}
+
+// The pinned output buffer is reused once the caller has dropped the previous result, and the
+// results stay correct when the input changes between runs.
+TEST_CASE(offload_reuses_released_output_buffer)
+{
+    migraphx::shape s{migraphx::shape::float_type, {4, 2}};
+    auto p = make_offload_add_one(s);
+    std::vector<float> x1(s.elements(), 1.0f);
+    std::vector<float> x2(s.elements(), 5.0f);
+
+    const void* first_ptr = nullptr;
+    {
+        auto r = p.eval({{"x", migraphx::argument{s, x1.data()}}}).back();
+        EXPECT(r.to_vector<float>() == std::vector<float>(s.elements(), 2.0f));
+        first_ptr = r.data();
+    }
+    auto r2 = p.eval({{"x", migraphx::argument{s, x2.data()}}}).back();
+    EXPECT(r2.to_vector<float>() == std::vector<float>(s.elements(), 6.0f));
+    EXPECT(r2.data() == first_ptr);
+}
+
+// A result the caller still holds is not overwritten by the next run.
+TEST_CASE(offload_keeps_held_result)
+{
+    migraphx::shape s{migraphx::shape::float_type, {4, 2}};
+    auto p = make_offload_add_one(s);
+    std::vector<float> x1(s.elements(), 1.0f);
+    std::vector<float> x2(s.elements(), 5.0f);
+
+    auto r1 = p.eval({{"x", migraphx::argument{s, x1.data()}}}).back();
+    auto r2 = p.eval({{"x", migraphx::argument{s, x2.data()}}}).back();
+    EXPECT(r1.data() != r2.data());
+    EXPECT(r1.to_vector<float>() == std::vector<float>(s.elements(), 2.0f));
+    EXPECT(r2.to_vector<float>() == std::vector<float>(s.elements(), 6.0f));
+}
+
+// The caller may change or free its input buffer right after a run.
+TEST_CASE(offload_input_not_kept)
+{
+    migraphx::shape s{migraphx::shape::float_type, {4, 2}};
+    auto p = make_offload_add_one(s);
+    for(float v : {1.0f, 2.0f, 3.0f})
+    {
+        std::vector<float> x(s.elements(), v);
+        auto r = p.eval({{"x", migraphx::argument{s, x.data()}}}).back();
+        EXPECT(r.to_vector<float>() == std::vector<float>(s.elements(), v + 1.0f));
+    }
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

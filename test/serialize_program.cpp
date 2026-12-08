@@ -160,6 +160,21 @@ TEST_CASE(parameter_order_roundtrip)
     EXPECT(p2.get_parameter_names() == p1.get_parameter_names());
 }
 
+TEST_CASE(parameter_added_after_load)
+{
+    migraphx::program p1;
+    auto* mm1 = p1.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2}};
+    auto x = mm1->add_parameter("x", s);
+    auto y = mm1->add_parameter("y", s);
+    mm1->add_return({mm1->add_instruction(migraphx::make_op("add"), x, y)});
+
+    migraphx::program p2;
+    p2.from_value(p1.to_value());
+    p2.get_main_module()->add_parameter("w", s);
+    EXPECT(p2.get_parameter_names() == std::vector<std::string>{"x", "y", "w"});
+}
+
 TEST_CASE(symbolic_shape_msgpack_roundtrip)
 {
     using migraphx::shape;

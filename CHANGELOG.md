@@ -51,6 +51,10 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX `Tile` with symbolic shapes when its repeats are computed from the `Shape` of a dynamic input and every repeat has a fixed value (#5575).
 * Fixed parsing ONNX `GatherElements` with indices that have a dynamic shape, which failed with "lens() called on a dynamic shape" (#5576).
 
+### Optimized
+
+* `split_sym_dim` moves ops that compute each row on their own, such as `convert`, a `slice` of another axis, `squeeze` and `unsqueeze`, ahead of the slice to the run-time count of a `NonMaxSuppression`, `NonZero`, `TopK` or `dyn_concat` result, so they run on the padded buffer and are not cloned for each count range.
+
 ## MIGraphX 2.19 for ROCm 10.2.0
 
 ### Added

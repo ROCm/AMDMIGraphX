@@ -53,6 +53,10 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX `Tile` with symbolic shapes when its repeats are computed from the `Shape` of a dynamic input and every repeat has a fixed value (#5575).
 * Fixed parsing ONNX `GatherElements` with indices that have a dynamic shape, which failed with "lens() called on a dynamic shape" (#5576).
 
+### Optimized
+
+* Optimized `slice`, `dyn_slice` and `broadcast_with_dims` with run-time bounds on the GPU: a single-element bound is read through `hip::load_scalar`, which reuses one pinned host buffer, instead of `hip::copy_from_gpu`, which allocates and frees one on every inference (#5683).
+
 ## MIGraphX 2.19 for ROCm 10.2.0
 
 ### Added

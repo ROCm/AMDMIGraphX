@@ -38,6 +38,8 @@ using handler_map = std::map<std::string, std::function<void()>>;
 static handler_map create_handlers()
 {
     handler_map m;
+    // The ref target may not be registered yet, it can be loaded on first use
+    m["ref"] = [] {};
     for(const auto& name : migraphx::get_targets())
     {
         m[name] = [] {};

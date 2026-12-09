@@ -146,8 +146,9 @@ struct parse_groupnorm : op_parser<parse_groupnorm>
         const auto compute_dtype = stash_type ? shape::float_type : x_dtype;
         const auto affine_dtype  = is_contrib ? compute_dtype : x_dtype;
         // Half moments and normalization overflow half range for valid input; stash in float
-        // unless the model sets stash_type=0.
-        x = convert_tensor_type(info, x, compute_dtype);
+        // unless the model sets stash_type=0. Only the moments read x in the stash type: a
+        // convert of x feeding the normalization too would make its producer write a float x.
+        auto x_stats = convert_tensor_type(info, x, compute_dtype);
 
         if(x_shape.ndim() <= 2)
         {
@@ -175,6 +176,9 @@ struct parse_groupnorm : op_parser<parse_groupnorm>
         std::vector<size_t> dims = {x_dims.at(0), num_groups, c / num_groups};
         std::copy(x_dims.begin() + 2, x_dims.end(), std::back_inserter(dims));
         auto x_reshaped = info.add_instruction(make_op("reshape", {{"dims", dims}}), x);
+        auto x_stats_reshaped =
+            x_stats == x ? x_reshaped
+                         : info.add_instruction(make_op("reshape", {{"dims", dims}}), x_stats);
 
         // Axes for D1 x ... x Dn
         std::vector<size_t> axes(dims.size() - 2);
@@ -184,9 +188,13 @@ struct parse_groupnorm : op_parser<parse_groupnorm>
         // mean = reduce_mean({D1, D2, ... Dk}, x)
         // variance = reduce_mean({D1, D2, ... Dk}, (x - mean)^2)
 
-        auto mean = info.add_instruction(make_op("reduce_mean", {{"axes", axes}}), x_reshaped);
-        auto x_sub_mean    = info.add_common_op("sub", x_reshaped, mean);
-        auto x_sqdiff_mean = info.add_common_op("sqdiff", x_reshaped, mean);
+        auto mean =
+            info.add_instruction(make_op("reduce_mean", {{"axes", axes}}), x_stats_reshaped);
+        // Unlike the squared deviations, x - mean only leaves the range of x near its limits
+        auto x_sub_mean =
+            info.add_common_op("sub", x_reshaped, convert_tensor_type(info, mean, x_dtype));
+        x_sub_mean         = convert_tensor_type(info, x_sub_mean, compute_dtype);
+        auto x_sqdiff_mean = info.add_common_op("sqdiff", x_stats_reshaped, mean);
         auto variance =
             info.add_instruction(make_op("reduce_mean", {{"axes", axes}}), x_sqdiff_mean);
         auto eps = info.add_literal(migraphx::literal{migraphx::shape{compute_dtype}, {epsilon}});

@@ -257,7 +257,8 @@ fi
 # pipx 1.19.3 made `pipx inject -r` fail when the requirements list packages
 # already present in the venv ("already installed without a recorded source"),
 # which breaks the doc-requirements inject in the Dockerfile. The upper bound
-# (rather than an exact pin) still lets SLES's python 3.6 resolve pipx 0.16.
+# (rather than an exact pin) still lets hosts with an older python (e.g. 3.6)
+# resolve a pipx release that supports them.
 pip3 install setuptools wheel "pipx<1.19.3"
 
 # Install apps to the global location so any user can run them. On SLES pipx

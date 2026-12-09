@@ -341,7 +341,7 @@ struct resize
         return acc;
     }
 
-    shape compute_dyn_scales_shape(const shape& input_s) const
+    static shape compute_dyn_scales_shape(const shape& input_s, const std::vector<float>& scales)
     {
         auto is_integer = [](float s) { return s >= 1 and float_equal(s, std::floor(s)); };
         auto dds        = input_s.dyn_dims();
@@ -407,7 +407,7 @@ struct resize
                 if(scales.size() != input_s.ndim())
                     MIGRAPHX_THROW("RESIZE: scales attribute's size must match rank of input X");
                 if(input_s.dynamic())
-                    return compute_dyn_scales_shape(input_s);
+                    return compute_dyn_scales_shape(input_s, scales);
                 std::vector<size_t> lens;
                 std::transform(scales.begin(),
                                scales.end(),

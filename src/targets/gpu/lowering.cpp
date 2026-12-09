@@ -67,6 +67,8 @@ struct miopen_apply
     module_pass_manager* mpm = nullptr;
     const lowering* pass     = nullptr;
     std::unordered_map<std::string, std::function<instruction_ref(instruction_ref)>> apply_map{};
+    // Every hip::copy_from_gpu allocates host memory and syncs, so readers of a value share one
+    std::unordered_map<instruction_ref, instruction_ref> host_copies{};
     instruction_ref last{};
     bool offload_copy = false;
     bool compute_fp32 = false;
@@ -741,8 +743,15 @@ struct miopen_apply
                 // view into it. Copy only the runtime metadata inputs.
                 for(std::size_t i = 1; i < inputs.size(); ++i)
                 {
-                    inputs[i] =
-                        mod->insert_instruction(ins, make_op("hip::copy_from_gpu"), inputs[i]);
+                    // The first reader comes first in the module, so its copy dominates the rest
+                    auto it = host_copies.find(inputs[i]);
+                    if(it == host_copies.end())
+                        it = host_copies
+                                 .emplace(inputs[i],
+                                          mod->insert_instruction(
+                                              ins, make_op("hip::copy_from_gpu"), inputs[i]))
+                                 .first;
+                    inputs[i] = it->second;
                 }
                 return mod->replace_instruction(
                     ins, mod->insert_instruction(ins, ins->get_operator(), inputs));

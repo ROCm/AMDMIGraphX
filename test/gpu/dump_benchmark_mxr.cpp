@@ -44,7 +44,9 @@
 #include <test.hpp>
 #include <reduce.hpp>
 #include <algorithm>
+#include <cstdint>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -221,11 +223,17 @@ TEST_CASE(dumped_split_k_mxr_has_no_precompile_op)
     auto program_file = src_dir.path / "program.mxr";
     migraphx::save(p, program_file.string());
 
+    // Skipping benchmarking or a tuning limit inherited from the environment would leave
+    // too few candidates to dump a split-K one. An empty value is not "unlimited" to
+    // value_of, and stoul is 32-bit on Windows, so the limit is the largest 32-bit value.
     migraphx::tmp_dir td{"split-k-benchmark-mxr"};
     migraphx::process{executable, {compile_dump_flag, program_file.string()}}
         .env({"MIGRAPHX_GPU_DUMP_BENCHMARK_MXR=" + td.path.string(),
               "MIGRAPHX_MLIR_ENABLE_SPLITK=1",
-              "MIGRAPHX_MLIR_USE_SPECIFIC_OPS=dot"})
+              "MIGRAPHX_MLIR_USE_SPECIFIC_OPS=dot",
+              "MIGRAPHX_SKIP_BENCHMARKING=0",
+              "MIGRAPHX_MLIR_TUNE_LIMIT=" +
+                  std::to_string(std::numeric_limits<std::uint32_t>::max())})
         .exec();
 
     auto files = mxr_files(td.path);

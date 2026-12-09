@@ -212,6 +212,7 @@ struct MIGRAPHX_EXPORT value
     value() = default;
 
     value(const value& rhs);
+    value(value&& rhs) noexcept = default;
     value& operator=(value rhs);
     value(const std::string& pkey, const value& rhs);
 

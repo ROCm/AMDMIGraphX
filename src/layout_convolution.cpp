@@ -160,9 +160,12 @@ bool is_copy(const instruction& ins)
         return false;
     // Collapsed dims that are not contiguous cannot be reshape_lazy, so the reshape copies.
     if(ins.name() == "reshape")
-        return not reshape_dims(
-                       ins.inputs().front()->get_shape(), ins.get_shape().lens(), {.lazy = true})
-                       .has_value();
+    {
+        const auto& input_shape = ins.inputs().front()->get_shape();
+        if(input_shape.dynamic())
+            return false;
+        return not reshape_dims(input_shape, ins.get_shape().lens(), {.lazy = true}).has_value();
+    }
     return true;
 }
 

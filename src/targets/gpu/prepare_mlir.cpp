@@ -34,6 +34,8 @@
 #include <migraphx/ranges.hpp>
 #include <algorithm>
 #include <numeric>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace migraphx {
@@ -155,10 +157,105 @@ struct find_nonstandard_literal
     }
 };
 
+// The value of a clip bound that is constant and holds a single value (a scalar or a one-element
+// literal, possibly broadcast).
+std::optional<double> single_constant_value(instruction_ref ins)
+{
+    if(not ins->can_eval())
+        return std::nullopt;
+    auto arg = ins->eval();
+    if(arg.empty())
+        return std::nullopt;
+    const auto& s = arg.get_shape();
+    if(not s.scalar() and s.elements() != 1)
+        return std::nullopt;
+    std::optional<double> result;
+    arg.visit([&](auto v) { result = static_cast<double>(v.front()); });
+    return result;
+}
+
+// Bounds {lo, hi} of a clip whose min and max are both single constant values.
+std::optional<std::pair<double, double>> constant_clip_bounds(instruction_ref clip)
+{
+    if(clip->inputs().size() != 3)
+        return std::nullopt;
+    auto lo = single_constant_value(clip->inputs()[1]);
+    auto hi = single_constant_value(clip->inputs()[2]);
+    if(not lo or not hi or *lo > *hi)
+        return std::nullopt;
+    return std::make_pair(*lo, *hi);
+}
+
+instruction_ref
+insert_constant_clip(module& m, instruction_ref pos, instruction_ref x, double lo, double hi)
+{
+    auto t      = x->get_shape().type();
+    auto lo_lit = m.add_literal(literal{{t, {1}}, {lo}});
+    auto hi_lit = m.add_literal(literal{{t, {1}}, {hi}});
+    return insert_common_op(m, pos, make_op("clip"), {x, lo_lit, hi_lit});
+}
+
+// clip(clip(x, a, b), c, d) -> clip(x, max(a, c), min(b, d)) when the two ranges overlap.
+//
+// Two clips in a row lower to an alternating max/min/max/min chain, which rocMLIR's clamp folding
+// (RockToTTIR, rocmlirTriton release/rocm-rel-10.1) cannot handle: it aborts with "dialect
+// conversion attempted to replace a root operation that has no parent block". Such chains appear
+// when simplify_qdq turns quantizelinear/dequantizelinear pairs into clips and a reshape between
+// two of them is removed later. One clip with the intersected range computes the same values.
+struct find_clip_clip
+{
+    auto matcher() const
+    {
+        return match::name("clip")(match::arg(0)(match::name("clip").bind("inner")));
+    }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto ins          = r.result;
+        auto inner        = r.instructions["inner"];
+        auto outer_bounds = constant_clip_bounds(ins);
+        auto inner_bounds = constant_clip_bounds(inner);
+        if(not outer_bounds or not inner_bounds)
+            return;
+        auto lo = std::max(inner_bounds->first, outer_bounds->first);
+        auto hi = std::min(inner_bounds->second, outer_bounds->second);
+        if(lo > hi)
+            return;
+        auto clip = insert_constant_clip(m, ins, inner->inputs().front(), lo, hi);
+        m.replace_instruction(ins, clip);
+    }
+};
+
+// relu(clip(x, a, b)) -> clip(x, max(a, 0), max(b, 0)), for the same reason as find_clip_clip:
+// relu lowers to a max, so a clip followed by relu is also an alternating max/min/max chain.
+struct find_relu_clip
+{
+    auto matcher() const
+    {
+        return match::name("relu")(match::arg(0)(match::name("clip").bind("inner")));
+    }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto ins    = r.result;
+        auto inner  = r.instructions["inner"];
+        auto bounds = constant_clip_bounds(inner);
+        if(not bounds)
+            return;
+        auto clip = insert_constant_clip(m,
+                                         ins,
+                                         inner->inputs().front(),
+                                         std::max(bounds->first, 0.0),
+                                         std::max(bounds->second, 0.0));
+        m.replace_instruction(ins, clip);
+    }
+};
+
 } // namespace
 
 void prepare_mlir::apply(module& m) const
 {
+    match::find_matches(m, find_clip_clip{}, find_relu_clip{});
     match::find_matches(m, find_reduce{}, find_leaky_relu{});
     match::find_matches(m, find_where{}, find_nonstandard_literal{});
     run_passes(m, {dead_code_elimination{}});

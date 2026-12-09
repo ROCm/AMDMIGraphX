@@ -14,6 +14,7 @@ Full documentation for MIGraphX is available at
 * Added the `mlir_float16_accumulation` GPU backend option, also settable through `MIGRAPHX_GPU_OPTIONS`, which sets the `rock.float16_accumulation` attribute on MLIR kernels so rocMLIR can use WMMA instructions with 16-bit accumulation for GEMMs and convolutions on gfx1250 (#5605).
 * Added KV cache attention flash decoding, based on env var (#5439).
 * Added `onnx_options::map_input_values` and the driver option `--input-value` to give an ONNX input values instead of making it a parameter, so an `If` on that input only parses the branch it takes, for example the merged decoder of a model with KV cache (#5548).
+* Added ONNX parser support for the `FLOAT8E4M3FN` and `FLOAT8E5M2` tensor element types.
 
 ### Changed
 
@@ -44,6 +45,8 @@ Full documentation for MIGraphX is available at
 * Fixed GPU MLIR fusion of a dot or convolution in a branch of an `if` that reads values of the enclosing module, which failed with `gpu::mlir_op: Mismatched dims` because those inputs were dropped (#5547).
 * Fixed fp16 attention blocks that `fuse_attention` leaves unfused, such as a decode step with a kv cache built by `Concat`, giving `NaN`: q.k^T was written as fp16 before the scale and could overflow. When MLIR takes the `dot`, the convert to float that a promoted softmax starts with is now fused into it, so it writes the float result (#5583).
 * Fixed parsing ONNX `GatherElements` with indices that have a dynamic shape, which failed with "lens() called on a dynamic shape" (#5576).
+* Fixed the ONNX parser decoding `FLOAT8E4M3FNUZ` tensors stored in `int32_data` as numeric values instead of as 8-bit patterns.
+* Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

@@ -380,6 +380,31 @@ struct match_find_quantizable_ops
     }
 };
 
+// Exporters can leave a multiply by one after dequantizelinear, such as the x * 1.0 on a residual
+// branch. It hides the QDQ pattern from the matchers below, so remove_qdq_pairs would then drop the
+// rounding and saturation the quantized model relies on.
+struct remove_unit_mul_after_dq
+{
+    auto matcher() const
+    {
+        return match::name("mul")(match::either_arg(0, 1)(
+            match::has_value(1.0f), skip_post_dq_ops(match::name("dequantizelinear"))));
+    }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto ins    = r.result;
+        auto inputs = ins->inputs();
+        auto x      = match::instruction_matches(m, inputs.front(), match::has_value(1.0f))
+                          ? inputs.back()
+                          : inputs.front();
+        if(x->get_shape().type() != ins->get_shape().type() or
+           x->get_shape().lens() != ins->get_shape().lens())
+            return;
+        m.replace_instruction(ins, x);
+    }
+};
+
 bool is_int8(shape::type_t t) { return t == shape::int8_type or t == shape::uint8_type; }
 
 bool is_unit_scale(instruction_ref scale)
@@ -796,6 +821,8 @@ bool is_any_input_int4(instruction_ref a)
  */
 struct remove_qdq_pairs
 {
+    bool keep_output_pairs = false;
+
     struct qdq_replacement
     {
         instruction_ref input;
@@ -815,6 +842,27 @@ struct remove_qdq_pairs
     static bool is_skip_op(instruction_ref ins)
     {
         return is_pack_unpack_op(ins) or is_replay_op(ins) or ins->name() == "pad";
+    }
+
+    // A pair on a model output defines the values returned to the user: dropping it would return
+    // unrounded, unsaturated values that differ from the model.
+    static bool reaches_return(instruction_ref ins)
+    {
+        return std::any_of(ins->outputs().begin(), ins->outputs().end(), [](instruction_ref out) {
+            if(out->name() == "@return")
+                return true;
+            return contains({"transpose",
+                             "reshape",
+                             "reshape_lazy",
+                             "squeeze",
+                             "unsqueeze",
+                             "flatten",
+                             "contiguous",
+                             "broadcast",
+                             "multibroadcast"},
+                            out->name()) and
+                   reaches_return(out);
+        });
     }
 
     // pad is only skipped as part of an MXFP4 pack/unpack path.
@@ -879,7 +927,8 @@ struct remove_qdq_pairs
     {
         auto dq_ins = r.result;
         auto q_ins  = r.instructions["q_ins"];
-        if(not is_same_scale_zero(dq_ins, q_ins))
+        if(not is_same_scale_zero(dq_ins, q_ins) or
+           (keep_output_pairs and reaches_return(dq_ins)))
         {
             return;
         }
@@ -984,6 +1033,8 @@ void simplify_qdq::apply(module& m) const
     {
         // first step: add pack/unpack pair between qdq for int4 weights
         add_int4_pack_unpack_pair(m);
+        match::find_matches(m, remove_unit_mul_after_dq{});
+        migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_find_quantizable_ops{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_find_quantizable_add_concat{});
@@ -993,7 +1044,7 @@ void simplify_qdq::apply(module& m) const
             match::find_matches(m, match_find_mx_quantizable_ops{});
             migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         }
-        match::find_matches(m, remove_qdq_pairs{});
+        match::find_matches(m, remove_qdq_pairs{.keep_output_pairs = true});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_qlinear_reused{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});

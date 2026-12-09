@@ -133,6 +133,38 @@ TEST_CASE(remove_qdq_only_runs_dce)
     EXPECT(m1 == m2);
 }
 
+TEST_CASE(keep_qdq_on_output)
+{
+    migraphx::shape s{migraphx::shape::float_type, {1, 4, 2, 2}};
+
+    migraphx::module m1;
+    {
+        auto input = m1.add_parameter("input", s);
+        auto scale = m1.add_literal(0.125f);
+        auto zero  = m1.add_literal(std::int8_t{0});
+        auto q     = add_quantize_op(m1, "quantizelinear", input, scale, zero);
+        auto dq    = add_quantize_op(m1, "dequantizelinear", q, scale, zero);
+        auto t =
+            m1.add_instruction(migraphx::make_op("transpose", {{"permutation", {0, 2, 3, 1}}}), dq);
+        m1.add_return({t});
+    }
+
+    migraphx::module m2;
+    {
+        auto input = m2.add_parameter("input", s);
+        auto scale = m2.add_literal(0.125f);
+        auto zero  = m2.add_literal(std::int8_t{0});
+        auto q     = add_quantize_op(m2, "quantizelinear", input, scale, zero);
+        auto dq    = add_quantize_op(m2, "dequantizelinear", q, scale);
+        auto t =
+            m2.add_instruction(migraphx::make_op("transpose", {{"permutation", {0, 2, 3, 1}}}), dq);
+        m2.add_return({t});
+    }
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
 TEST_CASE(remove_qdq_preserve_shape_ops)
 {
     migraphx::shape input_shape{migraphx::shape::float_type, {4, 4}};
@@ -2501,6 +2533,60 @@ TEST_CASE(add_quantized)
         auto d1  = add_quantize_op(m1, "dequantizelinear", x1, scale1, zp1);
         auto d2  = add_quantize_op(m1, "dequantizelinear", x2, scale2, zp2);
         auto add = m1.add_instruction(migraphx::make_op("add"), d1, d2);
+        auto q   = add_quantize_op(m1, "quantizelinear", add, scale3, zp3);
+        m1.add_return({q});
+    }
+
+    migraphx::module m2;
+    {
+        auto x1     = m2.add_parameter("x1", sh);
+        auto x2     = m2.add_parameter("x2", sh);
+        auto scale1 = m2.add_literal(0.02f);
+        auto zp1    = m2.add_literal(std::uint8_t{10});
+        auto scale2 = m2.add_literal(0.05f);
+        auto zp2    = m2.add_literal(std::uint8_t{5});
+        auto scale3 = m2.add_literal(0.03f);
+        auto zp3    = m2.add_literal(std::uint8_t{20});
+        auto one    = m2.add_literal(1.0f);
+
+        auto zp1_b  = broadcast_shift(m2, zp1, sh.lens());
+        auto ratio1 = m2.add_instruction(migraphx::make_op("div"), scale1, scale3);
+        auto d1     = add_quantize_op(m2, "dequantizelinear", x1, ratio1, zp1_b);
+        auto zp2_b  = broadcast_shift(m2, zp2, sh.lens());
+        auto ratio2 = m2.add_instruction(migraphx::make_op("div"), scale2, scale3);
+        auto d2     = add_quantize_op(m2, "dequantizelinear", x2, ratio2, zp2_b);
+        auto zp3_b  = broadcast_shift(m2, zp3, sh.lens());
+        auto sum    = m2.add_instruction(migraphx::make_op("add"), d1, d2);
+        auto q      = add_quantize_op(m2, "quantizelinear", sum, one, zp3_b);
+        m2.add_return({q});
+    }
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(add_quantized_unit_mul)
+{
+    migraphx::shape sh{migraphx::shape::uint8_type, {2, 4}};
+
+    migraphx::module m1;
+    {
+        auto x1     = m1.add_parameter("x1", sh);
+        auto x2     = m1.add_parameter("x2", sh);
+        auto scale1 = m1.add_literal(0.02f);
+        auto zp1    = m1.add_literal(std::uint8_t{10});
+        auto scale2 = m1.add_literal(0.05f);
+        auto zp2    = m1.add_literal(std::uint8_t{5});
+        auto scale3 = m1.add_literal(0.03f);
+        auto zp3    = m1.add_literal(std::uint8_t{20});
+        auto unit   = m1.add_literal(1.0f);
+
+        auto d1     = add_quantize_op(m1, "dequantizelinear", x1, scale1, zp1);
+        auto d2     = add_quantize_op(m1, "dequantizelinear", x2, scale2, zp2);
+        auto unit_b = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sh.lens()}}), unit);
+        auto mul = m1.add_instruction(migraphx::make_op("mul"), d2, unit_b);
+        auto add = m1.add_instruction(migraphx::make_op("add"), d1, mul);
         auto q   = add_quantize_op(m1, "quantizelinear", add, scale3, zp3);
         m1.add_return({q});
     }

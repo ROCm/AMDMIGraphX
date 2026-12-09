@@ -266,6 +266,8 @@ struct hip_device
 
     public:
     std::unordered_map<std::string, argument> preallocations{};
+    // Pinned host buffers reused by offload copies across runs.
+    std::shared_ptr<host_buffer_pool> host_buffers = std::make_shared<host_buffer_pool>();
 };
 
 struct context

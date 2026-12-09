@@ -32,6 +32,8 @@
 #if MIGRAPHX_USE_MIOPEN
 #include <miopen/miopen.h>
 #endif
+#include <algorithm>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -166,6 +168,38 @@ argument allocate_gpu(const shape& s, bool host)
 {
     auto p = allocate_gpu(s.bytes() + 1, host);
     return {s, [p]() mutable { return reinterpret_cast<char*>(p.get()); }};
+}
+
+std::shared_ptr<void> host_buffer_pool::get(std::size_t bytes)
+{
+    // Buffers kept per size; more than this many buffers of one size in use at once (results the
+    // caller holds) are allocated as before but not kept.
+    const std::size_t max_pooled = 4;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& pooled = buffers[bytes];
+    auto it      = std::find_if(
+        pooled.begin(), pooled.end(), [](const auto& p) { return p.use_count() == 1; });
+    if(it != pooled.end())
+        return *it;
+    auto p = allocate_gpu(bytes, true);
+    if(pooled.size() < max_pooled)
+        pooled.push_back(p);
+    return p;
+}
+
+argument allocate_pooled_host(context& ctx, const shape& s)
+{
+    auto p = ctx.get_current_device().host_buffers->get(s.bytes() + 1);
+    return {s, [p]() mutable { return reinterpret_cast<char*>(p.get()); }};
+}
+
+argument stage_on_host(context& ctx, const argument& arg)
+{
+    auto result     = allocate_pooled_host(ctx, arg.get_shape());
+    const auto size = arg.get_shape().bytes();
+    if(size > 0)
+        std::memcpy(result.data(), arg.data(), size);
+    return result;
 }
 
 argument register_on_gpu(const argument& arg)

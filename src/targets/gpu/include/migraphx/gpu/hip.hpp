@@ -30,7 +30,11 @@
 #include <migraphx/check_shapes.hpp>
 #include <migraphx/functional.hpp>
 #include <migraphx/dyn_output.hpp>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -43,6 +47,25 @@ MIGRAPHX_GPU_EXPORT std::string hip_error(int error);
 MIGRAPHX_GPU_EXPORT argument allocate_gpu(const shape& s, bool host = false);
 
 MIGRAPHX_GPU_EXPORT argument register_on_gpu(const argument& arg);
+
+// Pinned host buffers kept across program runs, so offload copies do not allocate, register and
+// free host memory on every run. A buffer is handed out again only when nothing outside the pool
+// still references it, so results the caller still holds are never overwritten.
+struct MIGRAPHX_GPU_EXPORT host_buffer_pool
+{
+    // Returns a pinned host buffer of at least `bytes` bytes.
+    std::shared_ptr<void> get(std::size_t bytes);
+
+    private:
+    std::mutex mutex;
+    std::unordered_map<std::size_t, std::vector<std::shared_ptr<void>>> buffers;
+};
+
+// A pinned host buffer for `s` from the context's pool.
+MIGRAPHX_GPU_EXPORT argument allocate_pooled_host(context& ctx, const shape& s);
+
+// Copies `arg` (host memory) into a pinned host buffer from the context's pool.
+MIGRAPHX_GPU_EXPORT argument stage_on_host(context& ctx, const argument& arg);
 
 MIGRAPHX_GPU_EXPORT argument to_gpu(const argument& arg, bool host = false);
 
@@ -155,16 +178,19 @@ struct hip_copy_to_gpu
     }
     argument compute(context& ctx, const shape&, const std::vector<argument>& args) const
     {
-        auto input = register_on_gpu(args[0]);
         if(args.size() == 1)
-            return input;
+            return register_on_gpu(args[0]);
         argument result = args[1].share();
         if(result.get_shape().dynamic())
         {
             result = result.reshape(args[0].get_shape());
         }
+        // Copy through a pooled pinned buffer instead of registering the caller's memory: the
+        // registration and its release cost milliseconds of CPU time on every run, while the GPU
+        // waits.
+        auto input = stage_on_host(ctx, args[0]);
         gpu_copy(ctx, input, result);
-        // Associate the input since it was registered with hip
+        // Keep the staging buffer in use until the copy has finished.
         return {result.get_shape(), [input, result]() mutable { return result.data(); }};
     }
     std::vector<std::size_t> output_alias(const std::vector<shape>& args) const
@@ -188,7 +214,7 @@ struct hip_copy_from_gpu
     {
         if(args.size() == 1)
         {
-            argument result = allocate_gpu(dyn_out.computed_shape, true);
+            argument result = allocate_pooled_host(ctx, dyn_out.computed_shape);
             gpu_copy(ctx, args[0], result);
             return result;
         }

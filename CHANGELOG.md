@@ -56,6 +56,10 @@ Full documentation for MIGraphX is available at
 * Fixed the ONNX parser decoding `FLOAT8E4M3FNUZ` tensors stored in `int32_data` as numeric values instead of as 8-bit patterns.
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
 
+### Optimized
+
+* `simplify_qdq` no longer builds a weight-sized copy of every block-quantized scale and zero point just to check them for all zeros. On an 8B INT4 model this removes about 57 s per compile (115 s for a first launch, which compiles twice). INT4 models with asymmetric zero points, such as Phi-3.5-mini, also lose the same cost in `remove_zero_point` (104 s measured on a dev machine).
+
 ## MIGraphX 2.19 for ROCm 10.2.0
 
 ### Added

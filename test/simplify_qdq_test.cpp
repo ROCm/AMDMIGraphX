@@ -133,6 +133,125 @@ TEST_CASE(remove_qdq_only_runs_dce)
     EXPECT(m1 == m2);
 }
 
+// Block-quantized scale: a small literal broadcast up to the weight's shape.
+static migraphx::instruction_ref add_block_scale(migraphx::module& m,
+                                                 const std::vector<float>& values)
+{
+    auto lit = m.add_literal(
+        migraphx::literal{migraphx::shape{migraphx::shape::float_type, {4, 2}}, values});
+    auto unsq = m.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), lit);
+    auto mb =
+        m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {4, 2, 3}}}), unsq);
+    return m.add_instruction(migraphx::make_op("reshape", {{"dims", {4, 6}}}), mb);
+}
+
+TEST_CASE(remove_zero_block_scale)
+{
+    migraphx::shape s{migraphx::shape::int8_type, {4, 6}};
+
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto scale = add_block_scale(m1, std::vector<float>(8, 0.0f));
+        auto dq    = m1.add_instruction(migraphx::make_op("dequantizelinear"), x, scale);
+        m1.add_return({dq});
+    }
+
+    migraphx::module m2;
+    {
+        m2.add_parameter("x", s);
+        auto zero =
+            m2.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::float_type}, {0}});
+        auto mb =
+            m2.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {4, 6}}}), zero);
+        m2.add_return({mb});
+    }
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(keep_nonzero_block_scale)
+{
+    migraphx::shape s{migraphx::shape::int8_type, {4, 6}};
+    // All zero except the last block: the scale is not all zeros, the dequantizelinear stays.
+    std::vector<float> values(8, 0.0f);
+    values.back() = 0.5f;
+
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto scale = add_block_scale(m1, values);
+        auto dq    = m1.add_instruction(migraphx::make_op("dequantizelinear"), x, scale);
+        m1.add_return({dq});
+    }
+
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// Block-quantized zero point: a small int8 literal broadcast up to the weight's shape.
+static migraphx::instruction_ref add_block_zero_point(migraphx::module& m,
+                                                      const std::vector<std::int8_t>& values)
+{
+    auto lit = m.add_literal(
+        migraphx::literal{migraphx::shape{migraphx::shape::int8_type, {4, 2}}, values});
+    auto unsq = m.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), lit);
+    auto mb =
+        m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {4, 2, 3}}}), unsq);
+    return m.add_instruction(migraphx::make_op("reshape", {{"dims", {4, 6}}}), mb);
+}
+
+TEST_CASE(remove_zero_block_zero_point)
+{
+    migraphx::shape s{migraphx::shape::int8_type, {4, 6}};
+    std::vector<float> scale_values(8, 0.5f);
+
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto scale = add_block_scale(m1, scale_values);
+        auto zp    = add_block_zero_point(m1, std::vector<std::int8_t>(8, 0));
+        auto dq    = m1.add_instruction(migraphx::make_op("dequantizelinear"), x, scale, zp);
+        m1.add_return({dq});
+    }
+
+    migraphx::module m2;
+    {
+        auto x     = m2.add_parameter("x", s);
+        auto scale = add_block_scale(m2, scale_values);
+        auto dq    = m2.add_instruction(migraphx::make_op("dequantizelinear"), x, scale);
+        m2.add_return({dq});
+    }
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(keep_nonzero_block_zero_point)
+{
+    migraphx::shape s{migraphx::shape::int8_type, {4, 6}};
+    // All zero except the last block: the zero point is not all zeros, it stays.
+    std::vector<std::int8_t> zp_values(8, 0);
+    zp_values.back() = 3;
+
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto scale = add_block_scale(m1, std::vector<float>(8, 0.5f));
+        auto zp    = add_block_zero_point(m1, zp_values);
+        auto dq    = m1.add_instruction(migraphx::make_op("dequantizelinear"), x, scale, zp);
+        m1.add_return({dq});
+    }
+
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
 TEST_CASE(remove_qdq_preserve_shape_ops)
 {
     migraphx::shape input_shape{migraphx::shape::float_type, {4, 4}};

@@ -902,6 +902,25 @@ struct remove_qdq_pairs
     }
 };
 
+// Skip ops that only rearrange or repeat the elements of their single input, so that all elements
+// of the result are zero exactly when all elements of the source are. Block-quantized scales and
+// zero points are broadcast up to the weight's size; evaluating that copy costs seconds per
+// weight, while the source is tiny.
+instruction_ref skip_rearranging_ops(instruction_ref ins)
+{
+    static const std::unordered_set<std::string> rearranging_ops = {"reshape",
+                                                                    "squeeze",
+                                                                    "unsqueeze",
+                                                                    "multibroadcast",
+                                                                    "broadcast",
+                                                                    "transpose",
+                                                                    "contiguous"};
+    while(rearranging_ops.count(ins->name()) > 0 and ins->inputs().size() == 1 and
+          not ins->get_shape().dynamic() and ins->get_shape().elements() > 0)
+        ins = ins->inputs().front();
+    return ins;
+}
+
 void remove_zero_point(module& m)
 {
     for(auto ins : iterator_for(m))
@@ -913,7 +932,7 @@ void remove_zero_point(module& m)
         auto zp = ins->inputs().at(2);
         if(not zp->can_eval())
             continue;
-        auto a       = zp->eval();
+        auto a       = skip_rearranging_ops(zp)->eval();
         bool is_zero = false;
         a.visit([&](auto t) {
             is_zero = std::all_of(t.begin(), t.end(), [](auto x) { return float_equal(x, 0); });
@@ -935,7 +954,7 @@ void remove_zero_scales(module& m)
         auto scale = ins->inputs().at(1);
         if(not scale->can_eval())
             continue;
-        auto a         = scale->eval();
+        auto a         = skip_rearranging_ops(scale)->eval();
         bool all_zeros = false;
         a.visit([&](auto t) {
             all_zeros = std::all_of(t.begin(), t.end(), [](auto x) { return float_equal(x, 0); });

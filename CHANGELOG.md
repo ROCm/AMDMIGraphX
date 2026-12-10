@@ -16,6 +16,10 @@ Full documentation for MIGraphX is available at
 * Fixed the ONNX parser decoding `FLOAT8E4M3FNUZ` tensors stored in `int32_data` as numeric values instead of as 8-bit patterns.
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
 
+### Optimized
+
+* Improved convolution performance on large inputs by having the default `channels_auto` value of the `convolution_layout` backend option weigh each layout and contiguous copy by the bytes it moves instead of counting copies, so full-resolution activation copies no longer make it pick `channels_last` over a faster `channels_first` (#5503).
+
 ## MIGraphX 2.20 for ROCm 10.3.0
 
 ### Added
@@ -28,10 +32,14 @@ Full documentation for MIGraphX is available at
 * Added the `lds_carveout`, `mlir_num_ctas` and `mlir_warp_specialize` GPU backend options for MLIR kernels, also settable through `MIGRAPHX_GPU_OPTIONS`. They are requests to rocMLIR, which builds the candidates: `lds_carveout` (-1 for the driver default, or 0 to 100) is the LDS share of a shared L1/LDS pool that a kernel is compiled against and launched with, `mlir_num_ctas` (0, 1, 2, 4, 8 or 16; default 1) requests a workgroup-cluster size, and `mlir_warp_specialize` (`off`, `tune` or `force`; default `off`) requests warp-specialized candidates. The `mlir_num_ctas` and `mlir_warp_specialize` requests need a rocMLIR library with version 3 of the Rock C API and are ignored with a warning by older ones (#5613).
 * Added external weights for MXR files: `migraphx-driver --external-weights [N]` (`file_options::external_weights_threshold`, or `external_weights=N` in the Python `save`) saves each literal of at least N bytes (default `128K`; `K`, `M` and `G` suffixes accepted) to a separate weights file at 64-byte aligned offsets with an MD5 checksum, and loading maps the weights file read-only instead of reading it. Each save writes a new weights file `<stem>.<id><extension>` named after the base `<output>.data` (or `--external-weights-file`), publishes it before the MXR, and then deletes the weights files of the replaced MXR that are no longer referenced, so a loaded program never sees its weights change. Loading rejects external data files whose real location is outside the MXR's directory unless the directory is allowed with `--external-data-allow` (`file_options::external_data_allowed_paths`, `migraphx_file_options_add_external_data_allowed_path`, or `external_data_allowed_paths` in the Python `load`). `--reuse-external-data` saves references to the weights files the literals of a loaded MXR were read from. `migraphx-driver recompile` turns it on, together with `--external-weights`, for an MXR with external weights, so the recompiled MXR points at the weights file of the MXR it was recompiled from; setting `MIGRAPHX_RECOMPILE_INLINE_MXR` saves the weights as the given options say instead. `--verify-external-weights` checks the checksums on load as an integrity check against corruption (#5591).
 * Added `onnx_options::map_input_values` and the driver option `--input-value` to give an ONNX input values instead of making it a parameter, so an `If` on that input only parses the branch it takes, for example the merged decoder of a model with KV cache (#5548).
+* Added support for bounded data-dependent symbolic dimensions in `split_sym_dim`, including dynamic `NonZero`, `NonMaxSuppression`, `TopK`, `Concat`, `Reshape`, gather, and scatter graphs used by SSD and Mask R-CNN (#5450).
+* Added ONNX support for symbolic GroupQueryAttention and RotaryEmbedding inputs, run-time `k` for Trilu, symbolic Expand targets, and run-time symbolic Slice bounds.
+* Added OCP fp8 support for gfx1170, gfx1171, and gfx1172 (#5502).
 
 ### Changed
 
 * Changed symbolic evaluation of `add`, `sub`, `mul` and `div` to also compute int32 values, and of `convert` to also convert from `bool`, so sizes that tf2onnx computes in int32, such as the pad size after `NonMaxSuppression`, keep a symbolic or static dimension (#5511).
+* Changed fp8 `dot` and `quant_dot` to always run through MLIR on GPUs with fp8 support, instead of being converted to float when hipBLASLt is unavailable or left to hipBLASLt for large GEMMs (#5502).
 
 ### Resolved issues
 
@@ -63,6 +71,11 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX models whose sibling subgraphs (for example the bodies of two `Loop` nodes) use the same parameter names, which failed with "subgraph ... has parameter name ... existing in parent graph" (#5103).
 * Fixed parsing ONNX `Tile` with symbolic shapes when its repeats are computed from the `Shape` of a dynamic input and every repeat has a fixed value (#5575).
 * Fixed parsing ONNX `GatherElements` with indices that have a dynamic shape, which failed with "lens() called on a dynamic shape" (#5576).
+* Fixed out-of-process hiprtc compiles hanging on Windows: the `migraphx-hiprtc-driver` child could stay alive after writing its reply, because DLL detach deadlocked on compiler-library locks, so the parent never returned. The child now exits without running DLL detach.
+
+### Optimized
+
+* Optimized GPU kernels that use `uninitialized_buffer` for LDS by aligning it to at least 16 bytes by default, as clang does for plain arrays, so wide elements move with one LDS access; this recovers the ~20% FP32 `topk` slowdown introduced in #5324 (#5608).
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 
@@ -70,12 +83,9 @@ Full documentation for MIGraphX is available at
 
 * Added a binary cache for compiled GPU kernels: identical kernels within a model compile once, and setting the `MIGRAPHX_BINARY_CACHE` environment variable (or the `binary_cache` backend option) also persists them on disk so later compiles of the same kernels skip compilation entirely, in a directory or, for a path ending in `.db` or `.sqlite`, in a single SQLite database; a `binary_cache_verify` backend option recompiles reused kernels and fails if they differ.
 * Optimized GridSample by adding a GPU JIT kernel for the ONNX `nearest`, `linear`/`bilinear`, and `cubic`/`bicubic` modes, replacing the `concat`+`gathernd` decomposition in the ONNX parser for those modes (#5139).
-* Added support for bounded data-dependent symbolic dimensions in `split_sym_dim`, including dynamic `NonZero`, `NonMaxSuppression`, `TopK`, `Concat`, `Reshape`, gather, and scatter graphs used by SSD and Mask R-CNN (#5450).
 * Added the `split_sym_dim` pass, which specializes bounded symbolic dimensions into static `select_module` submodules (#5123).
-* Added ONNX support for symbolic GroupQueryAttention and RotaryEmbedding inputs, run-time `k` for Trilu, symbolic Expand targets, and run-time symbolic Slice bounds.
 * Added a `select_module_index` operator that runs one submodule chosen by a host integer. On GPU the index is a shared `hip::load_scalar`, and the select stays outside HIP graph capture (#5364).
 * Added support for elementwise operations whose corresponding non-literal symbolic dimensions use different expressions, while requiring literal dimensions to match exactly (#5388).
-* Added OCP fp8 support for gfx1170, gfx1171, and gfx1172 (#5502).
 
 ### Changed
 
@@ -85,7 +95,6 @@ Full documentation for MIGraphX is available at
 * Updated `eliminate_convert` to remove no-op and redundant nested `convert` instructions for dynamic and symbolic shapes (#5385).
 * Updated `nonmaxsuppression` kernel to use uint32_t bitmask instead of bool type to get around number of elements > uint32_t (#5302).
 * Enabled MLIR attention fusion by default on every GPU, not just gfx94x/gfx95x, gated per attention block on profitability: blocks whose head dim exceeds `attn_max_head_dim` (512 on wave64 devices, 256 on wave32) at kv lengths past `attn_wide_head_kv_len` (1024 on wave64, none on wave32), or with fewer than `attn_min_q_rows` total query rows (24 per CU), run as separate gemm and softmax kernels instead. The thresholds are configurable through the matching backend options, requesting `attention` in `MIGRAPHX_MLIR_USE_SPECIFIC_OPS` or the `mlir_use_specific_ops` backend option fuses every block regardless of the gate, and `!attention` in the backend option now disables the fusion on every device (#5405).
-* Changed fp8 `dot` and `quant_dot` to always run through MLIR on GPUs with fp8 support, instead of being converted to float when hipBLASLt is unavailable or left to hipBLASLt for large GEMMs (#5502).
 
 ### Resolved issues
 
@@ -95,16 +104,13 @@ Full documentation for MIGraphX is available at
 * Fixed `simplify_reshapes` generating invalid inverse shape transforms when moving an element-expanding shape-transform chain through a shared reduction (#5360).
 * Fixed non-standard GPU output layouts being exposed to integrations that require packed tensors (#5345).
 * Fixed mixed `uint8` and `int8` quantization (#5075).
-* Fixed out-of-process hiprtc compiles hanging on Windows: the `migraphx-hiprtc-driver` child could stay alive after writing its reply, because DLL detach deadlocked on compiler-library locks, so the parent never returned. The child now exits without running DLL detach.
 * Fixed flash-decoding rebuild for fused `@literal`/`@outline` and extra score-shaped `@param` inputs (#5114).
 
 ### Optimized
 
-* Improved convolution performance on large inputs by having the default `channels_auto` value of the `convolution_layout` backend option weigh each layout and contiguous copy by the bytes it moves instead of counting copies, so full-resolution activation copies no longer make it pick `channels_last` over a faster `channels_first` (#5503).
 * Optimized `dot` with repeated broadcasted input rows to evaluate one row and broadcast the result, avoiding large duplicate literals during constant propagation.
 * Added a `simplify_algebra` rewrite that folds `dot(a, b) + dot(a, c)` into `dot(a, b + c)` when `b` and `c` are constant, so one GEMM with half the weights replaces two GEMMs (or a double-width horizontally fused GEMM plus slices and an add) (#5415).
 * Reduced compile-time heap allocations in `simplify_algebra`, `simplify_reshapes`, and `fuse_pointwise`: `match::name` shares its name set across matcher copies, and read-only uses of an instruction's inputs bind a reference or move instead of copying the vector (#5362).
-* Optimized GPU kernels that use `uninitialized_buffer` for LDS by aligning it to at least 16 bytes by default, as clang does for plain arrays, so wide elements move with one LDS access; this recovers the ~20% FP32 `topk` slowdown introduced in #5324 (#5608).
 
 ### Removed
 

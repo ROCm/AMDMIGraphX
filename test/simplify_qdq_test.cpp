@@ -1633,12 +1633,24 @@ TEST_CASE(mobilenet_snippet)
     auto mod2 = create_module();
     run_pass(mod2);
 
-    auto match_qdq = migraphx::match::name("dequantizelinear")(
-        migraphx::match::arg(0)(migraphx::match::name("quantizelinear")));
-    auto ins1 = migraphx::match::find_match(mod1, match_qdq);
-    auto ins2 = migraphx::match::find_match(mod2, match_qdq);
-
-    EXPECT((ins1.result != mod1.end()) and (ins2.result == mod2.end()));
+    auto is_qdq = [](const migraphx::instruction& ins) {
+        return ins.name() == "dequantizelinear" and
+               ins.inputs().front()->name() == "quantizelinear";
+    };
+    // The pairs at the average pooling's input and output keep their rounding and clamping, all
+    // other pairs are removed
+    auto at_pooling = [](const migraphx::instruction& ins) {
+        auto outputs = ins.outputs();
+        return ins.inputs().front()->inputs().front()->name() == "pooling" or
+               std::any_of(outputs.begin(), outputs.end(), [](auto out) {
+                   return out->name() == "pooling";
+               });
+    };
+    EXPECT(std::any_of(mod1.begin(), mod1.end(), is_qdq));
+    EXPECT(std::count_if(mod2.begin(), mod2.end(), is_qdq) == 2);
+    EXPECT(std::all_of(mod2.begin(), mod2.end(), [&](const auto& ins) {
+        return not is_qdq(ins) or at_pooling(ins);
+    }));
     EXPECT(any_of(mod1, &is_convolution));
     EXPECT(none_of(mod2, &is_convolution));
     EXPECT(any_of(mod1, &is_dot));
@@ -3802,6 +3814,255 @@ TEST_CASE(concat_correctness)
     auto rv1 = p1.eval({{"x1", x1}, {"x2", x2}}).back().to_vector<std::uint8_t>();
     auto rv2 = p2.eval({{"x1", x1}, {"x2", x2}}).back().to_vector<std::uint8_t>();
     EXPECT(rv1 == rv2);
+}
+
+TEST_CASE(pooling_quantized)
+{
+    migraphx::shape sx{migraphx::shape::float_type, {1, 2, 4, 4}};
+    migraphx::shape so{migraphx::shape::uint8_type, {1, 2, 1, 1}};
+
+    migraphx::module m1;
+    {
+        auto x      = m1.add_parameter("x", sx);
+        auto scale1 = m1.add_literal(0.02f);
+        auto zp1    = m1.add_literal(std::uint8_t{10});
+        auto scale2 = m1.add_literal(0.03f);
+        auto zp2    = m1.add_literal(std::uint8_t{20});
+
+        auto q1   = add_quantize_op(m1, "quantizelinear", x, scale1, zp1);
+        auto d1   = add_quantize_op(m1, "dequantizelinear", q1, scale1, zp1);
+        auto pool = m1.add_instruction(
+            migraphx::make_op("pooling",
+                              {{"mode", migraphx::op::pooling_mode::average}, {"lengths", {4, 4}}}),
+            d1);
+        auto q2 = add_quantize_op(m1, "quantizelinear", pool, scale2, zp2);
+        m1.add_return({q2});
+    }
+
+    migraphx::module m2;
+    {
+        auto x      = m2.add_parameter("x", sx);
+        auto scale1 = m2.add_literal(0.02f);
+        auto zp1    = m2.add_literal(std::uint8_t{10});
+        auto scale2 = m2.add_literal(0.03f);
+        auto zp2    = m2.add_literal(std::uint8_t{20});
+        auto one    = m2.add_literal(1.0f);
+
+        auto q1    = add_quantize_op(m2, "quantizelinear", x, scale1, zp1);
+        auto zp1_b = broadcast_shift(m2, zp1, sx.lens());
+        auto ratio = m2.add_instruction(migraphx::make_op("div"), scale1, scale2);
+        auto d1    = add_quantize_op(m2, "dequantizelinear", q1, ratio, zp1_b);
+        auto zp2_b = broadcast_shift(m2, zp2, so.lens());
+        auto pool  = m2.add_instruction(
+            migraphx::make_op("pooling",
+                              {{"mode", migraphx::op::pooling_mode::average}, {"lengths", {4, 4}}}),
+            d1);
+        auto q2 = add_quantize_op(m2, "quantizelinear", pool, one, zp2_b);
+        m2.add_return({q2});
+    }
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// fp16 scales: the folded scale s1/s (1024 here) would overflow fp16 inputs before the averaging,
+// so the rewritten pooling runs in float
+TEST_CASE(pooling_quantized_fp16_scales)
+{
+    migraphx::shape sx{migraphx::shape::half_type, {1, 2, 4, 4}};
+    migraphx::shape so{migraphx::shape::uint8_type, {1, 2, 1, 1}};
+    migraphx::literal half_scale1{migraphx::shape{migraphx::shape::half_type}, {1.0f}};
+    migraphx::literal half_scale2{migraphx::shape{migraphx::shape::half_type}, {1.0f / 1024}};
+
+    migraphx::module m1;
+    {
+        auto x      = m1.add_parameter("x", sx);
+        auto scale1 = m1.add_literal(half_scale1);
+        auto zp1    = m1.add_literal(std::uint8_t{128});
+        auto scale2 = m1.add_literal(half_scale2);
+        auto zp2    = m1.add_literal(std::uint8_t{20});
+
+        auto q1   = add_quantize_op(m1, "quantizelinear", x, scale1, zp1);
+        auto d1   = add_quantize_op(m1, "dequantizelinear", q1, scale1, zp1);
+        auto pool = m1.add_instruction(
+            migraphx::make_op("pooling",
+                              {{"mode", migraphx::op::pooling_mode::average}, {"lengths", {4, 4}}}),
+            d1);
+        auto q2 = add_quantize_op(m1, "quantizelinear", pool, scale2, zp2);
+        m1.add_return({q2});
+    }
+
+    migraphx::module m2;
+    {
+        auto x      = m2.add_parameter("x", sx);
+        auto scale1 = m2.add_literal(half_scale1);
+        auto zp1    = m2.add_literal(std::uint8_t{128});
+        auto scale2 = m2.add_literal(half_scale2);
+        auto zp2    = m2.add_literal(std::uint8_t{20});
+        auto one    = m2.add_literal(1.0f);
+
+        auto q1       = add_quantize_op(m2, "quantizelinear", x, scale1, zp1);
+        auto zp1_b    = broadcast_shift(m2, zp1, sx.lens());
+        auto scale1_f = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), scale1);
+        auto scale2_f = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), scale2);
+        auto ratio = m2.add_instruction(migraphx::make_op("div"), scale1_f, scale2_f);
+        auto d1    = add_quantize_op(m2, "dequantizelinear", q1, ratio, zp1_b);
+        auto zp2_b = broadcast_shift(m2, zp2, so.lens());
+        auto pool  = m2.add_instruction(
+            migraphx::make_op("pooling",
+                              {{"mode", migraphx::op::pooling_mode::average}, {"lengths", {4, 4}}}),
+            d1);
+        auto q2 = add_quantize_op(m2, "quantizelinear", pool, one, zp2_b);
+        m2.add_return({q2});
+    }
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// The output scale is computed after the dequantizelinear, where the folded scale is inserted, so
+// the rewrite uses its value
+TEST_CASE(pooling_quantized_late_output_scale)
+{
+    migraphx::shape sx{migraphx::shape::float_type, {1, 2, 4, 4}};
+    migraphx::shape so{migraphx::shape::uint8_type, {1, 2, 1, 1}};
+
+    migraphx::module m1;
+    {
+        auto x      = m1.add_parameter("x", sx);
+        auto scale1 = m1.add_literal(0.02f);
+        auto zp1    = m1.add_literal(std::uint8_t{10});
+        auto scale2 = m1.add_literal(0.03);
+        auto zp2    = m1.add_literal(std::uint8_t{20});
+
+        auto q1       = add_quantize_op(m1, "quantizelinear", x, scale1, zp1);
+        auto d1       = add_quantize_op(m1, "dequantizelinear", q1, scale1, zp1);
+        auto scale2_f = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), scale2);
+        auto pool = m1.add_instruction(
+            migraphx::make_op("pooling",
+                              {{"mode", migraphx::op::pooling_mode::average}, {"lengths", {4, 4}}}),
+            d1);
+        auto q2 = add_quantize_op(m1, "quantizelinear", pool, scale2_f, zp2);
+        m1.add_return({q2});
+    }
+
+    migraphx::module m2;
+    {
+        auto x      = m2.add_parameter("x", sx);
+        auto scale1 = m2.add_literal(0.02f);
+        auto zp1    = m2.add_literal(std::uint8_t{10});
+        auto zp2    = m2.add_literal(std::uint8_t{20});
+        auto scale2 = m2.add_literal(0.03f);
+        auto one    = m2.add_literal(1.0f);
+
+        auto q1    = add_quantize_op(m2, "quantizelinear", x, scale1, zp1);
+        auto zp1_b = broadcast_shift(m2, zp1, sx.lens());
+        auto ratio = m2.add_instruction(migraphx::make_op("div"), scale1, scale2);
+        auto d1    = add_quantize_op(m2, "dequantizelinear", q1, ratio, zp1_b);
+        auto zp2_b = broadcast_shift(m2, zp2, so.lens());
+        auto pool  = m2.add_instruction(
+            migraphx::make_op("pooling",
+                              {{"mode", migraphx::op::pooling_mode::average}, {"lengths", {4, 4}}}),
+            d1);
+        auto q2 = add_quantize_op(m2, "quantizelinear", pool, one, zp2_b);
+        m2.add_return({q2});
+    }
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// Two pools in a row with the same scale: rewriting the second pool too would make the pair
+// between them q(1) -> dq(1), which remove_qdq_pairs would remove with its rounding. Only the
+// first pool is rewritten; the pair q(1) -> dq(0.5) between them stays.
+TEST_CASE(pooling_quantized_consecutive)
+{
+    migraphx::shape sx{migraphx::shape::float_type, {1, 1, 4, 4}};
+    migraphx::shape s1{migraphx::shape::uint8_type, {1, 1, 2, 2}};
+
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", sx);
+        auto scale = m1.add_literal(0.5f);
+        auto zp    = m1.add_literal(std::uint8_t{10});
+
+        auto q1 = add_quantize_op(m1, "quantizelinear", x, scale, zp);
+        auto d1 = add_quantize_op(m1, "dequantizelinear", q1, scale, zp);
+        auto pool1 =
+            m1.add_instruction(migraphx::make_op("pooling",
+                                                 {{"mode", migraphx::op::pooling_mode::average},
+                                                  {"lengths", {2, 2}},
+                                                  {"stride", {2, 2}}}),
+                               d1);
+        auto q2    = add_quantize_op(m1, "quantizelinear", pool1, scale, zp);
+        auto d2    = add_quantize_op(m1, "dequantizelinear", q2, scale, zp);
+        auto pool2 = m1.add_instruction(
+            migraphx::make_op("pooling",
+                              {{"mode", migraphx::op::pooling_mode::average}, {"lengths", {2, 2}}}),
+            d2);
+        auto q3 = add_quantize_op(m1, "quantizelinear", pool2, scale, zp);
+        m1.add_return({q3});
+    }
+
+    migraphx::module m2;
+    {
+        auto x     = m2.add_parameter("x", sx);
+        auto scale = m2.add_literal(0.5f);
+        auto zp    = m2.add_literal(std::uint8_t{10});
+        auto one   = m2.add_literal(1.0f);
+
+        auto q1    = add_quantize_op(m2, "quantizelinear", x, scale, zp);
+        auto zp_b1 = broadcast_shift(m2, zp, sx.lens());
+        auto ratio = m2.add_instruction(migraphx::make_op("div"), scale, scale);
+        auto d1    = add_quantize_op(m2, "dequantizelinear", q1, ratio, zp_b1);
+        auto zp_b2 = broadcast_shift(m2, zp, s1.lens());
+        auto pool1 =
+            m2.add_instruction(migraphx::make_op("pooling",
+                                                 {{"mode", migraphx::op::pooling_mode::average},
+                                                  {"lengths", {2, 2}},
+                                                  {"stride", {2, 2}}}),
+                               d1);
+        auto q2    = add_quantize_op(m2, "quantizelinear", pool1, one, zp_b2);
+        auto d2    = add_quantize_op(m2, "dequantizelinear", q2, scale, zp);
+        auto pool2 = m2.add_instruction(
+            migraphx::make_op("pooling",
+                              {{"mode", migraphx::op::pooling_mode::average}, {"lengths", {2, 2}}}),
+            d2);
+        auto q3 = add_quantize_op(m2, "quantizelinear", pool2, scale, zp);
+        m2.add_return({q3});
+    }
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// Max pooling commutes with the quantize rounding and clamp, so it is left to remove_qdq_pairs.
+TEST_CASE(pooling_max_not_rewritten)
+{
+    migraphx::shape sh{migraphx::shape::uint8_type, {1, 2, 4, 4}};
+
+    migraphx::module m1;
+    {
+        auto x      = m1.add_parameter("x", sh);
+        auto scale1 = m1.add_literal(0.02f);
+        auto zp1    = m1.add_literal(std::uint8_t{10});
+        auto scale2 = m1.add_literal(0.03f);
+        auto zp2    = m1.add_literal(std::uint8_t{20});
+
+        auto d1   = add_quantize_op(m1, "dequantizelinear", x, scale1, zp1);
+        auto pool = m1.add_instruction(
+            migraphx::make_op("pooling",
+                              {{"mode", migraphx::op::pooling_mode::max}, {"lengths", {4, 4}}}),
+            d1);
+        auto q = add_quantize_op(m1, "quantizelinear", pool, scale2, zp2);
+        m1.add_return({q});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

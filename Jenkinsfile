@@ -343,10 +343,137 @@ def setupstaticdriver = {
     unstash 'migraphx-static-driver'
 }
 
-pipeline {
-    agent {
-        label "(rocmtest || migraphx)"
+// ---- Fork PR approval gate ------------------------------------------------------------------
+// A PR from a fork runs only after a maintainer has approved it on GitHub. It is the same
+// approval that lets the PR's GitHub Actions run, so one approval covers both CIs:
+//   - "Approve and run" on the PR's GitHub Actions run, when GitHub held it for approval, or
+//   - "Re-run all jobs" on the PR's GitHub Actions ci run, when GitHub did not hold it.
+// Either creates a new attempt of the ci run, triggered by the maintainer. Both need write
+// access, so the PR author cannot approve their own PR. Every new commit needs a new approval.
+// PRs from branches of this repository, and forks by org members and collaborators, run
+// without approval, as in GitHub Actions.
+//
+// A waiting build holds no executor: every GATE_POLL_MINUTES it checks GitHub on any node for a
+// few seconds. It stops as NOT_BUILT when the PR is closed or gets a newer commit (Jenkins
+// builds that commit separately), and gives up after GATE_MAX_WAIT_HOURS. Fork PRs show the
+// gate's state in the "Jenkins - CI gate" commit status.
+GITHUB_REPO = 'ROCm/AMDMIGraphX'
+GATE_NODE_LABEL = '(rocmtest || migraphx)'
+GATE_STATUS_CONTEXT = 'Jenkins - CI gate'
+GATE_POLL_MINUTES = 10
+GATE_MAX_WAIT_HOURS = 168
+
+def githubGet(String path) {
+    def response = ''
+    withCredentials([usernamePassword(credentialsId: "${env.migraphx_ci_creds}", usernameVariable: 'USERNAME', passwordVariable: 'TOKEN')]) {
+        response = sh(returnStdout: true, script: """
+            curl -sSf -L --retry 3 \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer \$TOKEN" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "https://api.github.com/repos/${GITHUB_REPO}/${path}"
+        """).trim()
     }
+    return response
+}
+
+@NonCPS
+def parsePullRequest(String text) {
+    def pr = new groovy.json.JsonSlurper().parseText(text)
+    return [
+        state        : pr.state as String,
+        headSha      : pr.head?.sha as String,
+        headRepo     : pr.head?.repo?.full_name as String,  // null when the fork was deleted
+        author       : pr.user?.login as String,
+        trustedAuthor: ['OWNER', 'MEMBER', 'COLLABORATOR'].contains(pr.author_association),
+    ]
+}
+
+// The maintainer who approved or re-ran a GitHub Actions ci run of this commit, or null.
+// GitHub reports a run that waits for approval as completed / action_required.
+@NonCPS
+def githubActionsApprover(String text, String author) {
+    def runs = new groovy.json.JsonSlurper().parseText(text).workflow_runs ?: []
+    def approved = runs.find { run ->
+        run.conclusion != 'action_required' && (run.run_attempt ?: 1) > 1 &&
+            run.triggering_actor?.login && run.triggering_actor.login != author
+    }
+    return approved?.triggering_actor?.login as String
+}
+
+// [action: 'run' | 'wait' | 'stop', fork: bool, reason: ...] for the PR build of commit `sha`.
+def gateDecision(String sha) {
+    def pr = parsePullRequest(githubGet("pulls/${env.CHANGE_ID}"))
+    if (pr.state != 'open') {
+        return [action: 'stop', fork: false, reason: 'PR is closed']
+    }
+    if (sha && pr.headSha != sha) {
+        return [action: 'stop', fork: false, reason: "PR has a newer commit ${pr.headSha}, built separately"]
+    }
+    if (pr.headRepo == GITHUB_REPO) {
+        return [action: 'run', fork: false, reason: 'PR from a branch of this repository']
+    }
+    if (pr.trustedAuthor) {
+        return [action: 'run', fork: true, reason: 'Fork PR by an org member or collaborator']
+    }
+    def runs = githubGet("actions/workflows/ci.yaml/runs?event=pull_request&head_sha=${pr.headSha}&per_page=20")
+    def approver = githubActionsApprover(runs, pr.author)
+    return approver
+        ? [action: 'run', fork: true, reason: "Fork PR approved by ${approver}"]
+        : [action: 'wait', fork: true, reason: 'Fork PR: waiting for a maintainer to approve its GitHub Actions ci run']
+}
+
+// Waits until this build may run; returns the final decision.
+def ciGate() {
+    if (!env.CHANGE_ID) {
+        return [action: 'run', reason: "Branch build of ${env.BRANCH_NAME}"]
+    }
+
+    def sha = null
+    def posted = null
+    def maxPolls = (GATE_MAX_WAIT_HOURS * 60 / GATE_POLL_MINUTES) as int
+    int poll = 0
+    while (true) {
+        poll++
+        def decision = null
+        node(GATE_NODE_LABEL) {
+            try {
+                sha = sha ?: resolveSha()   // may need a workspace
+                decision = gateDecision(sha)
+                if (sha && decision.fork && decision.reason != posted) {
+                    setCommitStatus(sha, decision.action == 'run' ? 'success' : 'pending', GATE_STATUS_CONTEXT, decision.reason)
+                    posted = decision.reason
+                }
+            } catch (InterruptedException ex) {
+                throw ex   // aborted
+            } catch (Exception ex) {
+                // A GitHub API error must neither fail nor start the build: check again soon.
+                echo "CI gate: could not check the PR: ${ex.message}"
+                decision = [action: 'retry', fork: false, reason: 'GitHub API error']
+            }
+        }
+        if (decision.action == 'run' || decision.action == 'stop') {
+            return decision
+        }
+        if (poll >= maxPolls) {
+            def reason = "Gave up after waiting ${GATE_MAX_WAIT_HOURS}h: push a commit or rebuild"
+            if (sha && posted) {
+                node(GATE_NODE_LABEL) {
+                    setCommitStatus(sha, 'error', GATE_STATUS_CONTEXT, reason)
+                }
+            }
+            return [action: 'stop', reason: reason]
+        }
+        def minutes = decision.action == 'retry' ? 1 : GATE_POLL_MINUTES
+        echo "CI gate: ${decision.reason}. Checking again in ${minutes} minute(s)."
+        sleep(time: minutes, unit: 'MINUTES')
+    }
+}
+
+pipeline {
+    // No pipeline-wide agent: a fork PR can wait days for approval in the CI gate and must not
+    // hold an executor meanwhile. Every stage that needs a node asks for its own.
+    agent none
 
     options {
         skipDefaultCheckout()
@@ -358,7 +485,29 @@ pipeline {
     }
 
     stages {
+        stage('CI gate') {
+            steps {
+                script {
+                    def decision = ciGate()
+                    echo "CI gate: ${decision.reason}"
+                    env.CI_RUN = decision.action == 'run' ? 'true' : 'false'
+                    if (env.CI_RUN == 'false') {
+                        currentBuild.result = 'NOT_BUILT'
+                    }
+                }
+            }
+        }
+
+        // Later stages test CI_RUN != 'false' (not == 'true') so "Restart from Stage", which
+        // skips the CI gate, still runs them.
         stage('Check image') {
+            agent {
+                label "(rocmtest || migraphx)"
+            }
+            when {
+                beforeAgent true
+                expression { env.CI_RUN != 'false' }
+            }
             steps {
                 script {
                     autoSetGitStatus(credentialsId: "${env.migraphx_ci_creds}", gitHubContext: "Jenkins - Check image", account: 'ROCm', repo: 'AMDMIGraphX', description: 'Checking image', failureDescription: 'Failed to check image', successDescription: 'Image check succeeded') {
@@ -376,12 +525,21 @@ pipeline {
                     }
                 }
             }
+            post {
+                always {
+                    cleanWs()
+                }
+            }
         }
 
 
         stage('Build image') {
+            agent {
+                label "(rocmtest || migraphx)"
+            }
             when {
-                expression { env.IMAGE_EXISTS == 'false' || params.FORCE_DOCKER_IMAGE_BUILD }
+                beforeAgent true
+                expression { env.CI_RUN != 'false' && (env.IMAGE_EXISTS == 'false' || params.FORCE_DOCKER_IMAGE_BUILD) }
             }
             steps {
                 script {
@@ -403,10 +561,18 @@ pipeline {
                     }
                 }
             }
+            post {
+                always {
+                    cleanWs()
+                }
+            }
         }
 
 
         stage('Tests') {
+            when {
+                expression { env.CI_RUN != 'false' }
+            }
             parallel {
                 stage('All Targets Release') {
                     agent {
@@ -558,6 +724,13 @@ pipeline {
             }
         }
         stage('Check ORT image') {
+            agent {
+                label "(rocmtest || migraphx)"
+            }
+            when {
+                beforeAgent true
+                expression { env.CI_RUN != 'false' }
+            }
             steps {
                 script {
                     autoSetGitStatus(credentialsId: "${env.migraphx_ci_creds}", gitHubContext: "Jenkins - Check ORT image", account: 'ROCm', repo: 'AMDMIGraphX', description: 'Checking ORT image', failureDescription: 'Failed to check ORT image', successDescription: 'ORT image check succeeded') {
@@ -574,11 +747,20 @@ pipeline {
                     }
                 }
             }
+            post {
+                always {
+                    cleanWs()
+                }
+            }
         }
 
         stage('Build ORT image') {
+            agent {
+                label "(rocmtest || migraphx)"
+            }
             when {
-                expression { env.IMAGE_EXISTS_ORT == 'false' || params.FORCE_DOCKER_IMAGE_BUILD }
+                beforeAgent true
+                expression { env.CI_RUN != 'false' && (env.IMAGE_EXISTS_ORT == 'false' || params.FORCE_DOCKER_IMAGE_BUILD) }
             }
             steps {
                 script {
@@ -600,9 +782,17 @@ pipeline {
                     }
                 }
             }
+            post {
+                always {
+                    cleanWs()
+                }
+            }
         }
 
         stage('ONNX Runtime Tests') {
+            when {
+                expression { env.CI_RUN != 'false' }
+            }
             parallel {
                 stage('ONNX Runtime Tests') {
                     agent {
@@ -642,12 +832,6 @@ pipeline {
                     }
                 }
             }
-        }
-    }
-
-    post {
-        always {
-            cleanWs()
         }
     }
 }

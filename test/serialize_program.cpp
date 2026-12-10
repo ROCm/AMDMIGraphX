@@ -175,8 +175,9 @@ TEST_CASE(parameter_added_after_load)
     EXPECT(p2.get_parameter_names() == std::vector<std::string>{"x", "y", "w"});
 }
 
-// Drops the "order" of every @param operator, as in a file saved before it was reflected
-static migraphx::value strip_param_order(const migraphx::value& v)
+// Drops the "order" of every @param operator, as in a file saved before it was reflected.
+// With to_node it stays on the node, as #5643-era builds saved it.
+static migraphx::value strip_param_order(const migraphx::value& v, bool to_node = false)
 {
     if(v.is_object())
     {
@@ -185,15 +186,17 @@ static migraphx::value strip_param_order(const migraphx::value& v)
         {
             if(e.get_key() == "order" and v.contains("parameter"))
                 continue;
-            r[e.get_key()] = strip_param_order(e);
+            r[e.get_key()] = strip_param_order(e, to_node);
         }
+        if(to_node and v.contains("operator") and v.at("operator").contains("order"))
+            r["order"] = v.at("operator").at("order");
         return r;
     }
     if(v.is_array())
     {
         std::vector<migraphx::value> a;
-        std::transform(v.begin(), v.end(), std::back_inserter(a), [](const auto& e) {
-            return strip_param_order(e);
+        std::transform(v.begin(), v.end(), std::back_inserter(a), [&](const auto& e) {
+            return strip_param_order(e, to_node);
         });
         return migraphx::value(a);
     }
@@ -215,6 +218,22 @@ TEST_CASE(parameter_without_order_keeps_file_position)
     EXPECT(names == std::vector<std::string>{"y", "x"});
     p2.sort();
     EXPECT(p2.get_parameter_names() == names);
+}
+
+TEST_CASE(parameter_order_on_node_loads)
+{
+    migraphx::program p1;
+    auto* mm1 = p1.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2}};
+    auto x   = mm1->add_parameter("x", s);
+    auto y   = mm1->add_parameter("y", s);
+    auto z   = mm1->add_parameter("z", s);
+    auto add = mm1->add_instruction(migraphx::make_op("add"), x, y);
+    mm1->add_return({mm1->add_instruction(migraphx::make_op("sub"), add, z)});
+
+    migraphx::program p2;
+    p2.from_value(strip_param_order(p1.to_value(), true));
+    EXPECT(p2.get_parameter_names() == std::vector<std::string>{"x", "y", "z"});
 }
 
 TEST_CASE(symbolic_shape_msgpack_roundtrip)

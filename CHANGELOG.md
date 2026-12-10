@@ -41,10 +41,12 @@ Full documentation for MIGraphX is available at
 ### Changed
 
 * Changed symbolic evaluation of `add`, `sub`, `mul` and `div` to also compute int32 values, and of `convert` to also convert from `bool`, so sizes that tf2onnx computes in int32, such as the pad size after `NonMaxSuppression`, keep a symbolic or static dimension (#5511).
+* Changed `module::get_parameters` to return the parameters in their parameter order, the same order as `get_parameter_names`, and saved programs to store that order as part of the `@param` operator.
 * Changed fp8 `dot` and `quant_dot` to always run through MLIR on GPUs with fp8 support, instead of being converted to float when hipBLASLt is unavailable or left to hipBLASLt for large GEMMs (#5502).
 
 ### Resolved issues
 
+* Fixed the benchmark MXR files that `MIGRAPHX_GPU_DUMP_BENCHMARK_MXR` dumps for split-K MLIR GEMM candidates failing to run with "Not computable: gpu::precompile_op", so split-K candidates were never timed and never chosen. Compiling the zero fill that a split-K kernel needs left the replaced `gpu::precompile_op` behind in the saved program. It is now removed before the program is saved.
 * Fixed the names of the main module output parameters for output index 10 and higher, which are zero padded (for example `main:#output_:00010`) since ROCm 7.14, so a lookup of `main:#output_10` with `offload_copy=false` failed. The names are again `main:#output_10` and so on, as in ROCm 7.2 (#5628).
 * Fixed MLIR kernels with a cluster size above one, which exhaustive tuning can pick, being launched without their cluster size, so they could compute wrong output. They are now launched with `hipDrvLaunchKernelEx` and their cluster size (#5613).
 * Fixed `dynamic_loader` treating a successful `dlopen` as a failed load when a library constructor leaves a stale `dlerror` message pending. This made loading `libmigraphx_gpu` fail, and the ONNX Runtime MIGraphX EP fall back to the CPU, with the ROCm runtimes where rocprofiler-register's failed `rocprofiler_configure` lookup is no longer followed by a successful `dlsym`.

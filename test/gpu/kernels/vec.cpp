@@ -122,7 +122,7 @@ TEST_CASE(vec_dot_int8_int32_sum)
 {
     migraphx::vec<migraphx::int8_t, 4> x = {100, 100, 100, -100};
     migraphx::vec<migraphx::int8_t, 4> y = {100, 100, 100, 100};
-    auto result                = migraphx::vec_dot(x, y);
+    auto result                          = migraphx::vec_dot(x, y);
     EXPECT(migraphx::is_same<decltype(result), migraphx::int32_t>{});
     EXPECT(result == 20000);
 }

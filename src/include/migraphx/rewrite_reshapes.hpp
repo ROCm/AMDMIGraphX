@@ -38,6 +38,7 @@
 #include <migraphx/algorithm.hpp>
 #include <migraphx/ranges.hpp>
 #include <algorithm>
+#include <numeric>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -453,6 +454,12 @@ struct rewrite_reshapes
                desc.elements() != (rebase ? elements(dims2) : x_ins->get_shape().elements()))
                 return;
 
+            // A chain that splits an axis into unit dims (an unsqueeze after a reduced axis) gives
+            // common dims that drop that axis's elements, so the axes map names axes the
+            // transformed input does not have
+            if(not axes_keep_lens(dims2, desc.common_dims(dims2), desc.common_axes_map_from_src()))
+                return;
+
             // cppcheck-suppress knownConditionTrueFalse
             if(not supports(x_ins, desc.common_dims(dims2), desc.common_axes_map_from_src()))
                 return;
@@ -481,6 +488,26 @@ struct rewrite_reshapes
             // In the expand case the other inputs already hold the broadcast
             // axes as data, so they are reshaped rather than broadcast
             cr.apply(mpm, new_x_ins, expand, broadcast_x);
+        }
+
+        /// Whether each non-unit axis of dims is the product of the common dims its axes map entry
+        /// names. A unit axis may grow, since a broadcast expands it.
+        static bool axes_keep_lens(const std::vector<std::size_t>& dims,
+                                   const std::vector<std::size_t>& cdims,
+                                   const std::vector<std::vector<std::size_t>>& axes_map)
+        {
+            if(axes_map.size() != dims.size())
+                return true;
+            return std::equal(
+                axes_map.begin(), axes_map.end(), dims.begin(), [&](const auto& axes, auto len) {
+                    return all_of(axes, [&](auto axis) { return axis < cdims.size(); }) and
+                           (len == 1 or std::accumulate(axes.begin(),
+                                                        axes.end(),
+                                                        std::size_t{1},
+                                                        [&](auto product, auto axis) {
+                                                            return product * cdims[axis];
+                                                        }) == len);
+                });
         }
 
         static bool same_dims(instruction_ref ins)

@@ -1417,6 +1417,50 @@ TEST_CASE(reduce_squeeze_unsqueeze_pointwise1)
     EXPECT(p1 == p2);
 }
 
+// The unsqueeze appends a unit axis after the last reduced axis, so the chain splits that axis
+// into two unit dims. They cannot hold the reduced axis, so the reshapes must not be rewritten
+// (the remapped reduce axes named an axis the rank-7 input does not have).
+TEST_CASE(reduce_unsqueeze_squeeze_pointwise_unit_split)
+{
+    migraphx::shape s1{migraphx::shape::float_type, {2, 1, 32, 40, 16, 1, 16}};
+    migraphx::shape s2{migraphx::shape::float_type, {2, 32, 1, 1, 1, 1, 1}};
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto x   = mm->add_parameter("x", s1);
+        auto y   = mm->add_parameter("y", s2);
+        auto rsum =
+            mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {3, 4, 5, 6}}}), x);
+        auto unsqueeze = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {7}}}), rsum);
+        auto squeeze =
+            mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {1}}}), unsqueeze);
+        auto add = add_pointwise(p1, "main:pointwise0", {squeeze, y}, single_pointwise("add"));
+        mm->add_return({add});
+    }
+    run_pass(p1);
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto x   = mm->add_parameter("x", s1);
+        auto y   = mm->add_parameter("y", s2);
+        auto rsum =
+            add_reduce(p2,
+                       "main:reduce_sum0",
+                       {x},
+                       {3, 4, 5, 6},
+                       [&](auto* rm, const auto& inputs, const auto& axes) {
+                           return rm->add_instruction(
+                               migraphx::make_op("reduce_sum", {{"axes", axes}}), inputs[0]);
+                       });
+        auto unsqueeze = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {7}}}), rsum);
+        auto squeeze =
+            mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {1}}}), unsqueeze);
+        auto add = add_pointwise(p2, "main:pointwise0", {squeeze, y}, single_pointwise("add"));
+        mm->add_return({add});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
 TEST_CASE(reduce_reshape_reduce)
 {
     migraphx::shape s1{migraphx::shape::float_type, {2, 32, 4096}};

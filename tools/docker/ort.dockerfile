@@ -13,8 +13,7 @@ RUN apt-get update && apt-get install -y software-properties-common gnupg2 --no-
 # Add rocm repository
 RUN sh -c 'echo deb [arch=amd64 signed-by=/etc/apt/keyrings/amdrocm.gpg] https://stable.repo.amd.com/rocm/core/packages/ubuntu2404 stable main > /etc/apt/sources.list.d/rocm.list'
 
-# Temporary: github.com/microsoft/onnxruntime is unavailable (404). Revert once it is public again.
-ARG ONNXRUNTIME_REPO=https://github.com/ROCm/onnxruntime
+ARG ONNXRUNTIME_REPO=https://github.com/microsoft/onnxruntime
 ARG ONNXRUNTIME_BRANCH=main
 
 WORKDIR /

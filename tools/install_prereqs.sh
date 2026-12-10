@@ -253,7 +253,13 @@ fi
 # Install pipx from pip rather than the distro package. The distro pipx depends
 # on python3-packaging, and a dpkg-owned copy of packaging cannot be uninstalled
 # by pip when requirements-py.txt pins a different version.
-pip3 install setuptools wheel pipx
+#
+# pipx 1.19.3 made `pipx inject -r` fail when the requirements list packages
+# already present in the venv ("already installed without a recorded source"),
+# which breaks the doc-requirements inject in the Dockerfile. The upper bound
+# (rather than an exact pin) still lets hosts with an older python (e.g. 3.6)
+# resolve a pipx release that supports them.
+pip3 install setuptools wheel "pipx<1.19.3"
 
 # Install apps to the global location so any user can run them. On SLES pipx
 # runs under python 3.6 where pipx 0.16 has no --global flag; there the global

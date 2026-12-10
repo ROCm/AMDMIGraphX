@@ -396,18 +396,23 @@ struct pipeline_factory
         };
     }
 
-    // Requesting "attention" (env var or mlir_use_specific_ops) fuses every attention block,
-    // bypassing the profitability gate; otherwise the gate picks fused or separate per block.
+    // Requesting "attention" (env var or mlir_use_specific_ops) fuses attention blocks with any
+    // number of q rows, but keeps the head-dim limit: the ONNX Runtime EP always requests
+    // attention, and wide heads (SD VAE, head dim 512) run several times slower fused on wave32.
+    // Otherwise the gate picks fused or separate per block.
     // fp8 dots are never fused into attention because rocMLIR does not support fp8 attention.
     fuse_attention make_fuse_attention() const
     {
+        const auto& ctx = *get_context();
         if(mlir_attention_requested(backend_opts.mlir_use_specific_ops))
-            return {.attn_enabled           = true,
-                    .attn_max_head_dim      = std::numeric_limits<std::size_t>::max(),
+            return {.attn_enabled = true,
+                    .attn_max_head_dim =
+                        option_or(backend_opts.attn_max_head_dim, default_attn_max_head_dim(ctx)),
                     .attn_min_q_rows        = 1,
+                    .attn_wide_head_kv_len  = option_or(backend_opts.attn_wide_head_kv_len,
+                                                        default_attn_wide_head_kv_len(ctx)),
                     .unsupported_types      = fp8_types{}.get(),
                     .flash_decoding_enabled = mlir_flash_decoding_enabled()};
-        const auto& ctx = *get_context();
         return {.attn_enabled = mlir_attention_enabled(backend_opts.mlir_use_specific_ops),
                 .attn_max_head_dim =
                     option_or(backend_opts.attn_max_head_dim, default_attn_max_head_dim(ctx)),

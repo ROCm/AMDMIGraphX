@@ -3005,8 +3005,8 @@ instruction_ref emit_static(module& m, instruction_ref ins, std::vector<instruct
 struct static_code_after_blocks
 {
     module* m = nullptr;
-    std::unordered_map<instruction_ref, instruction_ref> mapped;
-    std::unordered_map<instruction_ref, bool> reaches;
+    std::unordered_map<instruction_ref, instruction_ref> mapped{};
+    std::unordered_map<instruction_ref, bool> reaches{};
 
     bool reaches_select(instruction_ref ins)
     {
@@ -3060,7 +3060,7 @@ struct static_code_after_blocks
         }
     }
 
-    instruction_ref copy_to_static(instruction_ref ins)
+    instruction_ref copy_to_static(instruction_ref ins) const
     {
         return m->insert_instruction(std::next(ins), make_op("fixed_pad"), ins);
     }

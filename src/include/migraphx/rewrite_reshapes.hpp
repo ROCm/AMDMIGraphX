@@ -38,7 +38,7 @@
 #include <migraphx/algorithm.hpp>
 #include <migraphx/ranges.hpp>
 #include <algorithm>
-#include <numeric>
+#include <functional>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -377,10 +377,59 @@ struct rewrite_reshapes
             // The chain either broadcasts the output of x back to the size of
             // its inputs, keeps the size of the output, or expands a pointwise
             // into ins through a merged axis. Anything else cant be rebased
-            return broadcasts_to_inputs(input_ins, x_ins) or
+            if(not(broadcasts_to_inputs(input_ins, x_ins) or
                    input_ins->get_shape().elements() == x_ins->get_shape().elements() or
                    (expands_into_op(ins, input_ins, x_ins) and
-                    collapses_into(ins, input_ins, x_ins));
+                    collapses_into(ins, input_ins, x_ins))))
+                return false;
+            // A chain whose common dims drop an axis of an input of x cant be rebased onto it, and
+            // must not shadow a chain on another input of ins
+            auto desc = rewrite_descriptor(x_ins, input_ins);
+            return desc.empty() or inputs_keep_lens(x_ins, desc);
+        }
+
+        /// The descriptor of the chain from x_ins to input_ins, rebased onto the inputs of x when
+        /// the chain broadcasts the output of x back to their size
+        static shape_transform_descriptor rewrite_descriptor(instruction_ref x_ins,
+                                                             instruction_ref input_ins)
+        {
+            auto desc = chain_descriptor(x_ins, input_ins);
+            if(broadcasts_to_inputs(input_ins, x_ins))
+                return desc.rebase(T::base_dims(x_ins));
+            return desc;
+        }
+
+        /// Whether the common dims of desc keep the non-unit axes of every input of x_ins, since
+        /// each of them is rebased onto the common dims
+        static bool inputs_keep_lens(instruction_ref x_ins, const shape_transform_descriptor& desc)
+        {
+            const auto axes_map = desc.common_axes_map_from_src();
+            return all_of(x_ins->inputs(), [&](instruction_ref input) {
+                const auto& lens = input->get_shape().lens();
+                return lens.size() == axes_map.size() and
+                       axes_keep_lens(lens, desc.common_dims(lens), axes_map);
+            });
+        }
+
+        /// Whether each non-unit axis of dims is the product of the common dims its axes map entry
+        /// names. A unit axis may grow, since a broadcast expands it.
+        static bool axes_keep_lens(const std::vector<std::size_t>& dims,
+                                   const std::vector<std::size_t>& cdims,
+                                   const std::vector<std::vector<std::size_t>>& axes_map)
+        {
+            return std::equal(axes_map.begin(),
+                              axes_map.end(),
+                              dims.begin(),
+                              dims.end(),
+                              [&](const auto& axes, auto len) {
+                                  return len == 1 or transform_accumulate(axes.begin(),
+                                                                          axes.end(),
+                                                                          std::size_t{1},
+                                                                          std::multiplies<>{},
+                                                                          [&](auto axis) {
+                                                                              return cdims[axis];
+                                                                          }) == len;
+                              });
         }
 
         /// Whether the chain broadcasts a pointwise x into the op ins. When
@@ -440,9 +489,7 @@ struct rewrite_reshapes
             // keep their own lens
             auto dims2  = T::base_dims(x_ins);
             bool rebase = broadcasts_to_inputs(input_ins, x_ins);
-            auto desc   = chain_descriptor(x_ins, input_ins);
-            if(rebase)
-                desc = desc.rebase(dims2);
+            auto desc   = rewrite_descriptor(x_ins, input_ins);
             if(desc.empty())
                 return;
 
@@ -452,12 +499,6 @@ struct rewrite_reshapes
                 not rebase and expands_into_op(ins, input_ins, x_ins) and desc.is_collapsing();
             if(not expand and
                desc.elements() != (rebase ? elements(dims2) : x_ins->get_shape().elements()))
-                return;
-
-            // A chain that splits an axis into unit dims (an unsqueeze after a reduced axis) gives
-            // common dims that drop that axis's elements, so the axes map names axes the
-            // transformed input does not have
-            if(not axes_keep_lens(dims2, desc.common_dims(dims2), desc.common_axes_map_from_src()))
                 return;
 
             // cppcheck-suppress knownConditionTrueFalse
@@ -488,26 +529,6 @@ struct rewrite_reshapes
             // In the expand case the other inputs already hold the broadcast
             // axes as data, so they are reshaped rather than broadcast
             cr.apply(mpm, new_x_ins, expand, broadcast_x);
-        }
-
-        /// Whether each non-unit axis of dims is the product of the common dims its axes map entry
-        /// names. A unit axis may grow, since a broadcast expands it.
-        static bool axes_keep_lens(const std::vector<std::size_t>& dims,
-                                   const std::vector<std::size_t>& cdims,
-                                   const std::vector<std::vector<std::size_t>>& axes_map)
-        {
-            if(axes_map.size() != dims.size())
-                return true;
-            return std::equal(
-                axes_map.begin(), axes_map.end(), dims.begin(), [&](const auto& axes, auto len) {
-                    return all_of(axes, [&](auto axis) { return axis < cdims.size(); }) and
-                           (len == 1 or std::accumulate(axes.begin(),
-                                                        axes.end(),
-                                                        std::size_t{1},
-                                                        [&](auto product, auto axis) {
-                                                            return product * cdims[axis];
-                                                        }) == len);
-                });
         }
 
         static bool same_dims(instruction_ref ins)

@@ -1698,6 +1698,42 @@ instruction_ref view_source(instruction_ref ins)
     return it == path.end() ? path.back() : *it;
 }
 
+// How many times a multibroadcast on the view path above ins repeats its input, ie
+// the query heads per kv head of a grouped-query cache. The path is followed out of
+// the group through the group input of the parameter it ends at. 1 when nothing
+// repeats.
+std::size_t head_repeat(instruction_ref group, instruction_ref ins)
+{
+    std::size_t factor = 1;
+    auto grow = [&](auto&& path) {
+        for(auto x : path)
+        {
+            if(x->name() != "multibroadcast")
+                continue;
+            const auto in  = x->inputs().front()->get_shape().elements();
+            const auto out = x->get_shape().elements();
+            if(in > 0 and in < out)
+                factor *= out / in;
+        }
+    };
+    auto input_path = get_input_path(ins);
+    const std::vector<instruction_ref> path(input_path.begin(), input_path.end());
+    grow(path);
+    const auto source = path.back();
+    if(source->name() == "@param")
+        grow(get_input_path(group_input_of(group, source)));
+    return factor;
+}
+
+// kv heads x head size of the cache behind v ({..., heads, sequence, head size}), ie
+// the elements one key position holds per batch, before any head repeat
+std::size_t kv_width(instruction_ref group, instruction_ref v)
+{
+    const auto& lens = v->get_shape().lens();
+    const auto heads = lens.size() == 4 ? lens[1] : lens[0];
+    return heads * lens.back() / head_repeat(group, v);
+}
+
 // The group input holding the past length: the parameter that the key positions
 // are compared against in the kv-cache mask, greater(range, past). Fails unless
 // every such comparison reads the same parameter.
@@ -1746,6 +1782,10 @@ struct find_kv_cache_flash_decoding
     // Nonzero: keep the unsplit attention and pick per run from the past length,
     // splitting from this past length up
     std::size_t min_past = 0;
+    // Without a forced split, attention whose kv_width is below this is not split
+    std::size_t min_kv_width = 0;
+    // No forced split: splitting is only by default, behind the select
+    bool select_only = false;
     // Index per past-length input, shared by every layer
     std::unordered_map<instruction_ref, instruction_ref>* split_indices = nullptr;
 
@@ -1835,6 +1875,12 @@ struct find_kv_cache_flash_decoding
         const auto actual_groups = config.num_groups(operands->sequence_length);
         // TODO: support uneven splits by padding K, V, and score-shaped inputs
         if(actual_groups <= 1 or operands->sequence_length % actual_groups != 0)
+            return;
+
+        // A small attention (few kv heads, or short heads) splits profitably only from a
+        // much longer past length, and the select costs it a fixed time on every run,
+        // which is a large share of a short decode step. Leave it unsplit by default.
+        if(select_only and kv_width(attn_group_ins, operands->v) < min_kv_width)
             return;
 
         std::optional<instruction_ref> past;
@@ -1956,8 +2002,10 @@ void fuse_attention::apply(module_pass_manager& mpm) const
                                        .max_splits     = flash_decoding_max_splits,
                                        .min_chunk_size = flash_decoding_min_chunk_size};
     std::unordered_map<instruction_ref, instruction_ref> split_indices;
-    const find_kv_cache_flash_decoding kv_flash_decoding{
-        .config = config, .min_past = kv_flash_decoding_min_past, .split_indices = &split_indices};
+    find_kv_cache_flash_decoding kv_flash_decoding{.config        = config,
+                                                   .min_past      = kv_flash_decoding_min_past,
+                                                   .min_kv_width  = kv_flash_decoding_min_kv_width,
+                                                   .split_indices = &split_indices};
     // enable flash decoding if splits configured or flash decoding is enabled
     std::size_t configured_splits = get_num_splits(flash_decoding_num_splits);
     if(configured_splits > 0 or flash_decoding_enabled)
@@ -1968,6 +2016,7 @@ void fuse_attention::apply(module_pass_manager& mpm) const
     // Otherwise kv-cache attention is split only behind a select on the past length
     else if(kv_flash_decoding_min_past > 0)
     {
+        kv_flash_decoding.select_only = true;
         match::find_matches(mpm, kv_flash_decoding);
         mpm.run_pass(dead_code_elimination{});
     }

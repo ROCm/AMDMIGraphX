@@ -5943,16 +5943,20 @@ TEST_CASE(transposed_attention_large_head_dim)
     EXPECT(p1.sort() == p2.sort());
 }
 
-// One ungrouped kv-cache attention layer, as in kv_flash_decoding_nongrouped: two
-// heads, head size 4, cache length 8, masked by the past length sl.
-static migraphx::instruction_ref
-add_kv_attention_layer(migraphx::module& m, migraphx::instruction_ref sl, const std::string& prefix)
+// One kv-cache attention layer, as in kv_flash_decoding_nongrouped: two query heads,
+// head size 4, cache length 8, masked by the past length sl. Ungrouped by default;
+// grouped has one kv head, repeated for both query heads.
+static migraphx::instruction_ref add_kv_attention_layer(migraphx::module& m,
+                                                        migraphx::instruction_ref sl,
+                                                        const std::string& prefix,
+                                                        bool grouped = false)
 {
+    const std::size_t kv_heads = grouped ? 1 : 2;
     migraphx::shape s_half{migraphx::shape::half_type, {1}};
     migraphx::shape s_range{migraphx::shape::int32_type, {8}};
     migraphx::shape s_q{migraphx::shape::half_type, {1, 2, 1, 4}};
-    migraphx::shape s_cur{migraphx::shape::half_type, {1, 2, 1, 4}};
-    migraphx::shape s_cache{migraphx::shape::half_type, {1, 2, 8, 4}};
+    migraphx::shape s_cur{migraphx::shape::half_type, {1, kv_heads, 1, 4}};
+    migraphx::shape s_cache{migraphx::shape::half_type, {1, kv_heads, 8, 4}};
 
     auto ninf = m.add_literal(migraphx::literal{s_half, {-std::numeric_limits<float>::infinity()}});
     auto scale  = m.add_literal(migraphx::literal{s_half, {0.5}});
@@ -5961,13 +5965,30 @@ add_kv_attention_layer(migraphx::module& m, migraphx::instruction_ref sl, const 
     auto cur_k  = m.add_parameter(prefix + "cur_k", s_cur);
     auto past_k = m.add_parameter(prefix + "past_k", s_cache);
     auto cpp_k  = m.add_instruction(
-        migraphx::make_op("concat_past_present", {{"kv_num_heads", 2}}), cur_k, sl, past_k);
+        migraphx::make_op("concat_past_present", {{"kv_num_heads", kv_heads}}), cur_k, sl, past_k);
     auto cur_v  = m.add_parameter(prefix + "cur_v", s_cur);
     auto past_v = m.add_parameter(prefix + "past_v", s_cache);
     auto cpp_v  = m.add_instruction(
-        migraphx::make_op("concat_past_present", {{"kv_num_heads", 2}}), cur_v, sl, past_v);
-    auto tsp_k =
-        m.add_instruction(migraphx::make_op("transpose", {{"permutation", {0, 1, 3, 2}}}), cpp_k);
+        migraphx::make_op("concat_past_present", {{"kv_num_heads", kv_heads}}), cur_v, sl, past_v);
+    migraphx::instruction_ref tsp_k;
+    if(grouped)
+    {
+        auto unsq_k = m.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), cpp_k);
+        auto t_k    = m.add_instruction(
+            migraphx::make_op("transpose", {{"permutation", {0, 1, 2, 4, 3}}}), unsq_k);
+        auto bc_k = m.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 1, 2, 4, 8}}}), t_k);
+        tsp_k = m.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 2, 4, 8}}}), bc_k);
+        auto unsq_v = m.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), cpp_v);
+        auto bc_v   = m.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 1, 2, 8, 4}}}), unsq_v);
+        cpp_v = m.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 2, 8, 4}}}), bc_v);
+    }
+    else
+    {
+        tsp_k = m.add_instruction(migraphx::make_op("transpose", {{"permutation", {0, 1, 3, 2}}}),
+                                  cpp_k);
+    }
     auto gemm1 = m.add_instruction(migraphx::make_op("dot"), q, tsp_k);
     auto bc_ninf =
         m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {1, 2, 1, 8}}}), ninf);
@@ -6006,13 +6027,15 @@ add_kv_attention_layer(migraphx::module& m, migraphx::instruction_ref sl, const 
 
 // Split selection without a forced split: the cache length of 8 splits in 2 with
 // these settings, and min_past picks the split from past length 4 up.
-static migraphx::fuse_attention kv_select_options(std::size_t min_past)
+static migraphx::fuse_attention kv_select_options(std::size_t min_past,
+                                                   std::size_t min_kv_width = 0)
 {
-    return {.attn_enabled                  = true,
-            .flash_decoding_threshold      = 8,
-            .flash_decoding_max_splits     = 2,
-            .flash_decoding_min_chunk_size = 4,
-            .kv_flash_decoding_min_past    = min_past};
+    return {.attn_enabled                   = true,
+            .flash_decoding_threshold       = 8,
+            .flash_decoding_max_splits      = 2,
+            .flash_decoding_min_chunk_size  = 4,
+            .kv_flash_decoding_min_past     = min_past,
+            .kv_flash_decoding_min_kv_width = min_kv_width};
 }
 
 static std::vector<migraphx::instruction_ref> find_all_named(const migraphx::module& m,
@@ -6095,6 +6118,71 @@ TEST_CASE(kv_flash_decoding_select_short_cache)
 
     EXPECT(find_all_named(*mm, "select_module_index").empty());
     EXPECT(group_module_name(*mm) == "main:attn0");
+}
+
+// The literal a select's index compares the past length against: min_past - 1
+static int64_t select_last_short(migraphx::instruction_ref select)
+{
+    auto cmp = select->inputs().front()->inputs().front();
+    return cmp->inputs().back()->get_literal().at<int64_t>();
+}
+
+// kv width = kv heads x head size: 8 for the ungrouped layer, 4 for the grouped one
+// (two query heads over one kv head). An attention below min_kv_width is left
+// unsplit, without a select, while a wide enough one gets its select.
+TEST_CASE(kv_flash_decoding_select_min_kv_width)
+{
+    migraphx::program p;
+    auto* mm     = p.get_main_module();
+    auto sl      = mm->add_parameter("sl", migraphx::shape{migraphx::shape::int32_type, {1}});
+    auto grouped = add_kv_attention_layer(*mm, sl, "g_", true);
+    auto plain   = add_kv_attention_layer(*mm, sl, "p_");
+    mm->add_return({grouped, plain});
+    run_pass(p, kv_select_options(4, 8));
+
+    auto selects = find_all_named(*mm, "select_module_index");
+    EXPECT(selects.size() == 1);
+    EXPECT(select_last_short(selects.front()) == 3);
+    EXPECT(migraphx::reaches(selects.front(), mm->get_returns().at(1)));
+    EXPECT(find_all_named(*mm, "group").size() == 1);
+}
+
+// The grouped layer's width is its kv heads x head size (4), not the repeated heads' (8)
+TEST_CASE(kv_flash_decoding_select_min_kv_width_grouped)
+{
+    for(std::size_t width : {4, 5})
+    {
+        migraphx::program p;
+        auto* mm = p.get_main_module();
+        auto sl  = mm->add_parameter("sl", migraphx::shape{migraphx::shape::int32_type, {1}});
+        mm->add_return({add_kv_attention_layer(*mm, sl, "", true)});
+        run_pass(p, kv_select_options(4, width));
+        EXPECT(find_all_named(*mm, "select_module_index").size() == (width <= 4 ? 1 : 0));
+    }
+}
+
+// min_kv_width 0 splits every size
+TEST_CASE(kv_flash_decoding_select_min_kv_width_off)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto sl  = mm->add_parameter("sl", migraphx::shape{migraphx::shape::int32_type, {1}});
+    mm->add_return({add_kv_attention_layer(*mm, sl, "", true)});
+    run_pass(p, kv_select_options(4, 0));
+    EXPECT(find_all_named(*mm, "select_module_index").size() == 1);
+}
+
+// A forced split is not filtered by size
+TEST_CASE(kv_flash_decoding_forced_split_ignores_min_kv_width)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto sl  = mm->add_parameter("sl", migraphx::shape{migraphx::shape::int32_type, {1}});
+    mm->add_return({add_kv_attention_layer(*mm, sl, "", true)});
+    auto options                      = kv_select_options(0, 1000);
+    options.flash_decoding_num_splits = 2;
+    run_pass(p, options);
+    EXPECT(group_module_name(*mm) == "main:attn0_kv_flash_decoding");
 }
 
 int main(int argc, const char* argv[])

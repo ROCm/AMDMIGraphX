@@ -62,6 +62,10 @@ struct MIGRAPHX_EXPORT fuse_attention
     // split kv-cache attention keeps its unsplit form as well, and select_module_index
     // picks one per run from the past length. 0 always runs the split form.
     std::size_t kv_flash_decoding_min_past = 0;
+    // With kv_flash_decoding_min_past and no forced split: kv-cache attention whose cache
+    // holds fewer than this many elements per key position (kv heads x head size) is
+    // left unsplit. 0 splits every size.
+    std::size_t kv_flash_decoding_min_kv_width = 0;
 
     std::string name() const { return "fuse_attention"; }
     void apply(module_pass_manager& mpm) const;

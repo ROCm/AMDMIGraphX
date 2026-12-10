@@ -31,7 +31,8 @@
 #include <vector>
 
 // Ungrouped kv-cache attention with a cache longer than the gpu target's default
-// kv_flash_decoding_min_past (1024), so the gpu compiles the unsplit and the split
+// kv_flash_decoding_min_past (1024), and 8 heads of size 128 to reach its default
+// kv_flash_decoding_min_kv_width (1024), so the gpu compiles the unsplit and the split
 // attention behind select_module_index. The fixed past length picks one per run:
 // 100 runs the unsplit attention, 6000 the split one. The reference target does not
 // fuse attention.
@@ -39,6 +40,8 @@ template <int PastLength>
 struct test_kv_cache_attention_select : verify_program<test_kv_cache_attention_select<PastLength>>
 {
     static constexpr std::size_t cache_length = 8192;
+    static constexpr std::size_t heads        = 8;
+    static constexpr std::size_t head_size    = 128;
 
     migraphx::parameter_map get_inputs() const
     {
@@ -52,27 +55,27 @@ struct test_kv_cache_attention_select : verify_program<test_kv_cache_attention_s
         migraphx::shape s_half{migraphx::shape::half_type, {1}};
         migraphx::shape s_range{migraphx::shape::int32_type, {cache_length}};
         migraphx::shape s_sl{migraphx::shape::int32_type, {1}};
-        migraphx::shape s_q{migraphx::shape::half_type, {1, 2, 1, 4}};
-        migraphx::shape s_cur{migraphx::shape::half_type, {1, 2, 1, 4}};
-        migraphx::shape s_cache{migraphx::shape::half_type, {1, 2, cache_length, 4}};
-        const std::vector<std::size_t> scores{1, 2, 1, cache_length};
+        migraphx::shape s_q{migraphx::shape::half_type, {1, heads, 1, head_size}};
+        migraphx::shape s_cur{migraphx::shape::half_type, {1, heads, 1, head_size}};
+        migraphx::shape s_cache{migraphx::shape::half_type, {1, heads, cache_length, head_size}};
+        const std::vector<std::size_t> scores{1, heads, 1, cache_length};
 
         std::vector<int> positions(cache_length);
         std::iota(positions.begin(), positions.end(), 0);
         auto ninf =
             mm->add_literal(migraphx::literal{s_half, {-std::numeric_limits<float>::infinity()}});
-        auto scale  = mm->add_literal(migraphx::literal{s_half, {0.5}});
+        auto scale  = mm->add_literal(migraphx::literal{s_half, {0.125}});
         auto range  = mm->add_literal(migraphx::literal{s_range, positions});
         auto sl     = mm->add_parameter("sl", s_sl);
         auto q      = mm->add_parameter("q", s_q);
         auto cur_k  = mm->add_parameter("cur_k", s_cur);
         auto past_k = mm->add_parameter("past_k", s_cache);
         auto cpp_k  = mm->add_instruction(
-            migraphx::make_op("concat_past_present", {{"kv_num_heads", 2}}), cur_k, sl, past_k);
+            migraphx::make_op("concat_past_present", {{"kv_num_heads", heads}}), cur_k, sl, past_k);
         auto cur_v  = mm->add_parameter("cur_v", s_cur);
         auto past_v = mm->add_parameter("past_v", s_cache);
         auto cpp_v  = mm->add_instruction(
-            migraphx::make_op("concat_past_present", {{"kv_num_heads", 2}}), cur_v, sl, past_v);
+            migraphx::make_op("concat_past_present", {{"kv_num_heads", heads}}), cur_v, sl, past_v);
         auto tsp_k = mm->add_instruction(
             migraphx::make_op("transpose", {{"permutation", {0, 1, 3, 2}}}), cpp_k);
         auto gemm1 = mm->add_instruction(migraphx::make_op("dot"), q, tsp_k);
@@ -110,7 +113,7 @@ struct test_kv_cache_attention_select : verify_program<test_kv_cache_attention_s
         auto tsp_out = mm->add_instruction(
             migraphx::make_op("transpose", {{"permutation", {0, 2, 1, 3}}}), gemm2);
         auto rsp_out =
-            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {1, 1, 8}}}), tsp_out);
+            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {1, 1, heads * head_size}}}), tsp_out);
         mm->add_return({rsp_out, cpp_k, cpp_v});
         return p;
     }

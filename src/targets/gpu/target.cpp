@@ -112,6 +112,7 @@ namespace gpu {
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_DISABLE_SCHEDULE_PASS)
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_DISABLE_KV_FLASH_DECODING)
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_KV_FLASH_DECODING_MIN_PAST)
+MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_KV_FLASH_DECODING_MIN_KV_WIDTH)
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_GPU_OPTIONS)
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_ENABLE_REWRITE_DOT)
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_REWRITE_LRN)
@@ -410,6 +411,20 @@ struct pipeline_factory
         return value_of(MIGRAPHX_KV_FLASH_DECODING_MIN_PAST{}, default_kv_flash_decoding_min_past);
     }
 
+    // Smallest kv heads x head size that is split by default. Measured on MI300X with
+    // the select at past length 1024: models at 1024 and above (Llama-2-7b at 4096;
+    // Llama-3.1-8B, Qwen3-8B, Llama-3-8B at 1024) gained from past length 1024 and paid
+    // at most 0.4 ms per step for the select. Llama-3.2-1B (512) and
+    // DeepSeek-R1-Distill-Qwen-1.5B (256) lost 6-18% at past length 1024-3072 and, over
+    // a whole generation, came out ahead only past about 5.5k tokens.
+    static constexpr std::size_t default_kv_flash_decoding_min_kv_width = 1024;
+
+    static std::size_t kv_flash_decoding_min_kv_width()
+    {
+        return value_of(MIGRAPHX_KV_FLASH_DECODING_MIN_KV_WIDTH{},
+                        default_kv_flash_decoding_min_kv_width);
+    }
+
     // Requesting "attention" (env var or mlir_use_specific_ops) fuses every attention block,
     // bypassing the profitability gate; otherwise the gate picks fused or separate per block.
     // fp8 dots are never fused into attention because rocMLIR does not support fp8 attention.
@@ -421,7 +436,8 @@ struct pipeline_factory
                     .attn_min_q_rows            = 1,
                     .unsupported_types          = fp8_types{}.get(),
                     .flash_decoding_enabled     = mlir_flash_decoding_enabled(),
-                    .kv_flash_decoding_min_past = kv_flash_decoding_min_past()};
+                    .kv_flash_decoding_min_past     = kv_flash_decoding_min_past(),
+                .kv_flash_decoding_min_kv_width = kv_flash_decoding_min_kv_width()};
         const auto& ctx = *get_context();
         return {.attn_enabled = mlir_attention_enabled(backend_opts.mlir_use_specific_ops),
                 .attn_max_head_dim =
@@ -432,7 +448,8 @@ struct pipeline_factory
                                                         default_attn_wide_head_kv_len(ctx)),
                 .unsupported_types          = fp8_types{}.get(),
                 .flash_decoding_enabled     = mlir_flash_decoding_enabled(),
-                .kv_flash_decoding_min_past = kv_flash_decoding_min_past()};
+                .kv_flash_decoding_min_past     = kv_flash_decoding_min_past(),
+                .kv_flash_decoding_min_kv_width = kv_flash_decoding_min_kv_width()};
     }
 
     std::vector<pass> fusion_pipeline() const

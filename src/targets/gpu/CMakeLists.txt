@@ -301,6 +301,7 @@ add_library(migraphx_gpu
     hip_gemm_impl.cpp
     hip_graph.cpp
     hipgraphify.cpp
+    hoist_load_scalar.cpp
     hsa_chiplet.cpp
     json_problem_cache.cpp
     kernel.cpp

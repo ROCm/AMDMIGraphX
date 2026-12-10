@@ -23,6 +23,8 @@
  */
 
 #include <migraphx/compile_options.hpp>
+#include <migraphx/gpu/allocation_model.hpp>
+#include <migraphx/gpu/compiler.hpp>
 #include <migraphx/gpu/lowering.hpp>
 #include <migraphx/gpu/eliminate_device_copy.hpp>
 #include <migraphx/pass_manager.hpp>
@@ -31,7 +33,9 @@
 #include <migraphx/operation.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/module.hpp>
+#include <migraphx/normalize_ops.hpp>
 #include <migraphx/register_target.hpp>
+#include <migraphx/replace_allocate.hpp>
 #include <test.hpp>
 #include <pointwise.hpp>
 
@@ -120,6 +124,78 @@ TEST_CASE(dynamic_code_object_multiple_outputs)
         EXPECT(negated_result ==
                std::vector<float>{-4.0f, -3.0f, -2.0f, -1.0f, 0.0f, -1.0f, -2.0f, -3.0f, -4.0f});
     }
+}
+
+TEST_CASE(dynamic_code_object_symbolic_fused_reduce)
+{
+    using migraphx::shape;
+    using dim = shape::dynamic_dimension;
+    const shape symbolic{
+        shape::float_type,
+        {dim{migraphx::sym::var("batch", {1, 3})}, dim{migraphx::sym::var("length", {2, 4})}}};
+    const shape symbolic_int{shape::int32_type, symbolic.dyn_dims()};
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter("x", symbolic);
+    auto y   = mm->add_parameter("y", symbolic_int);
+    auto* rm = p.create_module("main:reduce");
+    // Deliberately insert y before x; the fused op accepts arguments in name order.
+    auto ry  = rm->add_parameter("y", symbolic_int);
+    auto rx  = rm->add_parameter("x", symbolic);
+    auto sum = migraphx::make_op("reduce_sum", {{"axes", {1}}});
+    rm->add_return({rm->add_instruction(sum, rx), rm->add_instruction(sum, ry)});
+    rm->set_bypass();
+    auto reduce =
+        mm->add_instruction(migraphx::make_op("fused_reduce", {{"axes", {1}}}), {x, y}, {rm});
+    auto first  = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), reduce);
+    auto second = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), reduce);
+    mm->add_return({first, second});
+
+    auto target = migraphx::make_target("gpu");
+    // This graph is already fused. Start at lowering to exercise runtime JIT specialization.
+    migraphx::run_passes(*mm, {migraphx::normalize_ops{}});
+    run_lowering(p);
+    migraphx::run_passes(*mm, {migraphx::replace_allocate{migraphx::gpu::gpu_allocation_model{}}});
+    p.finalize(target);
+    EXPECT(migraphx::any_of(migraphx::iterator_for(*p.get_main_module()),
+                            [](auto ins) { return ins->name() == "gpu::dynamic_code_object_op"; }));
+
+    for(std::size_t len : {2, 4})
+    {
+        std::vector<float> data(2 * len, 1.0f);
+        std::vector<int32_t> integers(2 * len, 2);
+        migraphx::parameter_map params;
+        params["x"] =
+            target.copy_to(migraphx::argument{shape{shape::float_type, {2, len}}, data.data()});
+        params["y"] =
+            target.copy_to(migraphx::argument{shape{shape::int32_type, {2, len}}, integers.data()});
+        for(const auto& [name, s] : p.get_parameter_shapes())
+        {
+            if(params.count(name) == 0)
+                params[name] = target.allocate(s.dynamic() ? shape{s.type(), s.max_lens()} : s);
+        }
+        auto outputs = p.eval(params);
+        EXPECT(outputs.size() == 2);
+        EXPECT(target.copy_from(outputs.at(0)).to_vector<float>() ==
+               std::vector<float>(2, static_cast<float>(len)));
+        EXPECT(target.copy_from(outputs.at(1)).to_vector<int32_t>() ==
+               std::vector<int32_t>(2, static_cast<int32_t>(2 * len)));
+    }
+}
+
+TEST_CASE(fused_reduce_rejects_mismatched_gpu_output_domains)
+{
+    using migraphx::shape;
+    auto ctx = migraphx::gpu::context{};
+    const shape x{shape::float_type, {2, 6}};
+    const shape y{shape::float_type, {3, 5}};
+    const shape outputs{{shape{shape::float_type, {2, 1}}, shape{shape::float_type, {3, 1}}}};
+    EXPECT(test::throws<migraphx::exception>(
+        [&] {
+            std::ignore =
+                migraphx::gpu::compile_op("fused_reduce", ctx, {x, y, outputs}, {{"axes", {1}}});
+        },
+        "outputs do not match the shared reduction domain"));
 }
 
 TEST_CASE(dynamic_code_object_zero_output)

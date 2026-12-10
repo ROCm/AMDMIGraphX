@@ -816,7 +816,9 @@ void parse_plan_args(fused_reduce_plan& plan, const value& v)
 /// output shapes. Every input shares the same dimensions: the packed inputs
 /// are unpacked, the gathered inputs at the gathered shape with their axis
 /// tracked through the normalization, and the gather indices left out.
-void plan_virtual_inputs(fused_reduce_plan& plan, const std::vector<std::size_t>& axes)
+void plan_virtual_inputs(fused_reduce_plan& plan,
+                         const std::vector<std::size_t>& axes,
+                         std::size_t noutputs)
 {
     std::set<std::size_t> index_args;
     std::transform(plan.gather_args.begin(),
@@ -841,9 +843,19 @@ void plan_virtual_inputs(fused_reduce_plan& plan, const std::vector<std::size_t>
                            s = unpack_shape(s, pit->second);
                        return s;
                    });
-    auto input_shape = get_input_shape(plan.virtual_inputs);
+    auto input_shape  = get_input_shape(plan.virtual_inputs);
+    auto output_shape = get_output_shape(input_shape, axes);
+    // Every output is indexed by the same outer slice coordinates. Inner
+    // results (e.g. softmax) can still extend along the reduced axes.
+    if(not all_of(range(noutputs), [&](auto i) {
+           const auto& s = plan.finputs[plan.finputs.size() - noutputs + i];
+           return s.ndim() == output_shape.ndim() and all_of(range(s.ndim()), [&](auto axis) {
+                      return contains(axes, axis) or s.lens()[axis] == output_shape.lens()[axis];
+                  });
+       }))
+        MIGRAPHX_THROW("fused_reduce: outputs do not match the shared reduction domain");
     plan.virtual_inputs.push_back(get_reduced_shape(input_shape, axes));
-    plan.virtual_inputs.push_back(get_output_shape(input_shape, axes));
+    plan.virtual_inputs.push_back(output_shape);
     for(const auto& [index, ga] : plan.gather_args)
         plan.virtual_inputs.push_back(
             gather_axis_marker(plan.virtual_inputs[plan.virtual_index(index)], ga.axis));
@@ -886,7 +898,7 @@ compute_fused_reduce_plan(context& ctx, const std::vector<shape>& inputs, const 
     auto axes    = v.at("axes").to_vector<std::size_t>();
     plan.finputs = flatten_tuple_shapes(inputs);
     parse_plan_args(plan, v);
-    plan_virtual_inputs(plan, axes);
+    plan_virtual_inputs(plan, axes, plan.finputs.size() - inputs.size() + 1);
     if(plan.assign != "assign_none")
     {
         if(not plan.gather_args.empty())

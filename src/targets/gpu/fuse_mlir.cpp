@@ -1056,6 +1056,9 @@ struct find_mlir_dot_widening_reduce
 struct find_mlir_fused_geg_ops
 {
     bool ceg_mode = false;
+    // Fuse conv -> pointwise -> conv into one kernel, if rocMLIR can keep the chain on chip.
+    bool fuse_conv_chains = false;
+    const context* ctx    = nullptr;
     std::string gfx_name;
 
     // check if individual GEMM meets architecture and mode requirements
@@ -1063,6 +1066,9 @@ struct find_mlir_fused_geg_ops
     // is_second_gemm: true if this is the second gemm in the chain
     bool is_gemm_supported(instruction_ref ins, bool is_second_gemm = false) const
     {
+        // rocMLIR judges a convolution chain as a whole
+        if(fuse_conv_chains and ins->name() == "convolution")
+            return true;
         // convolution is only allowed in first position, and only when ceg_mode is enabled
         if(contains({"convolution", "quant_convolution"}, ins->name()) and
            (is_second_gemm or not ceg_mode))
@@ -1095,6 +1101,10 @@ struct find_mlir_fused_geg_ops
     {
         if(second_inputs.empty())
             return false;
+
+        // A convolution chain has no tile-shape trade-off to weigh: it stays on chip or it does not
+        if(fuse_conv_chains and first_gemm->name() == "convolution")
+            return true;
 
         const bool is_conv = contains({"convolution", "quant_convolution"}, first_gemm->name());
 
@@ -1194,6 +1204,12 @@ struct find_mlir_fused_geg_ops
             return;
         if(not is_gemm_supported(first_gemm) or not is_gemm_supported(second_gemm, true))
             return;
+        // conv chains are conv -> conv only; a conv with a dot stays on the existing path
+        const bool conv_chain = fuse_conv_chains and first_gemm->name() == "convolution" and
+                                second_gemm->name() == "convolution";
+        if(fuse_conv_chains and
+           (first_gemm->name() == "convolution") != (second_gemm->name() == "convolution"))
+            return;
 
         if(not single_chain_input_to_second_gemm(first_gemm_ins, second_gemm_ins->inputs()))
             return;
@@ -1202,7 +1218,8 @@ struct find_mlir_fused_geg_ops
         const auto& second_gemm_inputs = second_gemm->inputs();
         if(not check_heuristic(first_gemm, second_gemm_inputs))
             return;
-        if(not mlir_lds_usage_fits_arch(second_gemm_inputs.back()->get_shape().lens().back(),
+        if(not conv_chain and
+           not mlir_lds_usage_fits_arch(second_gemm_inputs.back()->get_shape().lens().back(),
                                         gfx_name,
                                         second_gemm->get_shape().type()))
             return;
@@ -1210,6 +1227,20 @@ struct find_mlir_fused_geg_ops
         // the first mlir_op must have a single user in the parent module
         if(first_gemm_ins->outputs().size() > 1)
             return;
+
+        if(conv_chain)
+        {
+            module candidate;
+            std::unordered_map<instruction_ref, instruction_ref> candidate_ins;
+            fuse_input_ops(&candidate, first_gemm_ins->inputs(), &candidate_ins);
+            candidate_ins[first_gemm_ins] =
+                candidate.fuse(*first_submod, first_gemm_ins->inputs(), &candidate_ins).front();
+            fuse_input_ops(&candidate, second_gemm_ins->inputs(), &candidate_ins);
+            candidate.add_return(
+                candidate.fuse(*second_submod, second_gemm_ins->inputs(), &candidate_ins));
+            if(ctx == nullptr or not mlir_fuses_conv_chain(*ctx, candidate))
+                return;
+        }
 
         std::unordered_map<instruction_ref, instruction_ref> map_ins;
         std::string module_name = first_submod->name() + "_" + second_submod->name() + "_geg";
@@ -1912,8 +1943,12 @@ void fuse_mlir::apply(module_pass_manager& mpm) const
     {
         match::find_matches(
             mpm,
-            find_mlir_fused_geg_ops{.ceg_mode = enabled(MIGRAPHX_ENABLE_MLIR_CEG_FUSION{}),
-                                    .gfx_name = device_name});
+            find_mlir_fused_geg_ops{
+                .ceg_mode = enabled(MIGRAPHX_ENABLE_MLIR_CEG_FUSION{}),
+                .fuse_conv_chains = ctx != nullptr and ctx->get_mlir_fuse_conv_chains() and
+                                    ctx->get_mlir_num_ctas() != 1,
+                .ctx      = ctx,
+                .gfx_name = device_name});
         mpm.run_pass(dead_code_elimination{});
     }
 

@@ -52,12 +52,14 @@
 #include <mutex>
 // Version 7 adds the rock.lds_carveout kernel attribute, which tells rocMLIR the L1/LDS split the
 // kernel is launched with. Version 6 has no such attribute and is still supported.
+// Version 8 adds mlirMIGraphXAdd{HighLevel,Backend}PipelineWithConvolve, which the
+// mlir_fuse_conv_chains option needs; without it the option is ignored.
 //
 // Separately, version 3 of the Rock C API (MLIR_ROCK_C_API_VERSION) lets rocMLIR build the tuning
 // space for the numCTAs and warp-specialization requests and own the carveout. It is used when
 // available; older libraries ignore those two requests and keep the handling above.
 #if !defined(MLIR_MIGRAPHX_DIALECT_API_VERSION) || MLIR_MIGRAPHX_DIALECT_API_VERSION < 6 || \
-    MLIR_MIGRAPHX_DIALECT_API_VERSION > 7
+    MLIR_MIGRAPHX_DIALECT_API_VERSION > 8
 #warning "Incompatible version of rocMLIR library used, disabling"
 // Only undefine when not using cppcheck
 #ifndef CPPCHECK
@@ -919,7 +921,13 @@ struct mlir_program
     void run_high_level_pipeline()
     {
         mlir_pass_manager pm_front{mlirPassManagerCreate(ctx.get())};
+#if MLIR_MIGRAPHX_DIALECT_API_VERSION >= 8
+        MlirMIGraphXConvolveOptions convolve{};
+        convolve.useConvolve = fuse_conv_chains_opt;
+        mlirMIGraphXAddHighLevelPipelineWithConvolve(pm_front.get(), &convolve);
+#else
         mlirMIGraphXAddHighLevelPipeline(pm_front.get());
+#endif
         // At trace level 3, print the IR after a failing pass for debugging
         if(value_of(MIGRAPHX_TRACE_MLIR{}) >= 3)
         {
@@ -945,6 +953,19 @@ struct mlir_program
             }
             MIGRAPHX_THROW(error);
         }
+#if MLIR_MIGRAPHX_DIALECT_API_VERSION >= 8
+        if(fuse_conv_chains_opt)
+        {
+            // rocMLIR knows what it can do with this kernel; the cluster size only means
+            // something to a chain
+            switch(mlirMIGraphXGetConvolveKind(mmodule.get(), num_ctas_opt))
+            {
+            case MlirMIGraphXConvolveNone: fuse_conv_chains_opt = false; break;
+            case MlirMIGraphXConvolveSingle: num_ctas_opt = 1; break;
+            case MlirMIGraphXConvolveChain: break;
+            }
+        }
+#endif
     }
 
     void run_backend_pipeline(const std::string& solution)
@@ -954,7 +975,16 @@ struct mlir_program
         opts.arch       = target_arch.c_str();
         opts.perfConfig = solution.c_str();
         opts.optLevel   = 3;
+#if MLIR_MIGRAPHX_DIALECT_API_VERSION >= 8
+        MlirMIGraphXConvolveOptions convolve{};
+        convolve.useConvolve = fuse_conv_chains_opt;
+        if(not mlirMIGraphXAddBackendPipelineWithConvolve(pm_back.get(), &opts, &convolve))
+            MIGRAPHX_THROW("rocMLIR rejected the options: mlir_fuse_conv_chains=" +
+                           std::to_string(fuse_conv_chains_opt) +
+                           ", mlir_num_ctas=" + std::to_string(num_ctas_opt));
+#else
         mlirMIGraphXAddBackendPipeline(pm_back.get(), &opts);
+#endif
         logger.clear();
         const size_t trace = value_of(MIGRAPHX_TRACE_MLIR{});
         static std::mutex mutex;
@@ -1021,6 +1051,7 @@ struct mlir_program
         lds_carveout         = get_lds_carveout(migraphx_ctx);
         num_ctas_opt         = migraphx_ctx.get_mlir_num_ctas();
         warp_specialize_opt  = migraphx_ctx.get_mlir_warp_specialize();
+        fuse_conv_chains_opt = migraphx_ctx.get_mlir_fuse_conv_chains();
 #if MLIR_ROCK_C_API_VERSION < 3
         if(num_ctas_opt != 1 or warp_specialize_opt != warp_specialize_mode::off)
         {
@@ -1282,6 +1313,8 @@ struct mlir_program
     int num_ctas_opt = 1;
     // The mlir_warp_specialize backend option
     warp_specialize_mode warp_specialize_opt = warp_specialize_mode::off;
+    // The mlir_fuse_conv_chains backend option
+    bool fuse_conv_chains_opt = false;
     std::string sym_name;
 };
 
@@ -1663,6 +1696,39 @@ bool mlir_lds_usage_fits_arch(int64_t gemm_o,
         gemm_o, arch.c_str(), prog.make_type(elem_type), MlirModule{});
 }
 
+bool mlir_supports_conv_chains()
+{
+#if MLIR_MIGRAPHX_DIALECT_API_VERSION >= 8 && MLIR_ROCK_C_API_VERSION >= 3
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool mlir_fuses_conv_chain([[maybe_unused]] const context& migraphx_ctx, [[maybe_unused]] module m)
+{
+#if MLIR_MIGRAPHX_DIALECT_API_VERSION >= 8
+    try
+    {
+        prepare(m);
+        mlir_program mp;
+        mp.set_gpu_properties(migraphx_ctx);
+        mp.fuse_conv_chains_opt = true;
+        mp.parse(m);
+        mp.run_high_level_pipeline();
+        return mlirMIGraphXGetConvolveKind(mp.mmodule.get(), mp.num_ctas_opt) ==
+               MlirMIGraphXConvolveChain;
+    }
+    catch(const std::exception&)
+    {
+        // rocMLIR refuses a chain it cannot keep on chip
+        return false;
+    }
+#else
+    return false;
+#endif
+}
+
 void dump_mlir_to_mxr(module m,
                       const std::vector<instruction_ref>& inputs,
                       const fs::path& location)
@@ -1730,6 +1796,10 @@ bool mlir_lds_usage_fits_arch(int64_t, const std::string&, shape::type_t, const 
 {
     return false;
 }
+
+bool mlir_supports_conv_chains() { return false; }
+
+bool mlir_fuses_conv_chain(const context&, module) { return false; }
 
 // Conservative "MLIR unavailable" default: the module cannot be MLIR-fused, so callers
 // take their non-MLIR path. Present so libmigraphx_gpu.so has no dangling MLIR symbols

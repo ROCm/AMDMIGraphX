@@ -85,6 +85,9 @@
 #include <migraphx/gpu/fuse_ck.hpp>
 #include <migraphx/gpu/fuse_concat_past_present.hpp>
 #include <migraphx/gpu/fuse_mlir.hpp>
+#include <migraphx/gpu/mlir.hpp>
+#include <migraphx/logger.hpp>
+#include <mutex>
 #include <migraphx/gpu/fuse_ops.hpp>
 #include <migraphx/gpu/hipgraphify.hpp>
 #include <migraphx/gpu/prefuse_ops.hpp>
@@ -194,6 +197,9 @@ struct backend_options
     // warp-specialized copy of each eligible candidate, so the benchmark decides) or force
     // (rocMLIR replaces each eligible candidate by its copy).
     gpu::warp_specialize_mode mlir_warp_specialize = gpu::warp_specialize_mode::off;
+    // Let rocMLIR fuse a chain of convolutions into one kernel where it can, with mlir_num_ctas
+    // as the cluster size. Ignored, with a warning, if rocMLIR is too old. Off by default.
+    bool mlir_fuse_conv_chains = false;
 
     template <class Self, class F>
     static auto reflect(Self& self, F f)
@@ -220,6 +226,7 @@ struct backend_options
                     f(self.lds_carveout, "lds_carveout"),
                     f(self.mlir_num_ctas, "mlir_num_ctas"),
                     f(self.mlir_warp_specialize, "mlir_warp_specialize"),
+                    f(self.mlir_fuse_conv_chains, "mlir_fuse_conv_chains"),
                     f(self.problem_cache_files, "problem_cache_files"),
                     f(self.read_only_problem_cache_files, "read_only_problem_cache_files"));
     }
@@ -558,6 +565,17 @@ setup_context(context& ctx, const compile_options& options, const backend_option
     ctx.set_mlir_num_ctas(backend_opts.mlir_num_ctas);
     ctx.set_mlir_warp_specialize(backend_opts.mlir_warp_specialize);
 
+    bool fuse_conv_chains = backend_opts.mlir_fuse_conv_chains;
+    if(fuse_conv_chains and not mlir_supports_conv_chains())
+    {
+        static std::once_flag warned_old;
+        std::call_once(warned_old, [] {
+            log::warn() << "mlir_fuse_conv_chains is ignored: this rocMLIR library is too old "
+                           "to support it";
+        });
+        fuse_conv_chains = false;
+    }
+    ctx.set_mlir_fuse_conv_chains(fuse_conv_chains);
     if(options.compile_mode == compile_modes::max)
         ctx.set_exhaustive_tune_flag(true);
 

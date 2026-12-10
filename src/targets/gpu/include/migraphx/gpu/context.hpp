@@ -405,6 +405,12 @@ struct context
 
     void set_mlir_warp_specialize(warp_specialize_mode v) { mlir_warp_specialize = v; }
 
+    // Let rocMLIR fuse a chain of convolutions into one kernel where it can, with mlir_num_ctas
+    // as the cluster size. Set via compile_options::backend_options["mlir_fuse_conv_chains"].
+    bool get_mlir_fuse_conv_chains() const { return mlir_fuse_conv_chains; }
+
+    void set_mlir_fuse_conv_chains(bool v) { mlir_fuse_conv_chains = v; }
+
     hip_device::stream& get_stream() { return get_current_device().get_stream(); }
     hip_device::stream& get_stream(std::size_t n) { return get_current_device().get_stream(n); }
 
@@ -468,6 +474,8 @@ struct context
             result["mlir_num_ctas"] = mlir_num_ctas;
         if(mlir_warp_specialize != warp_specialize_mode::off)
             result["mlir_warp_specialize"] = to_string(mlir_warp_specialize);
+        if(mlir_fuse_conv_chains)
+            result["mlir_fuse_conv_chains"] = true;
 
         return result;
     }
@@ -487,6 +495,8 @@ struct context
         mlir_num_ctas = v.get("mlir_num_ctas", 1);
         mlir_warp_specialize =
             from_string<warp_specialize_mode>(v.get("mlir_warp_specialize", std::string{"off"}));
+        mlir_fuse_conv_chains     = v.contains("mlir_fuse_conv_chains") and
+                                v.at("mlir_fuse_conv_chains").without_key().to<bool>();
 
         auto device          = get_device_id();
         this->current_device = std::make_shared<hip_device>(device, n_streams);
@@ -604,6 +614,7 @@ struct context
     int lds_carveout                          = -1;
     int mlir_num_ctas                         = 1;
     warp_specialize_mode mlir_warp_specialize = warp_specialize_mode::off;
+    bool mlir_fuse_conv_chains                = false;
     bool measure_perf              = false;
     // for event perf timing
     shared<hip_event_ptr> start_event = nullptr;

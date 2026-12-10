@@ -642,6 +642,29 @@ TEST_CASE(allocate_out_transpose)
     EXPECT(m1.sort() == m2.sort());
 }
 
+// The flash-decoding combine writes {1, 8, 1, 1, 64} and returns it as {1, 1, 512} through
+// a transpose that only moves unit dimensions and a reshape: the output buffer is written
+// directly, without a copy
+TEST_CASE(allocate_out_transpose_reshape_lazy)
+{
+    migraphx::shape s{migraphx::shape::half_type, {1, 8, 1, 1, 64}};
+    migraphx::module m1;
+    {
+        auto alloc =
+            m1.add_instruction(migraphx::make_op("allocate", {{"shape", migraphx::to_value(s)}}));
+        auto p1 = m1.add_instruction(pass_op{}, alloc);
+        auto t  = m1.add_instruction(
+            migraphx::make_op("transpose", {{"permutation", {0, 2, 1, 3, 4}}}), p1);
+        auto rsp = m1.add_instruction(migraphx::make_op("reshape_lazy", {{"dims", {1, 1, 512}}}), t);
+        m1.add_return({rsp});
+    }
+    run_pass(m1, allocation_with_out_model{});
+    EXPECT(std::none_of(m1.begin(), m1.end(), [](const auto& ins) {
+        return ins.name() == "test_copy" or ins.name() == "allocate";
+    }));
+    EXPECT(m1.get_parameter_names() == std::vector<std::string>{"output"});
+}
+
 // An allocation shared by two return values cannot become the output parameter for both of them
 TEST_CASE(allocate_out_shared_alloc_copy)
 {

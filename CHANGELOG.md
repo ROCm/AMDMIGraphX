@@ -11,7 +11,7 @@ Full documentation for MIGraphX is available at
 
 ### Changed
 
-* Changed `gather` symbolic evaluation to give the repeated value of data holding one value for every element without needing the indices, and `Slice` parsing to use bounds that resolve to fixed values symbolically as constants, so a slice by a count read with a run-time index (as in the TensorFlow object detection postprocessing) stays static (#5513).
+* Changed `gather` symbolic evaluation to give the repeated value of data holding one value for every element without needing the indices, so a slice by a count read with a run-time index (as in the TensorFlow object detection postprocessing) stays static (#5513).
 
 ### Resolved issues
 

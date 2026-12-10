@@ -21,7 +21,7 @@ Full documentation for MIGraphX is available at
 * Fixed wrong results from quantized average pooling, such as `QLinearGlobalAveragePool` or a QDQ `GlobalAveragePool`, after a uint8 quantize: `simplify_qdq` removed the quantize/dequantize pair in front of the pooling, so the pooling averaged values that were neither rounded nor clamped to the quantized range. When the zero point is 0 that clamp acts as a ReLU, so SqueezeNet INT8 gave too-low results on the GPU. `simplify_qdq` now folds the output scale into the pooling input, as it does for `add`, and keeps the rounding and clamping (AIMIGRAPHX-884).
 * Fixed the ONNX parser decoding `FLOAT8E4M3FNUZ` tensors stored in `int32_data` as numeric values instead of as 8-bit patterns.
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
-* Fixed the ONNX parser dropping constant `Resize` scales when the input has a dynamic shape, which gave each output dimension the range `{0, max}` and made a following `Concat` fail to compile with "all input dimensions should match in axis 0" (#5664).
+* Fixed the ONNX parser dropping constant `Resize` scales or sizes when the input has a dynamic shape, which gave each output dimension the range `{0, max}` and made a following `Concat` fail to compile with "all input dimensions should match in axis 0". A cubic `Resize` with a dynamic input on the GPU now also uses its `cubic_coeff_a` instead of -0.75 (#5664).
 
 ### Optimized
 

@@ -2299,6 +2299,49 @@ TEST_CASE(dot_add_dot_abc_fp16)
     EXPECT(program_str.find("geg") != std::string::npos);
 }
 
+// rocMLIR cannot build a tuning key for a gemm-gemm kernel over int8, so a quantized chain must
+// stay as two kernels even where the float version fuses
+TEST_CASE(quant_dot_convert_quant_dot_no_geg)
+{
+    if(migraphx::enabled(MIGRAPHX_DISABLE_MLIR_GEG_FUSION{}))
+        return;
+    migraphx::shape s1{migraphx::shape::int8_type, {98304, 13}};
+    migraphx::shape s2{migraphx::shape::int8_type, {13, 512}};
+    migraphx::shape s3{migraphx::shape::int8_type, {512, 256}};
+    migraphx::shape s4{migraphx::shape::float_type, {98304, 512}};
+    migraphx::program p1;
+    {
+        auto* mm   = p1.get_main_module();
+        auto a     = mm->add_parameter("a", s1);
+        auto b     = mm->add_parameter("b", s2);
+        auto y     = mm->add_parameter("y", s3);
+        auto scale = mm->add_parameter("scale", s4);
+        auto bias  = mm->add_parameter("bias", s4);
+        auto dot1  = mm->add_instruction(migraphx::make_op("quant_dot"), a, b);
+        // dequantize, add the bias, relu, then quantize back to int8 for the second gemm
+        auto act = add_pointwise(
+            p1, "main:pointwise0", {dot1, scale, bias}, [=](auto* pm, const auto& inputs) {
+                auto dq = pm->add_instruction(
+                    migraphx::make_op("dequantizelinear"), inputs[0], inputs[1]);
+                auto add  = pm->add_instruction(migraphx::make_op("add"), dq, inputs[2]);
+                auto relu = pm->add_instruction(migraphx::make_op("relu"), add);
+                return pm->add_instruction(
+                    migraphx::make_op("quantizelinear", {{"out_type", migraphx::shape::int8_type}}),
+                    relu,
+                    inputs[1]);
+            });
+        auto dot2 = mm->add_instruction(migraphx::make_op("quant_dot"), act, y);
+        mm->add_return({dot2});
+    }
+    run_pass(p1);
+    std::stringstream ss;
+    ss << p1;
+    std::string program_str = ss.str();
+
+    EXPECT(program_str.find("gpu::mlir_op") != std::string::npos);
+    EXPECT(program_str.find("geg") == std::string::npos);
+}
+
 TEST_CASE(dot_add_dot_cab)
 // MLIR currently does not support C*(A*B) GEG patterns
 {

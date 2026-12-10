@@ -1795,6 +1795,27 @@ TEST_CASE(simplify_concat_multi_use_move)
     EXPECT(m1.sort() == m2.sort());
 }
 
+// The other output of the multi-use input ra feeds the concat through tanh, so it cannot be
+// moved after the concat to read a slice of the fused result. Skip the group.
+TEST_CASE(simplify_concat_multi_use_output_feeds_concat)
+{
+    auto s = migraphx::shape{migraphx::shape::float_type, {2, 3}};
+    migraphx::module m1;
+    {
+        auto a   = m1.add_parameter("a", s);
+        auto b   = m1.add_parameter("b", s);
+        auto ra  = m1.add_instruction(migraphx::make_op("relu"), a);
+        auto rb  = m1.add_instruction(migraphx::make_op("relu"), b);
+        auto neg = m1.add_instruction(migraphx::make_op("neg"), ra);
+        auto t   = m1.add_instruction(migraphx::make_op("tanh"), neg);
+        auto cat = m1.add_instruction(migraphx::make_op("concat", {{"axis", 0}}), ra, rb, t);
+        m1.add_return({cat});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1.sort() == m2.sort());
+}
+
 // Cascading DenseNet pattern: x -> a -> cat1 -> b -> cat2 -> c -> cat3.
 // Each concat reuses earlier results. Verify no invalid module is produced.
 TEST_CASE(simplify_concat_densenet_cascade)

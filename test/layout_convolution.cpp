@@ -790,6 +790,37 @@ TEST_CASE(channels_auto_group_conv_channels_last)
     EXPECT(m1.sort() == m2.sort());
 }
 
+// The same chain in half, on a target that prefers channels_last only for float. The grouped
+// convolution is scored channels_first, so channels_last needs two more copies around it, which
+// exceeds the allowance, and auto keeps channels_first.
+TEST_CASE(channels_auto_half_group_conv_channels_first)
+{
+    migraphx::module m1;
+    {
+        auto x = m1.add_parameter("x", {migraphx::shape::half_type, {1, 8, 8, 8}});
+        auto w1 =
+            m1.add_literal(migraphx::generate_literal({migraphx::shape::half_type, {8, 8, 1, 1}}));
+        auto w2 =
+            m1.add_literal(migraphx::generate_literal({migraphx::shape::half_type, {8, 1, 3, 3}}));
+        auto w3 =
+            m1.add_literal(migraphx::generate_literal({migraphx::shape::half_type, {8, 8, 1, 1}}));
+        auto conv1 = m1.add_instruction(migraphx::make_op("convolution"), x, w1);
+        auto relu1 = m1.add_instruction(migraphx::make_op("relu"), conv1);
+        auto conv2 = m1.add_instruction(
+            migraphx::make_op("convolution", {{"group", 8}, {"padding", {1, 1}}}), relu1, w2);
+        auto relu2 = m1.add_instruction(migraphx::make_op("relu"), conv2);
+        auto conv3 = m1.add_instruction(migraphx::make_op("convolution"), relu2, w3);
+        auto relu3 = m1.add_instruction(migraphx::make_op("relu"), conv3);
+        m1.add_return({relu3});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1,
+             {.order                          = migraphx::layout_convolution::channels_auto,
+              .output_channels_last_threshold = 8,
+              .output_channels_last_types     = {migraphx::shape::float_type}});
+    EXPECT(m1.sort() == m2.sort());
+}
+
 // channels_last copies x in and the smaller strided output back out (the weight layouts fold
 // and are not scored). Together that is less than two copies of x, so auto selects
 // channels_last. The expected module is the non-trivial channels_last result.

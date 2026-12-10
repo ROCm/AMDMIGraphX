@@ -96,7 +96,7 @@ void preserve_output_layout(module& m)
     }
 }
 
-void transform_convolutions(module& m, const layout_convolution& options)
+void transform_convolutions(module& m, const layout_convolution& options, bool scoring)
 {
     const bool weights_channels_last = options.output_channels_last_threshold > 0 and
                                        options.order == layout_convolution::channels_last;
@@ -108,20 +108,27 @@ void transform_convolutions(module& m, const layout_convolution& options)
             continue;
         if(ins->get_shape().lens().size() != 4)
             continue;
-        auto v = ins->get_operator().to_value();
-        // Grouped convolutions use the same layout as the other convolutions
+        auto v             = ins->get_operator().to_value();
         bool is_group_conv = v.at("group").to<int>() > 1;
-        auto perm          = get_permutation(ins, options.order);
-        auto wperm         = perm;
         assert(ins->inputs().size() == 2);
         const auto& wshape = ins->inputs().back()->get_shape();
+        const bool channels_last_type = options.output_channels_last_types.empty() or
+                                        contains(options.output_channels_last_types, wshape.type());
+        // Grouped convolutions follow the chosen layout, but when scoring on targets that
+        // prefer channels_last only for some types they count as channels_first for the other
+        // types. Otherwise a few depthwise convolutions tip fp16 models to channels_last.
+        const bool group_conv_first = scoring and is_group_conv and
+                                      options.output_channels_last_threshold > 0 and
+                                      not channels_last_type;
+
+        auto perm = get_permutation(
+            ins, group_conv_first ? layout_convolution::channels_first : options.order);
+        auto wperm = perm;
         // Store channels_last weights K-innermost (yxck) when enabled for this
         // weight type and K is large enough to vectorize; below the threshold
         // kyxc's dense C loads win.
         if(weights_channels_last and not is_group_conv and not wshape.dynamic() and
-           (options.output_channels_last_types.empty() or
-            contains(options.output_channels_last_types, wshape.type())) and
-           wshape.lens().front() >= options.output_channels_last_threshold)
+           channels_last_type and wshape.lens().front() >= options.output_channels_last_threshold)
         {
             wperm = get_weight_permutation(ins);
             assert(wperm.size() == wshape.ndim());
@@ -179,18 +186,20 @@ std::size_t score(const module& m)
             return s.bytes();
         });
 }
-} // namespace
 
-void layout_convolution::apply_layout(module& m) const
+void apply_layout_to(module& m, const layout_convolution& options, bool scoring)
 {
-    assert(order != channels_auto);
+    assert(options.order != layout_convolution::channels_auto);
     preserve_output_layout(m);
-    transform_convolutions(m, *this);
+    transform_convolutions(m, options, scoring);
     run_passes(
         m, {dead_code_elimination{}, eliminate_contiguous{"contiguous"}, dead_code_elimination{}});
     remove_layout(m);
     run_passes(m, {dead_code_elimination{}});
 }
+} // namespace
+
+void layout_convolution::apply_layout(module& m) const { apply_layout_to(m, *this, false); }
 
 void layout_convolution::apply(module_pass_manager& mpm) const
 {
@@ -202,11 +211,11 @@ void layout_convolution::apply(module_pass_manager& mpm) const
         layout_convolution first = *this;
         first.order              = channels_first;
         module m_first           = mpm.get_module();
-        first.apply_layout(m_first);
+        apply_layout_to(m_first, first, true);
         layout_convolution last = *this;
         last.order              = channels_last;
         module m_last           = mpm.get_module();
-        last.apply_layout(m_last);
+        apply_layout_to(m_last, last, true);
         // channels_last converts each parameter to NHWC and back, so allow up to two extra
         // copies of each parameter before preferring channels_first. Those copies are packed,
         // so padding or broadcasting in the parameter's strides does not count.

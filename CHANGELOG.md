@@ -18,6 +18,10 @@ Full documentation for MIGraphX is available at
 
 ### Resolved issues
 
+* Fixed a GPU performance regression in fp16 and bf16 models with `GroupNormalization` or the contrib `GroupNorm` after a convolution (regression from #5474): the input was converted to float for both the moments and the normalization, so the convolution producing it wrote a float tensor. Only the mean and variance now read a float copy of the input, and `x - mean` is computed in the input type and converted to float, so the convolution writes the input type again; the moments, the normalization and the affine part keep the precision of #5474 (AIRADSW-1247).
+* Fixed a GPU performance regression on wave32 GPUs (gfx11 and gfx12) where attention with wide heads, such as the Stable Diffusion VAE (head dim 512), was fused into an MLIR attention kernel that runs several times slower than the unfused dots, when attention is requested through `mlir_use_specific_ops` or `MIGRAPHX_MLIR_USE_SPECIFIC_OPS`, as the ONNX Runtime MIGraphX EP always does (regression from #5405). Requesting attention still fuses blocks with any number of query rows, but now keeps the device head-dim limit; `attn_max_head_dim` and `attn_wide_head_kv_len` still raise it (AIRADSW-1247).
+* Fixed a GPU performance regression on gfx11 and gfx12 where fp16 models with a few depthwise convolutions selected the channels-last layout, which is slower there for fp16 (regression from #5335). When `channels_auto` compares the layouts, grouped convolutions of types that do not prefer channels-last on the target are now counted as channels-first; they still follow the layout that is selected (AIRADSW-1247).
+* Fixed `simplify_algebra` producing an invalid instruction order, which made the GPU compile of some models hang, when it fuses concat inputs one of which has another user that also feeds the concat, for example `concat(relu(a), relu(b), tanh(neg(relu(a))))`: the other users of a fused input are moved after the concat, so such a group is no longer fused (AIRADSW-1247).
 * Fixed the names of the main module output parameters for output index 10 and higher, which are zero padded (for example `main:#output_:00010`) since ROCm 7.14, so a lookup of `main:#output_10` with `offload_copy=false` failed. The names are again `main:#output_10` and so on, as in ROCm 7.2 (#5628).
 * Fixed MLIR kernels with a cluster size above one, which exhaustive tuning can pick, being launched without their cluster size, so they could compute wrong output. They are now launched with `hipDrvLaunchKernelEx` and their cluster size (#5613).
 
@@ -67,12 +71,12 @@ Full documentation for MIGraphX is available at
 
 ### Resolved issues
 
+* Fixed `MIGRAPHX_SHARE_LITERALS` keeping every pooled weight in device and host memory until the process exited; a pooled weight is now freed with the last program that uses it (#5566).
 * Fixed the GPU `rewrite_reduce` pass's `mean(x^2) - mean(x)^2` rewrite of `LayerNormalization`-style variance reductions producing `NaN` outputs from catastrophic cancellation at large input magnitude, by clamping the computed variance to zero before it reaches `rsqrt` (AIMIGRAPHX-1376).
 * Fixed `lower_reshape` returning a strided view as a program output when a reshape of a non-standard input (for example the last row sliced out of a KV-cache `concat`) reaches `@return`, which made `run` reject standard caller-provided output buffers (#5237).
 * Fixed `migraphx.argument` created from a Python buffer (for example a NumPy array) not keeping that buffer alive, which left a dangling pointer when the buffer was a temporary (ROCm/TheRock#8939).
 * Fixed `simplify_reshapes` generating invalid inverse shape transforms when moving an element-expanding shape-transform chain through a shared reduction (#5360).
 * Fixed non-standard GPU output layouts being exposed to integrations that require packed tensors (#5345).
-* Fixed mixed `uint8` and `int8` quantization (#5075).
 * Fixed out-of-process hiprtc compiles hanging on Windows: the `migraphx-hiprtc-driver` child could stay alive after writing its reply, because DLL detach deadlocked on compiler-library locks, so the parent never returned. The child now exits without running DLL detach.
 * Fixed flash-decoding rebuild for fused `@literal`/`@outline` and extra score-shaped `@param` inputs (#5114).
 * Fixed hiprtc kernel compiles on Clang 24, where `-Weverything` enables the experimental lifetime-safety analysis. Its field-origin-escape diagnostic fails the compile under `-Werror`, and suppressing only that diagnostic still makes the compile extremely slow. hiprtc now suppresses the whole `-Wlifetime-safety-experimental` group when the compiler accepts it.

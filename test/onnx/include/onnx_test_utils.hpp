@@ -522,8 +522,10 @@ inline migraphx::program make_group_norm(
     const auto compute_dtype =
         (options.is_contrib or options.stash_type) ? migraphx::shape::float_type : dtype;
     const auto affine_dtype = options.is_contrib ? compute_dtype : dtype;
+    auto x_stats            = x;
     if(compute_dtype != dtype)
-        x = mm->add_instruction(migraphx::make_op("convert", {{"target_type", compute_dtype}}), x);
+        x_stats =
+            mm->add_instruction(migraphx::make_op("convert", {{"target_type", compute_dtype}}), x);
 
     auto eps = mm->add_literal(migraphx::literal{compute_dtype, {eps_value}});
 
@@ -536,10 +538,20 @@ inline migraphx::program make_group_norm(
 
     auto x_reshaped =
         mm->add_instruction(migraphx::make_op("reshape", {{"dims", reshape_dims}}), x);
-    auto mean =
-        mm->add_instruction(migraphx::make_op("reduce_mean", {{"axes", reduce_axes}}), x_reshaped);
-    auto x_sub_mean    = add_common_op(*mm, migraphx::make_op("sub"), {x_reshaped, mean});
-    auto x_sqdiff_mean = add_common_op(*mm, migraphx::make_op("sqdiff"), {x_reshaped, mean});
+    auto x_stats_reshaped = x_reshaped;
+    if(compute_dtype != dtype)
+        x_stats_reshaped =
+            mm->add_instruction(migraphx::make_op("reshape", {{"dims", reshape_dims}}), x_stats);
+    auto mean   = mm->add_instruction(migraphx::make_op("reduce_mean", {{"axes", reduce_axes}}),
+                                      x_stats_reshaped);
+    auto mean_x = mean;
+    if(compute_dtype != dtype)
+        mean_x = mm->add_instruction(migraphx::make_op("convert", {{"target_type", dtype}}), mean);
+    auto x_sub_mean = add_common_op(*mm, migraphx::make_op("sub"), {x_reshaped, mean_x});
+    if(compute_dtype != dtype)
+        x_sub_mean = mm->add_instruction(
+            migraphx::make_op("convert", {{"target_type", compute_dtype}}), x_sub_mean);
+    auto x_sqdiff_mean = add_common_op(*mm, migraphx::make_op("sqdiff"), {x_stats_reshaped, mean});
     auto var     = mm->add_instruction(migraphx::make_op("reduce_mean", {{"axes", reduce_axes}}),
                                    x_sqdiff_mean);
     auto var_eps = add_common_op(*mm, migraphx::make_op("add"), {var, eps});

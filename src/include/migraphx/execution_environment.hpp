@@ -25,6 +25,7 @@
 #define MIGRAPHX_GUARD_MIGRAPHLIB_EXECUTION_ENV_HPP
 
 #include <functional>
+#include <vector>
 #include <migraphx/any_ptr.hpp>
 #include <migraphx/instruction_ref.hpp>
 #include <migraphx/argument.hpp>
@@ -38,6 +39,12 @@ struct execution_environment
     bool async                                                                     = false;
     std::function<void(instruction_ref, const argument&)> trace                    = nullptr;
     std::function<optional<argument>(instruction_ref, const argument&)> substitute = nullptr;
+    /// Chooses the instructions whose inputs `trace_inputs` receives. Null selects all of them.
+    std::function<bool(instruction_ref)> select_inputs = nullptr;
+    /// Called right before a selected instruction runs, with host copies of its inputs (same
+    /// order as `instruction::inputs`; an input without data is passed as it is). The inputs
+    /// of an instruction that is not selected are not copied.
+    std::function<void(instruction_ref, const std::vector<argument>&)> trace_inputs = nullptr;
 };
 
 } // namespace MIGRAPHX_INLINE_NS

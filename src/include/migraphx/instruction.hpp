@@ -31,6 +31,7 @@
 #include <migraphx/operation.hpp>
 #include <migraphx/erase.hpp>
 #include <migraphx/config.hpp>
+#include <migraphx/value_origin.hpp>
 #include <set>
 #include <unordered_set>
 #include <string>
@@ -113,6 +114,16 @@ struct MIGRAPHX_EXPORT instruction
 
     /// Avoid using directly because module will not track number of debug symbols
     void remove_debug_symbols();
+
+    /// The source values (for example ONNX tensors) that the result of this instruction is known
+    /// to be, see `value_origin`. Unlike debug symbols this is never set by a node-level guess.
+    const std::vector<value_origin>& get_value_origins() const;
+
+    /// Records that the result is a source value. A value that is already recorded keeps the
+    /// stronger of the two statuses.
+    void add_value_origin(const value_origin& origin);
+
+    void remove_value_origins();
 
     MIGRAPHX_EXPORT friend bool operator==(const instruction& x, const instruction& y);
 
@@ -209,6 +220,7 @@ struct MIGRAPHX_EXPORT instruction
     std::vector<instruction_ref> arguments;
     std::vector<module_ref> module_args;
     std::set<std::string> debug_symbols;
+    std::vector<value_origin> value_origins;
     literal lit;
     bool normalized       = false;
     std::size_t target_id = 0;

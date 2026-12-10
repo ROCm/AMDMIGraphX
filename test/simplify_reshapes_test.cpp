@@ -5930,6 +5930,34 @@ TEST_CASE(slice_squeeze_argmin)
     EXPECT(m1.sort() == m2.sort());
 }
 
+TEST_CASE(slice_multibroadcast_higher_rank)
+{
+    // The last element of a shape vector broadcast to {1, 12, 1, 1}: the input of length 4 is
+    // broadcast to {4, 12, 1, 1} and sliced after
+    migraphx::module m1;
+    {
+        auto dims = m1.add_parameter("dims", {migraphx::shape::int32_type, {4}});
+        auto y    = m1.add_parameter("y", {migraphx::shape::int32_type, {1, 12, 1, 1}});
+        auto sl   = m1.add_instruction(
+            migraphx::make_op("slice", {{"axes", {0}}, {"starts", {3}}, {"ends", {4}}}), dims);
+        auto bcast = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 12, 1, 1}}}), sl);
+        m1.add_return({m1.add_instruction(migraphx::make_op("add"), bcast, y)});
+    }
+    run_pass(m1);
+    migraphx::module m2;
+    {
+        auto dims  = m2.add_parameter("dims", {migraphx::shape::int32_type, {4}});
+        auto y     = m2.add_parameter("y", {migraphx::shape::int32_type, {1, 12, 1, 1}});
+        auto bcast = m2.add_instruction(
+            migraphx::make_op("broadcast", {{"axis", 0}, {"out_lens", {4, 12, 1, 1}}}), dims);
+        auto sl = m2.add_instruction(
+            migraphx::make_op("slice", {{"axes", {0}}, {"starts", {3}}, {"ends", {4}}}), bcast);
+        m2.add_return({m2.add_instruction(migraphx::make_op("add"), sl, y)});
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
 TEST_CASE(slice_squeeze_axis_mismatch)
 {
     migraphx::shape s{migraphx::shape::float_type, {1, 2, 4}};
@@ -6045,6 +6073,27 @@ TEST_CASE(slice_squeeze_clip_broadcasted_scalar)
         auto squeeze = m2.add_instruction(migraphx::make_op("squeeze", {{"axes", {3}}}), clip);
         m2.add_return({squeeze});
     }
+    EXPECT(m1.sort() == m2.sort());
+}
+
+TEST_CASE(slice_squeeze_to_scalar_binary)
+{
+    // The squeeze turns a one-element slice into a scalar of the same rank, so nothing changes
+    migraphx::shape s{migraphx::shape::float_type, {4}};
+    migraphx::module m1;
+    {
+        auto x = m1.add_parameter("x", s);
+        auto y = m1.add_parameter("y", s);
+        auto a = m1.add_instruction(
+            migraphx::make_op("slice", {{"axes", {0}}, {"starts", {2}}, {"ends", {3}}}), x);
+        auto b = m1.add_instruction(
+            migraphx::make_op("slice", {{"axes", {0}}, {"starts", {0}}, {"ends", {1}}}), y);
+        b        = m1.add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), b);
+        auto sub = m1.add_instruction(migraphx::make_op("sub"), a, b);
+        m1.add_return({sub});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
     EXPECT(m1.sort() == m2.sort());
 }
 

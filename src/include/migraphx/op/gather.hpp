@@ -82,9 +82,9 @@ struct gather
         if(dims.empty())
             return {type};
         shape result{type, dims};
-        if(inputs[0].dynamic() or inputs[1].dynamic())
-            return result;
-        return result.to_static();
+        if(result.is_fixed())
+            return result.to_static();
+        return result;
     }
 
     sym_argument symbolic_compute(const shape& output_shape,

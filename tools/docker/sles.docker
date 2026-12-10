@@ -1,17 +1,17 @@
 FROM registry.suse.com/suse/sle15:15.6
 
 ARG PREFIX=/usr/local
-ARG ROCM_VERSION=7.14
+ARG ROCM_VERSION=10.2
 ARG GPU_ARCH=""
 
-# Register TheRock ROCm zypper repository (multi-arch amdrocm-* rpm packages).
+# Register the ROCm zypper repository (amdrocm-* rpm packages).
 RUN sh -c 'echo -e "\
 [rocm]\n\
 name=rocm\n\
-baseurl=https://repo.amd.com/rocm/packages-multi-arch/sles15/x86_64\n\
+baseurl=https://stable.repo.amd.com/rocm/core/packages/sles15/x86_64\n\
 enabled=1\n\
 gpgcheck=0\n\
-gpgkey=https://repo.radeon.com/rocm/rocm.gpg.key\n\
+gpgkey=https://stable.repo.amd.com/rocm/gpg/packages.gpg\n\
 " > /etc/zypp/repos.d/rocm.repo'
 
 RUN cat /etc/zypp/repos.d/rocm.repo
@@ -24,7 +24,7 @@ RUN zypper -n --gpg-auto-import-keys refresh
 RUN zypper --gpg-auto-import-keys install -y \
     cmake \
     doxygen \
-    gcc-c++ \
+    gcc14-c++ \
     gdb \
     git \
     python311 \

@@ -324,6 +324,15 @@ get_fusable_input_op_stream(instruction_ref lower_input)
     return {upper_input, op_stream};
 }
 
+// The module being fused and the modules that enclose it
+std::vector<const_module_ref> modules_in_scope(module_pass_manager& mpm)
+{
+    std::vector<const_module_ref> result{&mpm.get_module()};
+    auto parents = mpm.get_parent_modules();
+    result.insert(result.end(), parents.begin(), parents.end());
+    return result;
+}
+
 void fuse_input_ops(module_ref mm,
                     const std::vector<instruction_ref>& inputs,
                     std::unordered_map<instruction_ref, instruction_ref>* map_ins)
@@ -388,10 +397,9 @@ auto is_mlir_dot(mlir_mode mode)
             return false;
         if(ins->get_shape().dynamic())
             return true;
-        // dot operation where (FP8 * FP8 = FP8) is not available in MLIR. rocBLAS/hipBLASLt should
-        // have the support for it.
-        if(contains(fp8_types{}.get(), ins->get_shape().type()))
-            return false;
+        // fp8 GEMMs always go to MLIR instead of hipBLASLt
+        if(contains(fp8_types{}.get(), ins->inputs().front()->get_shape().type()))
+            return true;
         // MX types quantization has 4 inputs
         // having all MX GEMM go to MLIR
         if(ins->inputs().size() == 4)
@@ -706,8 +714,11 @@ std::vector<instruction_ref> mlir_contiguous(module_pass_manager& mpm,
         inputs.begin(), inputs.end(), std::back_inserter(result), [&](instruction_ref input) {
             if(input->get_shape().packed() or input->get_shape().broadcasted())
                 return input;
-            return mpm.get_module().insert_instruction(
-                std::next(input), make_op("contiguous"), input);
+            // A value of an enclosing module, read by a branch of an if, is made contiguous at
+            // the start of this module
+            auto& m  = mpm.get_module();
+            auto pos = m.has_instruction(input) ? std::next(input) : m.begin();
+            return m.insert_instruction(pos, make_op("contiguous"), input);
         });
     return result;
 }
@@ -867,7 +878,7 @@ struct find_mlir_fused_ops
         }
         mm->add_return(rins);
 
-        auto inputs = find_inputs(map_ins, &mpm.get_module(), mm);
+        auto inputs = find_inputs(map_ins, modules_in_scope(mpm), mm);
         mlir_op mlir{gemm_based_op->get_operator()};
         if(x_ins == gemm_based_op)
         {
@@ -1077,7 +1088,7 @@ struct find_mlir_fused_geg_ops
         // if second submodule has multi-outs, second_rins already contains [pointwise, gemm]
         // otherwise it just contains [final_output]
         mm->add_return(second_rins);
-        auto inputs = find_inputs(map_ins, &mpm.get_module(), mm);
+        auto inputs = find_inputs(map_ins, modules_in_scope(mpm), mm);
 
         // replace the second gemm with the fused GEG operation
         auto fused_ins =
@@ -1391,7 +1402,7 @@ struct find_pointwise_mlir
         auto ret = m->fuse(*mm, ins->inputs(), &map_ins);
         m->add_return({ret});
 
-        auto inputs = find_inputs(map_ins, &mpm.get_module(), m);
+        auto inputs = find_inputs(map_ins, modules_in_scope(mpm), m);
         mpm.get_module().replace_instruction(
             ins, ins->get_operator(), mlir_contiguous(mpm, inputs), {m});
     }
@@ -1557,7 +1568,7 @@ struct find_mlir_output_reshape_ops
         map_ins[mlir_op_ins]    = new_back;
         auto fused_instructions = fused_module->fuse(reshape_instructions, &map_ins);
         fused_module->add_return({fused_instructions.back()});
-        auto inputs = find_inputs(map_ins, &mpm.get_module(), fused_module);
+        auto inputs = find_inputs(map_ins, modules_in_scope(mpm), fused_module);
         mpm.get_module().replace_instruction(
             last_reshape, mlir_op{last_reshape->get_operator()}, inputs, {fused_module});
     }

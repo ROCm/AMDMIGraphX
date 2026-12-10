@@ -1606,6 +1606,71 @@ def concat_dyn_test():
 
 
 @onnx_test()
+def concat_symbolic_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, ['a', 4])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, ['b', 4])
+    z = helper.make_tensor_value_info('z', TensorProto.FLOAT, ['c', 4])
+
+    node = onnx.helper.make_node(
+        'Concat',
+        inputs=['x', 'y'],
+        axis=0,
+        outputs=['z'],
+    )
+
+    return ([node], [x, y], [z])
+
+
+@onnx_test()
+def concat_single_symbolic_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, ['a', 4])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 4])
+    z = helper.make_tensor_value_info('z', TensorProto.FLOAT, ['c', 4])
+
+    node = onnx.helper.make_node(
+        'Concat',
+        inputs=['x', 'y'],
+        axis=0,
+        outputs=['z'],
+    )
+
+    return ([node], [x, y], [z])
+
+
+@onnx_test()
+def concat_symbolic_non_axis_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, ['b', 'n', 4])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, ['b', 'm', 4])
+    z = helper.make_tensor_value_info('z', TensorProto.FLOAT, ['b', 'c', 4])
+
+    node = onnx.helper.make_node(
+        'Concat',
+        inputs=['x', 'y'],
+        axis=1,
+        outputs=['z'],
+    )
+
+    return ([node], [x, y], [z])
+
+
+@onnx_test()
+def concat_symbol_collision_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT,
+                                      ['main_Concat_2', 4])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, ['b', 4])
+    z = helper.make_tensor_value_info('z', TensorProto.FLOAT, ['c', 4])
+
+    node = onnx.helper.make_node(
+        'Concat',
+        inputs=['x', 'y'],
+        axis=0,
+        outputs=['z'],
+    )
+
+    return ([node], [x, y], [z])
+
+
+@onnx_test()
 def constant_test():
     x = np.array([0, 1, 2])
     y = helper.make_tensor_value_info('0', TensorProto.FLOAT, [3])
@@ -1620,6 +1685,58 @@ def constant_test():
             dims=x.shape,
             vals=x.flatten().astype(float),
         ),
+    )
+
+    return ([node], [], [y])
+
+
+# int32_data holds fp8 bit patterns; make_tensor would encode values instead
+@onnx_test()
+def constant_fp8e4m3fn_int32_data_test():
+    y = helper.make_tensor_value_info('0', TensorProto.FLOAT8E4M3FN, [3])
+
+    node = onnx.helper.make_node(
+        'Constant',
+        inputs=[],
+        outputs=['0'],
+        value=TensorProto(name='const_tensor',
+                          data_type=TensorProto.FLOAT8E4M3FN,
+                          dims=[3],
+                          int32_data=[0x38, 0xB8, 0x01]),
+    )
+
+    return ([node], [], [y])
+
+
+@onnx_test()
+def constant_fp8e5m2_int32_data_test():
+    y = helper.make_tensor_value_info('0', TensorProto.FLOAT8E5M2, [3])
+
+    node = onnx.helper.make_node(
+        'Constant',
+        inputs=[],
+        outputs=['0'],
+        value=TensorProto(name='const_tensor',
+                          data_type=TensorProto.FLOAT8E5M2,
+                          dims=[3],
+                          int32_data=[0x38, 0xB8, 0x01]),
+    )
+
+    return ([node], [], [y])
+
+
+@onnx_test()
+def constant_fp8e4m3fnuz_int32_data_test():
+    y = helper.make_tensor_value_info('0', TensorProto.FLOAT8E4M3FNUZ, [3])
+
+    node = onnx.helper.make_node(
+        'Constant',
+        inputs=[],
+        outputs=['0'],
+        value=TensorProto(name='const_tensor',
+                          data_type=TensorProto.FLOAT8E4M3FNUZ,
+                          dims=[3],
+                          int32_data=[0x38, 0xB8, 0x01]),
     )
 
     return ([node], [], [y])
@@ -4414,6 +4531,57 @@ def expand_dyn_input_static_dims_throw():
     return ([shape_const, node], [x], [y])
 
 
+@onnx_test()
+def expand_symbolic_input_static_dims_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT,
+                                      [1, 1, 'sequence_length'])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT,
+                                      [3, 1, 'sequence_length'])
+
+    shape_val = np.array([3, 1, 1]).astype(np.int64)
+    shape_ts = helper.make_tensor(name='shape_tensor',
+                                  data_type=TensorProto.INT32,
+                                  dims=shape_val.shape,
+                                  vals=shape_val.flatten().astype(int))
+    shape_const = helper.make_node(
+        'Constant',
+        inputs=[],
+        outputs=['shape'],
+        value=shape_ts,
+    )
+
+    node = onnx.helper.make_node('Expand',
+                                 inputs=['x', 'shape'],
+                                 outputs=['y'])
+
+    return ([shape_const, node], [x], [y])
+
+
+@onnx_test()
+def expand_symbolic_input_static_nonunit_dims_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT,
+                                      [1, 'sequence_length'])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [1, 3])
+
+    shape_val = np.array([1, 3]).astype(np.int64)
+    shape_ts = helper.make_tensor(name='shape_tensor',
+                                  data_type=TensorProto.INT64,
+                                  dims=shape_val.shape,
+                                  vals=shape_val)
+    shape_const = helper.make_node(
+        'Constant',
+        inputs=[],
+        outputs=['shape'],
+        value=shape_ts,
+    )
+
+    node = onnx.helper.make_node('Expand',
+                                 inputs=['x', 'shape'],
+                                 outputs=['y'])
+
+    return ([shape_const, node], [x], [y])
+
+
 @onnx_test(True)
 def external_constant_test():
     x = np.array([0, 1, 2])
@@ -4550,6 +4718,28 @@ def external_data_shape_large_test():
     entry = tensor.external_data.add()
     entry.key = 'location'
     entry.value = weight_file
+
+    node = onnx.helper.make_node('Identity', inputs=['x'], outputs=['y'])
+
+    return ([node], [], [y], [tensor])
+
+
+@onnx_test()
+def external_data_scalar_test():
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [])
+
+    weight_file = 'external_data_scalar_test.weight'
+    np.array([2.5], dtype=np.float32).tofile(weight_file)
+
+    tensor = onnx.TensorProto()
+    tensor.name = 'x'
+    tensor.data_type = TensorProto.FLOAT
+    tensor.data_location = TensorProto.EXTERNAL
+    for key, value in [('location', weight_file), ('offset', '0'),
+                       ('length', '4')]:
+        entry = tensor.external_data.add()
+        entry.key = key
+        entry.value = value
 
     node = onnx.helper.make_node('Identity', inputs=['x'], outputs=['y'])
 
@@ -4902,6 +5092,20 @@ def gather_elements_axis1_test():
         outputs=['y'],
         axis=1,
     )
+
+    return ([node], [x, i], [y])
+
+
+@onnx_test()
+def gather_elements_dyn_axis_test():
+    x = helper.make_tensor_value_info('data', TensorProto.FLOAT, [2, 5])
+    i = helper.make_tensor_value_info('indices', TensorProto.INT64, [2, None])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, None])
+
+    node = onnx.helper.make_node('GatherElements',
+                                 inputs=['data', 'indices'],
+                                 outputs=['y'],
+                                 axis=1)
 
     return ([node], [x, i], [y])
 
@@ -6467,6 +6671,86 @@ def group_query_attention_defaults_test():
 
 
 @onnx_test()
+def group_query_attention_batched_seqlens_test():
+    qkv = helper.make_tensor_value_info('qkv', TensorProto.FLOAT16, [2, 1, 16])
+    key = helper.make_tensor_value_info('key', TensorProto.FLOAT, [1])
+    value = helper.make_tensor_value_info('value', TensorProto.FLOAT, [1])
+    past_key_values_key = helper.make_tensor_value_info(
+        'past_key_values_key', TensorProto.FLOAT16, [2, 2, 4, 2])
+    past_key_values_value = helper.make_tensor_value_info(
+        'past_key_values_value', TensorProto.FLOAT16, [2, 2, 4, 2])
+    seqlens_k = helper.make_tensor_value_info('seqlens_k', TensorProto.INT32,
+                                              [2])
+    total_sequence_length = helper.make_tensor(name='total_sequence_length',
+                                               data_type=TensorProto.INT32,
+                                               dims=[1],
+                                               vals=[4])
+    output = helper.make_tensor_value_info('output', TensorProto.FLOAT16,
+                                           [2, 1, 8])
+    present_key = helper.make_tensor_value_info('present_key',
+                                                TensorProto.FLOAT16,
+                                                [2, 2, 4, 2])
+    present_value = helper.make_tensor_value_info('present_value',
+                                                  TensorProto.FLOAT16,
+                                                  [2, 2, 4, 2])
+
+    node = helper.make_node('GroupQueryAttention',
+                            inputs=[
+                                'qkv', 'key', 'value', 'past_key_values_key',
+                                'past_key_values_value', 'seqlens_k',
+                                'total_sequence_length'
+                            ],
+                            outputs=['output', 'present_key', 'present_value'],
+                            kv_num_heads=2,
+                            num_heads=4,
+                            domain='com.microsoft')
+
+    return ([node], [
+        qkv, key, value, past_key_values_key, past_key_values_value, seqlens_k
+    ], [output, present_key, present_value], [total_sequence_length])
+
+
+@onnx_test()
+def group_query_attention_right_padded_prompt_test():
+    qkv = helper.make_tensor_value_info('qkv', TensorProto.FLOAT16, [1, 8, 24])
+    past_key_values_key = helper.make_tensor_value_info(
+        'past_key_values_key', TensorProto.FLOAT16, [1, 1, 8, 8])
+    past_key_values_value = helper.make_tensor_value_info(
+        'past_key_values_value', TensorProto.FLOAT16, [1, 1, 8, 8])
+    seqlens_k = helper.make_tensor(name='seqlens_k',
+                                   data_type=TensorProto.INT32,
+                                   dims=[1],
+                                   vals=[4])
+    total_sequence_length = helper.make_tensor(name='total_sequence_length',
+                                               data_type=TensorProto.INT32,
+                                               dims=[1],
+                                               vals=[8])
+    output = helper.make_tensor_value_info('output', TensorProto.FLOAT16,
+                                           [1, 8, 8])
+    present_key = helper.make_tensor_value_info('present_key',
+                                                TensorProto.FLOAT16,
+                                                [1, 1, 8, 8])
+    present_value = helper.make_tensor_value_info('present_value',
+                                                  TensorProto.FLOAT16,
+                                                  [1, 1, 8, 8])
+
+    node = helper.make_node('GroupQueryAttention',
+                            inputs=[
+                                'qkv', '', '', 'past_key_values_key',
+                                'past_key_values_value', 'seqlens_k',
+                                'total_sequence_length'
+                            ],
+                            outputs=['output', 'present_key', 'present_value'],
+                            kv_num_heads=1,
+                            num_heads=1,
+                            domain='com.microsoft')
+
+    return ([node], [qkv, past_key_values_key, past_key_values_value],
+            [output, present_key,
+             present_value], [seqlens_k, total_sequence_length])
+
+
+@onnx_test()
 def group_query_attention_invalid_test():
     qkv = helper.make_tensor_value_info('qkv', TensorProto.FLOAT16,
                                         [1, 1, 12288])
@@ -7785,6 +8069,28 @@ def if_literal_test():
                                  else_branch=else_body)
 
     return ([node], [cond_input], [ret])
+
+
+@onnx_test()
+def if_param_initializer_cond_test():
+    # cond is an input with a default value (an initializer); the branches return {2, 3} and
+    # {2, 4}
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [2, 3])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 4])
+    cond = helper.make_tensor_value_info('cond', TensorProto.BOOL, [1])
+    cond_default = helper.make_tensor('cond', TensorProto.BOOL, [1], [True])
+
+    def body(name, src, dims):
+        out = helper.make_tensor_value_info(name + '_out', TensorProto.FLOAT,
+                                            dims)
+        node = helper.make_node('Identity', [src], [name + '_out'])
+        return helper.make_graph([node], name, [], [out])
+
+    ret = helper.make_tensor_value_info('ret', TensorProto.FLOAT, [])
+    node = helper.make_node('If', ['cond'], ['ret'],
+                            then_branch=body('then', 'x', [2, 3]),
+                            else_branch=body('else', 'y', [2, 4]))
+    return ([node], [cond, x, y], [ret], [cond_default])
 
 
 @onnx_test()
@@ -9251,6 +9557,45 @@ def loop_test():
                                          TensorProto.FLOAT, [2, 1])
 
     return ([node], [iter, cond, a, b], [b_loop, uout])
+
+
+@onnx_test()
+def loop_sibling_test():
+    # Sibling Loop bodies that use the same parameter names
+    def make_body():
+        return helper.make_graph([
+            helper.make_node("Identity", ["keep_going_inp"], ["keep_going"]),
+            helper.make_node("Add", ["a", "b_in"], ["my_local"]),
+        ], "body", [
+            helper.make_tensor_value_info('iteration_num', TensorProto.INT64,
+                                          [1]),
+            helper.make_tensor_value_info('keep_going_inp', TensorProto.BOOL,
+                                          [1]),
+            helper.make_tensor_value_info('b_in', TensorProto.FLOAT, [1])
+        ], [
+            helper.make_tensor_value_info('keep_going', TensorProto.BOOL, [1]),
+            helper.make_tensor_value_info('my_local', TensorProto.FLOAT, [1]),
+        ])
+
+    node1 = helper.make_node("Loop",
+                             inputs=["max_trip_count", "keep_going_cond", "b"],
+                             outputs=["b_loop1"],
+                             body=make_body())
+    node2 = helper.make_node(
+        "Loop",
+        inputs=["max_trip_count", "keep_going_cond", "b_loop1"],
+        outputs=["b_loop2"],
+        body=make_body())
+
+    iter = helper.make_tensor_value_info('max_trip_count', TensorProto.INT64,
+                                         [1])
+    cond = helper.make_tensor_value_info('keep_going_cond', TensorProto.BOOL,
+                                         [1])
+    a = helper.make_tensor_value_info('a', TensorProto.FLOAT, [1])
+    b = helper.make_tensor_value_info('b', TensorProto.FLOAT, [1])
+    b_loop2 = helper.make_tensor_value_info('b_loop2', TensorProto.FLOAT, [1])
+
+    return ([node1, node2], [iter, cond, a, b], [b_loop2])
 
 
 @onnx_test()
@@ -12654,6 +12999,48 @@ def nms_dynamic_classes_test():
                                  outputs=['selected_indices'])
 
     return ([node], [b, s, mo, iou, st], [out])
+
+
+@onnx_test()
+def nms_pad_int32_test():
+    # Pads the selected indices with zeros to 10 entries, with the pad size computed in int32 the
+    # way tf2onnx exports it
+    b = helper.make_tensor_value_info('boxes', TensorProto.FLOAT, [1, 6, 4])
+    s = helper.make_tensor_value_info('scores', TensorProto.FLOAT, [1, 1, 6])
+    mo = helper.make_tensor_value_info('max_output_boxes_per_class',
+                                       TensorProto.INT64, [1])
+    iou = helper.make_tensor_value_info('iou_threshold', TensorProto.FLOAT,
+                                        [1])
+    st = helper.make_tensor_value_info('score_threshold', TensorProto.FLOAT,
+                                       [1])
+    out = helper.make_tensor_value_info('y', TensorProto.INT64, [10])
+
+    starts = helper.make_tensor('starts', TensorProto.INT64, [1], [2])
+    ends = helper.make_tensor('ends', TensorProto.INT64, [1], [3])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [1])
+    size = helper.make_tensor('size', TensorProto.INT32, [1], [10])
+    zero = helper.make_tensor('zero', TensorProto.INT64, [], [0])
+
+    nodes = [
+        helper.make_node('NonMaxSuppression', [
+            'boxes', 'scores', 'max_output_boxes_per_class', 'iou_threshold',
+            'score_threshold'
+        ], ['selected_indices']),
+        helper.make_node('Slice',
+                         ['selected_indices', 'starts', 'ends', 'axes'],
+                         ['box_column']),
+        helper.make_node('Squeeze', ['box_column', 'axes'], ['box_indices']),
+        helper.make_node('Shape', ['box_indices'], ['num_selected']),
+        helper.make_node('Cast', ['num_selected'], ['num_selected_int32'],
+                         to=TensorProto.INT32),
+        helper.make_node('Sub', ['size', 'num_selected_int32'], ['pad_int32']),
+        helper.make_node('Cast', ['pad_int32'], ['pad'], to=TensorProto.INT64),
+        helper.make_node('Expand', ['zero', 'pad'], ['zeros']),
+        helper.make_node('Concat', ['box_indices', 'zeros'], ['y'], axis=0),
+    ]
+
+    return (nodes, [b, s, mo, iou,
+                    st], [out], [starts, ends, axes, size, zero])
 
 
 @onnx_test()
@@ -16785,6 +17172,49 @@ def rotary_embedding_test():
 
 
 @onnx_test()
+def rotary_embedding_symbolic_if_test():
+    cond = helper.make_tensor_value_info('cond', TensorProto.BOOL, [])
+    input = helper.make_tensor_value_info('input', TensorProto.FLOAT16,
+                                          [1, 'sequence_length', 18])
+    pos_ids = helper.make_tensor_value_info('pos_ids', TensorProto.INT32,
+                                            [1, 'sequence_length'])
+    cos_cache = helper.make_tensor_value_info('cos_cache', TensorProto.FLOAT16,
+                                              [4, 3])
+    sin_cache = helper.make_tensor_value_info('sin_cache', TensorProto.FLOAT16,
+                                              [4, 3])
+    then_output = helper.make_tensor_value_info('then_output',
+                                                TensorProto.FLOAT16,
+                                                [1, 'sequence_length', 18])
+    else_output = helper.make_tensor_value_info('else_output',
+                                                TensorProto.FLOAT16,
+                                                [1, 'sequence_length', 18])
+    output = helper.make_tensor_value_info('output', TensorProto.FLOAT16,
+                                           [1, 'sequence_length', 18])
+
+    then_rotary = helper.make_node(
+        'RotaryEmbedding',
+        inputs=['input', 'pos_ids', 'cos_cache', 'sin_cache'],
+        outputs=['then_output'],
+        interleaved=0,
+        domain='com.microsoft')
+    else_rotary = helper.make_node(
+        'RotaryEmbedding',
+        inputs=['input', 'pos_ids', 'cos_cache', 'sin_cache'],
+        outputs=['else_output'],
+        interleaved=0,
+        domain='com.microsoft')
+    then_body = helper.make_graph([then_rotary], 'then_body', [],
+                                  [then_output])
+    else_body = helper.make_graph([else_rotary], 'else_body', [],
+                                  [else_output])
+    node = helper.make_node('If', ['cond'], ['output'],
+                            then_branch=then_body,
+                            else_branch=else_body)
+
+    return ([node], [cond, input, pos_ids, cos_cache, sin_cache], [output])
+
+
+@onnx_test()
 def rotary_embedding_interleaved_test():
     input = helper.make_tensor_value_info('input', TensorProto.FLOAT16,
                                           [1, 3, 8])
@@ -16832,7 +17262,8 @@ def rotary_embedding_interleaved_large_test():
 def rotary_embedding_dim_test():
     input = helper.make_tensor_value_info('input', TensorProto.FLOAT16,
                                           [1, 2, 6])
-    pos_ids = helper.make_tensor_value_info('pos_ids', TensorProto.INT32, [1])
+    pos_ids = helper.make_tensor_value_info('pos_ids', TensorProto.INT32,
+                                            [1, 2])
     cos_cache = helper.make_tensor_value_info('cos_cache', TensorProto.FLOAT16,
                                               [2, 2])
     sin_cache = helper.make_tensor_value_info('sin_cache', TensorProto.FLOAT16,
@@ -17657,6 +18088,23 @@ def scatternd_nonpacked_indices_test():
 
     return ([transpose_node,
              scatter_node], [data, updates], [output], [raw_indices_init])
+
+
+@onnx_test()
+def scatternd_negative_indices_test():
+    data = helper.make_tensor_value_info('data', TensorProto.FLOAT, [1, 8, 4])
+    indices = helper.make_tensor_value_info('indices', TensorProto.INT64,
+                                            [1, 3, 2])
+    updates = helper.make_tensor_value_info('updates', TensorProto.FLOAT,
+                                            [1, 3, 4])
+    output = helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                           [1, 8, 4])
+
+    node = onnx.helper.make_node('ScatterND',
+                                 inputs=['data', 'indices', 'updates'],
+                                 outputs=['output'])
+
+    return ([node], [data, indices, updates], [output])
 
 
 @onnx_test()
@@ -18841,6 +19289,78 @@ def slice_max_end_test():
 
 
 @onnx_test()
+def slice_static_data_symbolic_end_test():
+    data = helper.make_tensor_value_info('data', TensorProto.FLOAT, [64, 128])
+    length_source = helper.make_tensor_value_info('length_source',
+                                                  TensorProto.FLOAT,
+                                                  ['sequence_length'])
+    output = helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                           ['sequence_length', 128])
+
+    starts = helper.make_node('Constant',
+                              inputs=[],
+                              outputs=['starts'],
+                              value=helper.make_tensor('starts',
+                                                       TensorProto.INT64, [1],
+                                                       [0]))
+    ends = helper.make_node('Shape',
+                            inputs=['length_source'],
+                            outputs=['ends'])
+    axes = helper.make_node('Constant',
+                            inputs=[],
+                            outputs=['axes'],
+                            value=helper.make_tensor('axes', TensorProto.INT64,
+                                                     [1], [0]))
+    steps = helper.make_node('Constant',
+                             inputs=[],
+                             outputs=['steps'],
+                             value=helper.make_tensor('steps',
+                                                      TensorProto.INT64, [1],
+                                                      [1]))
+    node = helper.make_node('Slice',
+                            inputs=['data', 'starts', 'ends', 'axes', 'steps'],
+                            outputs=['output'])
+
+    return ([starts, ends, axes, steps, node], [data, length_source], [output])
+
+
+@onnx_test()
+def slice_symbolic_data_static_bounds_test():
+    data = helper.make_tensor_value_info(
+        'data', TensorProto.FLOAT, ['batch_size', 'sequence_length', 128])
+    output = helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                           ['batch_size', 3, 128])
+
+    starts = helper.make_node('Constant',
+                              inputs=[],
+                              outputs=['starts'],
+                              value=helper.make_tensor('starts',
+                                                       TensorProto.INT64, [1],
+                                                       [1]))
+    ends = helper.make_node('Constant',
+                            inputs=[],
+                            outputs=['ends'],
+                            value=helper.make_tensor('ends', TensorProto.INT64,
+                                                     [1], [4]))
+    axes = helper.make_node('Constant',
+                            inputs=[],
+                            outputs=['axes'],
+                            value=helper.make_tensor('axes', TensorProto.INT64,
+                                                     [1], [1]))
+    steps = helper.make_node('Constant',
+                             inputs=[],
+                             outputs=['steps'],
+                             value=helper.make_tensor('steps',
+                                                      TensorProto.INT64, [1],
+                                                      [1]))
+    node = helper.make_node('Slice',
+                            inputs=['data', 'starts', 'ends', 'axes', 'steps'],
+                            outputs=['output'])
+
+    return ([starts, ends, axes, steps, node], [data], [output])
+
+
+@onnx_test()
 def slice_var_input_static0():
     data = helper.make_tensor_value_info('data', TensorProto.FLOAT, [3, 2])
     starts = helper.make_tensor_value_info('starts', TensorProto.INT32, [2])
@@ -18950,6 +19470,26 @@ def slice_var_input_steps_error():
         outputs=['output'])
 
     return ([arg_step, node], [data, starts, ends, axes], [output])
+
+
+@onnx_test()
+def slice_var_ends_twice_test():
+    data = helper.make_tensor_value_info('data', TensorProto.FLOAT, [10, 4])
+    ends = helper.make_tensor_value_info('ends', TensorProto.INT64, [1])
+    output = helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                           [None, 4])
+    starts = helper.make_tensor('starts', TensorProto.INT64, [1], [0])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
+
+    # The second Slice takes the first one's run-time-length output.
+    slice0 = onnx.helper.make_node('Slice',
+                                   inputs=['data', 'starts', 'ends', 'axes'],
+                                   outputs=['sliced'])
+    slice1 = onnx.helper.make_node('Slice',
+                                   inputs=['sliced', 'starts', 'ends', 'axes'],
+                                   outputs=['output'])
+
+    return ([slice0, slice1], [data, ends], [output], [starts, axes])
 
 
 @onnx_test()
@@ -20682,6 +21222,29 @@ def tile_test_3x2():
 
 
 @onnx_test()
+def tile_shape_repeats_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [2, 1, 2])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [1, None])
+    z = helper.make_tensor_value_info('z', TensorProto.FLOAT, [2, 3, 4])
+
+    starts = helper.make_tensor('starts', TensorProto.INT64, [1], [0])
+    ends = helper.make_tensor('ends', TensorProto.INT64, [1], [1])
+    rest = helper.make_tensor('rest', TensorProto.INT64, [2], [3, 2])
+
+    shape = onnx.helper.make_node('Shape', inputs=['y'], outputs=['s'])
+    first = onnx.helper.make_node('Slice',
+                                  inputs=['s', 'starts', 'ends'],
+                                  outputs=['s0'])
+    repeats = onnx.helper.make_node('Concat',
+                                    inputs=['s0', 'rest'],
+                                    outputs=['r'],
+                                    axis=0)
+    node = onnx.helper.make_node('Tile', inputs=['x', 'r'], outputs=['z'])
+
+    return ([shape, first, repeats, node], [x, y], [z], [starts, ends, rest])
+
+
+@onnx_test()
 def topk_attrk_test():
     x = helper.make_tensor_value_info('data', TensorProto.FLOAT, [2, 5, 3, 2])
     val = helper.make_tensor_value_info('val', TensorProto.FLOAT, [2, 2, 3, 2])
@@ -20750,6 +21313,34 @@ def topk_var_k_test():
                                  axis=1)
     # `k` is a graph input (not an initializer), so it stays a runtime value
     return ([node], [x, k], [val, ind])
+
+
+@onnx_test()
+def topk_var_k_nonzero_range_test():
+    data = helper.make_tensor_value_info('data', TensorProto.FLOAT, [2, 8])
+    mask = helper.make_tensor_value_info('mask', TensorProto.BOOL, [8])
+    val = helper.make_tensor_value_info('val', TensorProto.FLOAT, [2, None])
+    ind = helper.make_tensor_value_info('indices', TensorProto.INT64,
+                                        [2, None])
+    count_index = from_array(np.asarray([1], dtype=np.int64),
+                             name='count_index')
+
+    nonzero = helper.make_node('NonZero',
+                               inputs=['mask'],
+                               outputs=['nonzero_indices'])
+    shape = helper.make_node('Shape',
+                             inputs=['nonzero_indices'],
+                             outputs=['nonzero_shape'])
+    count = helper.make_node('Gather',
+                             inputs=['nonzero_shape', 'count_index'],
+                             outputs=['k'],
+                             axis=0)
+    topk = helper.make_node('TopK',
+                            inputs=['data', 'k'],
+                            outputs=['val', 'indices'],
+                            axis=1)
+    return ([nonzero, shape, count, topk], [data, mask], [val,
+                                                          ind], [count_index])
 
 
 def transpose_default_perm_test():
@@ -20851,6 +21442,33 @@ def triu_test():
         outputs=['y'],
     )
     return ([node], [x], [y])
+
+
+@onnx_test()
+def triu_empty_k_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [3, 4])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [3, 4])
+
+    node = onnx.helper.make_node(
+        'Trilu',
+        inputs=['x', ''],
+        outputs=['y'],
+    )
+    return ([node], [x], [y])
+
+
+@onnx_test()
+def triu_dynamic_k_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [3, 4])
+    k = helper.make_tensor_value_info('k', TensorProto.INT64, [1])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [3, 4])
+
+    node = onnx.helper.make_node(
+        'Trilu',
+        inputs=['x', 'k'],
+        outputs=['y'],
+    )
+    return ([node], [x, k], [y])
 
 
 @onnx_test()
@@ -21190,6 +21808,41 @@ def variable_batch_test():
     node = onnx.helper.make_node('Identity', inputs=['0'], outputs=['1'])
 
     return ([node], [x], [y])
+
+
+@onnx_test()
+def fixed_named_dimension_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT,
+                                      ['batch_size', 'sequence_length'])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT,
+                                      ['batch_size', 'sequence_length'])
+
+    node = onnx.helper.make_node('Identity', inputs=['x'], outputs=['y'])
+
+    return ([node], [x], [y])
+
+
+@onnx_test()
+def repeated_fixed_named_dimension_test():
+    input = helper.make_tensor_value_info(
+        'input', TensorProto.FLOAT16, ['batch_size', 'sequence_length', 18])
+    position_ids = helper.make_tensor_value_info(
+        'position_ids', TensorProto.INT32, ['batch_size', 'sequence_length'])
+    cos_cache = helper.make_tensor_value_info('cos_cache', TensorProto.FLOAT16,
+                                              [4, 3])
+    sin_cache = helper.make_tensor_value_info('sin_cache', TensorProto.FLOAT16,
+                                              [4, 3])
+    output = helper.make_tensor_value_info(
+        'output', TensorProto.FLOAT16, ['batch_size', 'sequence_length', 18])
+
+    node = helper.make_node(
+        'RotaryEmbedding',
+        inputs=['input', 'position_ids', 'cos_cache', 'sin_cache'],
+        outputs=['output'],
+        interleaved=0,
+        domain='com.microsoft')
+
+    return ([node], [input, position_ids, cos_cache, sin_cache], [output])
 
 
 @onnx_test()

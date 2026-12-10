@@ -26,7 +26,22 @@
 
 TEST_CASE(slice_gather_end_test)
 {
-    // The end is read with a run-time index from counts that are all 5, so it is known
-    auto p = read_onnx("slice_gather_end_test.onnx");
-    EXPECT(p.get_output_shapes().front() == migraphx::shape{migraphx::shape::float_type, {5, 4}});
+    migraphx::program p;
+    auto* mm    = p.get_main_module();
+    auto counts = mm->add_literal(migraphx::literal{{migraphx::shape::int64_type, {2}}, {5, 5}});
+    auto starts = mm->add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+    mm->add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+    auto data  = mm->add_parameter("data", {migraphx::shape::float_type, {8, 4}});
+    auto index = mm->add_parameter("index", migraphx::shape{migraphx::shape::int64_type});
+    auto count = mm->add_instruction(migraphx::make_op("gather", {{"axis", 0}}), counts, index);
+    auto ends  = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), count);
+    // Every count is 5, so the end is known and the output is static
+    auto ret = mm->add_instruction(
+        migraphx::make_op("dyn_slice", {{"axes", {0}}, {"starts", {0}}, {"ends", {5}}}),
+        data,
+        starts,
+        ends);
+    mm->add_return({ret});
+
+    EXPECT(p == read_onnx("slice_gather_end_test.onnx"));
 }

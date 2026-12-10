@@ -399,7 +399,7 @@ std::vector<std::vector<char>> compile_hip_src(const std::vector<src_file>& srcs
                 driver_failed = true;
                 if(!quiet)
                     std::cerr << "Out-of-process HIPRTC failed, falling back to in-process: "
-                                << e.what() << std::endl;
+                              << e.what() << std::endl;
             }
         }
     }

@@ -109,7 +109,8 @@ struct gather
 
         sym_argument result{output_shape};
         auto output = result.get();
-        // Every element of the data is the same, so the indices do not need to be known
+        // Every element of the data is the same, so every valid index reads that value.
+        // Indices that are not known are assumed to be valid
         if(data_size > 0 and
            std::all_of(data.begin(), data.end(), [&](const auto& e) { return e == data[0]; }))
         {

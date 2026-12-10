@@ -362,6 +362,32 @@ TEST_CASE(op_sym_div)
            symbolic_tensor_value{s / lit(2), lit(2)});
 }
 
+TEST_CASE(op_sym_min)
+{
+    const auto s = var("S", {1, 16});
+    const shape output{shape::int64_type, {2}};
+    const std::vector<shape> inputs = {shape{shape::int64_type, {2}},
+                                       shape{shape::int64_type, {2}, {0}}};
+    const symbolic_inputs values    = {symbolic_tensor_value{s, lit(4)},
+                                       symbolic_tensor_value{lit(8)}};
+
+    EXPECT(symbolic_compute(migraphx::make_op("min"), output, inputs, values) ==
+           symbolic_tensor_value{migraphx::sym::min(s, lit(8)), lit(4)});
+}
+
+TEST_CASE(op_sym_max)
+{
+    const auto s = var("S", {1, 16});
+    const shape output{shape::int64_type, {2}};
+    const std::vector<shape> inputs = {shape{shape::int64_type, {2}},
+                                       shape{shape::int64_type, {2}, {0}}};
+    const symbolic_inputs values    = {symbolic_tensor_value{s, lit(4)},
+                                       symbolic_tensor_value{lit(8)}};
+
+    EXPECT(symbolic_compute(migraphx::make_op("max"), output, inputs, values) ==
+           symbolic_tensor_value{migraphx::sym::max(s, lit(8)), lit(8)});
+}
+
 TEST_CASE(op_sym_equal)
 {
     const auto s = var("S", {1, 16});

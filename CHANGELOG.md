@@ -20,6 +20,7 @@ Full documentation for MIGraphX is available at
 ### Optimized
 
 * Improved convolution performance on large inputs by having the default `channels_auto` value of the `convolution_layout` backend option weigh each layout and contiguous copy by the bytes it moves instead of counting copies, so full-resolution activation copies no longer make it pick `channels_last` over a faster `channels_first` (#5503).
+* Changed GPU tuning to time candidates as HIP graphs when every candidate for a problem launches only kernels. This removes host launch gaps from the measurements of kernels that run for a few microseconds, so tuning picks faster solutions (#5485).
 
 ## MIGraphX 2.20 for ROCm 10.3.0
 
@@ -54,6 +55,7 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX models where a node with a subgraph (for example `Loop`) is listed before the producer of a value its subgraph reads from the outer scope, which failed with "unavailable due to unordered nodes" (#5507).
 * Fixed GPU `broadcast_with_dims` (ONNX `Expand` to a run-time shape) reading its dims on the host from GPU memory without a copy or a stream sync, which could give the output a wrong shape when a kernel computes the dims (#5531).
 * Fixed `compute_broadcasted_lens` broadcasting a dimension of 1 to 1 instead of 0 when the other dimension is 0, which made `broadcast_with_dims` produce one element for an empty target dimension (#5529).
+* Fixed a GPU memory access fault when an ONNX `Flatten` has a symbolic input: the `flatten` operator is not rewritten to a `reshape` for a symbolic shape and copied its input into a host buffer, which the next GPU kernel then read. The ONNX parser now emits a `reshape` through a new `flatten` op builder (#5627).
 * Fixed `eliminate_concat` returning a strided view of the concat buffer as a program output when a concat input is also returned (for example a time cache kept as the last frames of a `concat`), which made integrations that allocate packed outputs, such as the ONNX Runtime MIGraphX EP, write past the end of the output buffer (#5484).
 * Fixed incorrect MaxPool results for negative inputs when `eliminate_pad` folds explicit zero padding (#5537).
 * Fixed `simplify_algebra` creating a cycle, and the compile crashing or running out of memory, when `find_splits` fused a group whose members read each other, as in the TensorFlow object detection box decoder (#5517).

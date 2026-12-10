@@ -337,6 +337,13 @@ struct find_int4_gemv_op
                 std::cout << "[int4_gemv] skip: no dequant in chain" << std::endl;
             return;
         }
+        if(dot_ins->get_shape().type() != shape::half_type or
+           dequant->scales->get_shape().type() != shape::half_type)
+        {
+            if(enabled(MIGRAPHX_INT4_GEMV_TRACE{}))
+                std::cout << "[int4_gemv] skip: non-fp16" << std::endl;
+            return;
+        }
         if(enabled(MIGRAPHX_INT4_GEMV_TRACE{}))
             std::cout << "[int4_gemv] MATCHED! N=" << dot_ins->get_shape().lens().back()
                       << std::endl;

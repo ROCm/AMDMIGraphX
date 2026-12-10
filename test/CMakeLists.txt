@@ -90,6 +90,9 @@ if(MIGRAPHX_ENABLE_GPU)
     set_tests_properties(test_gpu_compile_hip_flags PROPERTIES
         ENVIRONMENT [=[MIGRAPHX_GPU_HIP_FLAGS=-I"/opt/custom headers" -DNAME=1 -I/opt/third\ headers '-DSTR="a b"' "-DX=\"q\"" ""]=]
     )
+    set_tests_properties(test_gpu_fuse_int4_gemv PROPERTIES
+        ENVIRONMENT "MIGRAPHX_ENABLE_INT4_GEMV=1"
+    )
     add_subdirectory(gpu/kernels)
 endif()
 

@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -24,8 +24,11 @@
 #include <migraphx/file_buffer.hpp>
 #include <migraphx/errors.hpp>
 #include <migraphx/fileutils.hpp>
+#include <migraphx/md5.hpp>
+#include <migraphx/tmp_dir.hpp>
 #include <fstream>
 #include <iostream>
+#include <system_error>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -36,15 +39,15 @@ static T generic_read_file(const fs::path& filename, size_t offset = 0, size_t n
     std::ifstream is(filename, std::ios::binary | std::ios::ate);
     if(not is.is_open())
         MIGRAPHX_THROW("Failure opening file: " + filename);
+    std::size_t file_size = is.tellg();
+    if(offset > file_size)
+        MIGRAPHX_THROW("offset is larger than file size");
+    // if nbytes is not set, read the remaining bytes after offset
     if(nbytes == 0)
-    {
-        // if there is a non-zero offset and nbytes is not set,
-        // calculate size of remaining bytes to read
-        nbytes = is.tellg();
-        if(offset > nbytes)
-            MIGRAPHX_THROW("offset is larger than file size");
-        nbytes -= offset;
-    }
+        nbytes = file_size - offset;
+    else if(nbytes > file_size - offset)
+        MIGRAPHX_THROW("Reading " + std::to_string(nbytes) + " bytes at offset " +
+                       std::to_string(offset) + " exceeds size of file: " + filename);
     if(nbytes < 1)
         MIGRAPHX_THROW("Invalid size for: " + filename);
     is.seekg(offset, std::ios::beg);
@@ -76,13 +79,42 @@ void write_buffer(const fs::path& filename, const char* buffer, std::size_t size
     if(os.fail())
         MIGRAPHX_THROW("Failure opening file: " + filename);
     os.write(buffer, size);
-    if(os.bad())
+    // Buffered data may only fail to reach the disk when flushed by the close
+    os.close();
+    if(os.fail())
         MIGRAPHX_THROW("Error writing file: " + filename);
 }
 
 void write_buffer(const fs::path& filename, const std::vector<char>& buffer)
 {
     write_buffer(filename, buffer.data(), buffer.size());
+}
+
+// The temporary stays beside the destination since the rename is only atomic within one
+// filesystem. Its short random suffix keeps concurrent writers apart without lengthening an
+// already deep path, which on Windows must stay under MAX_PATH for std::ofstream to open it.
+void write_atomically(const fs::path& dest, const std::vector<char>& content)
+{
+    write_atomically(dest, content, [&](const fs::path& tmp) { fs::rename(tmp, dest); });
+}
+
+void write_atomically(const fs::path& dest,
+                      const std::vector<char>& content,
+                      const std::function<void(const fs::path& tmp)>& publish)
+{
+    auto suffix = md5(unique_string("atomic")).substr(0, 16);
+    auto tmp    = dest.parent_path() / (dest.stem().string() + "." + suffix + ".tmp");
+    try
+    {
+        write_buffer(tmp, content);
+        publish(tmp);
+    }
+    catch(...)
+    {
+        std::error_code ec;
+        fs::remove(tmp, ec);
+        throw;
+    }
 }
 
 } // namespace MIGRAPHX_INLINE_NS

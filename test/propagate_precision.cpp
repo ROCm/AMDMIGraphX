@@ -259,12 +259,20 @@ TEST_CASE(propagate_no_crossover_through_bool_int_chain)
     run_pass(m1);
     migraphx::module m2;
     {
-        auto x       = m2.add_parameter("x", s1);
-        auto sig     = m2.add_instruction(migraphx::make_op("sigmoid"), x);
+        // The convert to bool maps every nonzero sigmoid output to 1, so it stays: a convert of
+        // the sigmoid straight to int64 would truncate it to 0 and flip the result of the not
+        auto x        = m2.add_parameter("x", s1);
+        auto sig      = m2.add_instruction(migraphx::make_op("sigmoid"), x);
+        auto cvt_bool = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::bool_type}}), sig);
         auto cvt_int = m2.add_instruction(
-            migraphx::make_op("convert", {{"target_type", migraphx::shape::int64_type}}), sig);
-        auto n    = m2.add_instruction(migraphx::make_op("not"), cvt_int);
-        auto rsum = m2.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), n);
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::int64_type}}), cvt_bool);
+        auto n      = m2.add_instruction(migraphx::make_op("not"), cvt_int);
+        auto n_bool = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::bool_type}}), n);
+        auto n_int = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::int64_type}}), n_bool);
+        auto rsum = m2.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), n_int);
         m2.add_return({rsum});
     }
     EXPECT(m1.sort() == m2.sort());
@@ -303,6 +311,51 @@ TEST_CASE(propagate_no_crossover_fp8_boundary_output)
             migraphx::make_op("convert", {{"target_type", migraphx::shape::fp8e4m3fnuz_type}}), x);
         auto absx = m1.add_instruction(migraphx::make_op("abs"), convert1);
         m1.add_return({absx});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1.sort() == m2.sort());
+}
+
+TEST_CASE(propagate_no_crossover_mixed_category_quantizelinear_input)
+{
+    migraphx::shape s1{migraphx::shape::float_type, {4}};
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s1);
+        auto scale = m1.add_literal(migraphx::literal{{migraphx::shape::float_type}, {0.05f}});
+        auto zp    = m1.add_literal(migraphx::literal{{migraphx::shape::uint8_type}, {10}});
+        auto scale_b =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {4}}}), scale);
+        auto zp_b =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {4}}}), zp);
+        auto q   = m1.add_instruction(migraphx::make_op("quantizelinear"), x, scale_b, zp_b);
+        auto out = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::int32_type}}), q);
+        m1.add_return({out});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1.sort() == m2.sort());
+}
+
+TEST_CASE(propagate_no_crossover_mixed_category_quantizelinear_output)
+{
+    migraphx::shape s1{migraphx::shape::int32_type, {4}};
+    migraphx::module m1;
+    {
+        auto zp    = m1.add_parameter("zp", s1);
+        auto zp_u8 = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::uint8_type}}), zp);
+        auto x     = m1.add_literal(migraphx::literal{{migraphx::shape::float_type}, {2.0f}});
+        auto scale = m1.add_literal(migraphx::literal{{migraphx::shape::float_type}, {0.05f}});
+        auto x_b = m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {4}}}), x);
+        auto scale_b =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {4}}}), scale);
+        auto q   = m1.add_instruction(migraphx::make_op("quantizelinear"), x_b, scale_b, zp_u8);
+        auto out = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), q);
+        m1.add_return({out});
     }
     migraphx::module m2 = m1;
     run_pass(m1);

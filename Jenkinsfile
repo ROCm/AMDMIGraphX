@@ -45,6 +45,27 @@ def rocmnodename(name) {
     return node_name
 }
 
+// `checkout scm` without fetching every branch: by default the initial clone ignores the
+// refspec. Not shallow, so later stages still find the build's commit if the branch moves.
+def checkoutSource() {
+    retry(3) {
+        checkout([
+            $class: 'GitSCM',
+            branches: scm.branches,
+            userRemoteConfigs: scm.userRemoteConfigs,
+            extensions: scmExtensionsWithoutCloneOption(scm) + [
+                [$class: 'CloneOption', shallow: false, noTags: true, honorRefspec: true, timeout: 30]
+            ],
+        ])
+    }
+}
+
+// A second CloneOption would conflict with the job's own.
+@NonCPS
+def scmExtensionsWithoutCloneOption(def scm) {
+    return scm.extensions.findAll { !(it instanceof hudson.plugins.git.extensions.impl.CloneOption) }
+}
+
 def setupdocker(Map conf) {
     def options = conf.get("docker_options", "")
     def ccache = "/workspaces/.cache/ccache"
@@ -67,6 +88,18 @@ def setupdocker(Map conf) {
     }
     
     return docker_opts
+}
+
+// The driver exits non-zero when verification fails. Check its log as well as
+// its exit status: a crash or sanitizer error after the success message must fail.
+def driver_test(String driver) {
+    return """
+        status=0
+        ${driver} verify --test > driver.log 2>&1 || status=\$?
+        cat driver.log
+        test \$status -eq 0
+        grep -q "verification passed successfully" driver.log
+    """
 }
 
 def cmake_build = { bconf ->
@@ -95,7 +128,7 @@ def cmake_build = { bconf ->
         # Pin the package's per-GPU dependency to the arch of the GPU in this node
         # so the generated .deb is installable here (empty on nogpu -> device-all deps).
         THEROCK_GPU_ARCH=\$(/opt/rocm/bin/rocminfo 2>/dev/null | grep -o -m1 'gfx[0-9a-z]*' || true)
-        cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DBUILD_DEV=On -DCMAKE_EXECUTE_PROCESS_COMMAND_ECHO=STDOUT -DMIGRAPHX_DISABLE_VIRTUAL_ENV=ON -DMIGRAPHX_THEROCK_GPU_ARCH="\${THEROCK_GPU_ARCH}" ${flags} ..
+        cmake -DCMAKE_TOOLCHAIN_FILE=../cmake/hermetic.cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DBUILD_DEV=On -DCMAKE_EXECUTE_PROCESS_COMMAND_ECHO=STDOUT -DMIGRAPHX_DISABLE_VIRTUAL_ENV=ON -DMIGRAPHX_THEROCK_GPU_ARCH="\${THEROCK_GPU_ARCH}" ${flags} ..
         git diff
         git diff-index --quiet HEAD || (echo "Git repo is not clean after running cmake." && exit 1)
         make -j\$(nproc) generate VERBOSE=1
@@ -103,6 +136,7 @@ def cmake_build = { bconf ->
         git diff-index --quiet HEAD || (echo "Generated files are different. Please run make generate and commit the changes." && exit 1)
         make -j\$(nproc) ${targets} VERBOSE=1
         if [ -n "\$(ls ./*.deb 2>/dev/null)" ]; then md5sum ./*.deb; fi
+        ${driver_test('./bin/migraphx-driver')}
     """
     echo cmd
     sh cmd
@@ -256,7 +290,7 @@ def rocmtest = { Map conf = [:], Closure body ->
         def docker_opts
         stage("setup ${variant}") {
             sh 'printenv'
-            checkout scm
+            checkoutSource()
             setup()
 
             def video_id = sh(returnStdout: true, script: 'getent group video | cut -d: -f3').trim()
@@ -283,6 +317,15 @@ def rocmtest = { Map conf = [:], Closure body ->
                         body()
                     }
                 }
+            }
+            catch (java.io.IOException ex) {
+                // `docker stop --time=1` fails when a process cannot be reaped in time, which
+                // happens on the GPU nodes when a thread is stuck in the kernel driver. The body
+                // has already passed by then, so a lost container should not fail the build.
+                if (!ex.message?.startsWith('Failed to kill container')) {
+                    throw ex
+                }
+                echo "WARNING: ignoring container teardown failure: ${ex.message}"
             } finally {
                 sh 'rm -rf build'
             }
@@ -293,6 +336,11 @@ def rocmtest = { Map conf = [:], Closure body ->
 def setuppackage = {
     sh 'rm -rf ./build/*.deb'
     unstash 'migraphx-package'
+}
+
+def setupstaticdriver = {
+    sh 'rm -rf ./build/bin ./build/lib'
+    unstash 'migraphx-static-driver'
 }
 
 pipeline {
@@ -317,10 +365,10 @@ pipeline {
                         withCredentials([usernamePassword(credentialsId: 'docker_test_cred', passwordVariable: 'DOCKERHUB_PASS', usernameVariable: 'DOCKERHUB_USER')]) {
                             sh "echo $DOCKERHUB_PASS | docker login --username $DOCKERHUB_USER --password-stdin"
                             sh 'printenv'
-                            checkout scm
+                            checkoutSource()
                             def calculateImageTagScript = """
                                 shopt -s globstar
-                                sha256sum Dockerfile **/*requirements.txt tools/requirements-py.txt **/install_prereqs.sh **/rbuild.ini **/test/onnx/.onnxrt-commit | sha256sum | cut -d " " -f 1
+                                sha256sum Dockerfile cmake/hermetic.cmake **/*requirements.txt tools/requirements-py.txt **/install_prereqs.sh **/rbuild.ini **/test/onnx/.onnxrt-commit | sha256sum | cut -d " " -f 1
                             """
                             env.IMAGE_TAG = sh(script: "bash -c '${calculateImageTagScript}'", returnStdout: true).trim()
                             env.IMAGE_EXISTS = sh(script: "docker manifest inspect ${DOCKER_IMAGE}:${IMAGE_TAG}", returnStatus: true) == 0 ? 'true' : 'false'
@@ -340,7 +388,7 @@ pipeline {
                     autoSetGitStatus(credentialsId: "${env.migraphx_ci_creds}", gitHubContext: "Jenkins - Build image", account: 'ROCm', repo: 'AMDMIGraphX', description: 'Building image', failureDescription: 'Failed to build image', successDescription: 'Image build succeeded') {
                         withCredentials([usernamePassword(credentialsId: 'docker_test_cred', passwordVariable: 'DOCKERHUB_PASS', usernameVariable: 'DOCKERHUB_USER')]) {
                             sh "echo $DOCKERHUB_PASS | docker login --username $DOCKERHUB_USER --password-stdin"
-                            checkout scm
+                            checkoutSource()
                             def builtImage
 
                             try {
@@ -410,7 +458,9 @@ pipeline {
                     steps {
                         script {
                             rocmtest(skip_also_requires: ['ONNX Runtime Tests']) {
-                                cmake_build(flags: "-DCMAKE_BUILD_TYPE=release -DGPU_TARGETS='${getgputargets()}'")
+                                // The ONNX Runtime image that installs this package has no libtriton_amd_codegen.so,
+                                // so the package must carry the one rocMLIR dlopens.
+                                cmake_build(flags: "-DCMAKE_BUILD_TYPE=release -DGPU_TARGETS='${getgputargets()}' -DMIGRAPHX_BUNDLE_TRITON_AMD_CODEGEN=ON")
                                 stash includes: 'build/*.deb', name: 'migraphx-package'
                             }
                         }
@@ -423,8 +473,16 @@ pipeline {
                     }
                     steps {
                         script {
-                            rocmtest([:]) {
+                            rocmtest(skip_also_requires: ['Static Driver Tests']) {
                                 cmake_build(skip_package: true, flags: "-DBUILD_SHARED_LIBS=Off -DMIGRAPHX_ENABLE_PYTHON=Off -DCMAKE_BUILD_TYPE=release -DGPU_TARGETS='${getgputargets()}'")
+                                // The driver dlopens libtriton_amd_codegen.so, and rocmlirTriton installs it
+                                // to /usr/local/lib, which does not exist in the ORT image used by Static Driver Tests.
+                                // Copy it into the workspace so the stash can carry it:
+                                sh '''
+                                    mkdir -p build/lib
+                                    cp -L /usr/local/lib/libtriton_amd_codegen.so build/lib/
+                                '''
+                                stash includes: 'build/bin/migraphx-driver,build/lib/libtriton_amd_codegen.so', name: 'migraphx-static-driver'
                             }
                         }
                     }
@@ -485,7 +543,6 @@ pipeline {
                         MIGRAPHX_ENABLE_MLIR_REDUCE_FUSION = '1'
                         MIGRAPHX_ENABLE_MLIR_CEG_FUSION = '1'
                         MIGRAPHX_ENABLE_SPLIT_REDUCE = '1'
-                        MIGRAPHX_DISABLE_LAYERNORM_FUSION = '1'
                     }
                     steps {
                         script {
@@ -507,7 +564,7 @@ pipeline {
                         withCredentials([usernamePassword(credentialsId: 'docker_test_cred', passwordVariable: 'DOCKERHUB_PASS', usernameVariable: 'DOCKERHUB_USER')]) {
                             sh "echo $DOCKERHUB_PASS | docker login --username $DOCKERHUB_USER --password-stdin"
                             sh 'printenv'
-                            checkout scm
+                            checkoutSource()
                             def calculateOrtImageTagScript = """
                                 sha256sum tools/docker/ort.dockerfile test/onnx/.onnxrt-commit tools/build_and_test_onnxrt.sh tools/pai_test_launcher.sh tools/pai_provider_test_launcher.sh | sha256sum | cut -d " " -f 1
                             """
@@ -528,7 +585,7 @@ pipeline {
                     autoSetGitStatus(credentialsId: "${env.migraphx_ci_creds}", gitHubContext: "Jenkins - Build ORT image", account: 'ROCm', repo: 'AMDMIGraphX', description: 'Building ORT image', failureDescription: 'Failed to build ORT image', successDescription: 'ORT image build succeeded') {
                         withCredentials([usernamePassword(credentialsId: 'docker_test_cred', passwordVariable: 'DOCKERHUB_PASS', usernameVariable: 'DOCKERHUB_USER')]) {
                             sh "echo $DOCKERHUB_PASS | docker login --username $DOCKERHUB_USER --password-stdin"
-                            checkout scm
+                            checkoutSource()
                             def builtOrtImage
 
                             try {
@@ -561,6 +618,25 @@ pipeline {
                                     env
                                     cd /onnxruntime && ./build_and_test_onnxrt.sh
                                 '''
+                            }
+                        }
+                    }
+                }
+
+                stage('Static Driver Tests') {
+                    agent {
+                        label rocmnodename('mi300+')
+                    }
+                    steps {
+                        script {
+                            rocmtest(setup: setupstaticdriver, image: DOCKER_IMAGE_ORT, imageTag: env.IMAGE_TAG_ORT) {
+                                // The ORT image only has ROCm installed, so the static
+                                // driver must run without anything from rbuild or the build tree,
+                                // except libtriton_amd_codegen.so which comes from the stash.
+                                sh """
+                                    export LD_LIBRARY_PATH=\$PWD/build/lib:\$LD_LIBRARY_PATH
+                                    ${driver_test('./build/bin/migraphx-driver')}
+                                """
                             }
                         }
                     }

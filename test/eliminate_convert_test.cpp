@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -27,6 +27,7 @@
 #include <migraphx/instruction.hpp>
 #include <basic_ops.hpp>
 #include <migraphx/make_op.hpp>
+#include <migraphx/sym.hpp>
 
 #include <test.hpp>
 
@@ -58,6 +59,31 @@ TEST_CASE(nop_convert)
     EXPECT(m0 == m1);
 }
 
+TEST_CASE(nop_convert_dynamic)
+{
+    migraphx::module m0;
+    {
+        auto s = migraphx::shape{migraphx::shape::float_type,
+                                 std::vector<migraphx::shape::dynamic_dimension>{{1, 4}, {3, 3}}};
+        auto x = m0.add_parameter("x", s);
+        auto t = m0.add_instruction(
+            migraphx::make_op("convert",
+                              {{"target_type", migraphx::to_value(migraphx::shape::float_type)}}),
+            x);
+        m0.add_return({t});
+    }
+    run_pass(m0);
+
+    migraphx::module m1;
+    {
+        auto s = migraphx::shape{migraphx::shape::float_type,
+                                 std::vector<migraphx::shape::dynamic_dimension>{{1, 4}, {3, 3}}};
+        auto x = m1.add_parameter("x", s);
+        m1.add_return({x});
+    }
+    EXPECT(m0 == m1);
+}
+
 TEST_CASE(nested_convert0)
 {
     migraphx::module m0;
@@ -81,6 +107,40 @@ TEST_CASE(nested_convert0)
         auto s = migraphx::shape{migraphx::shape::float_type, {1, 2, 3}};
         auto x = m1.add_parameter("x", s);
         m1.add_return({x});
+    }
+    EXPECT(m0 == m1);
+}
+
+TEST_CASE(nested_convert_int32_int64_int32_symbolic)
+{
+    auto n = migraphx::sym::var("n", {0, 100});
+    migraphx::module m0;
+    {
+        auto s = migraphx::shape{migraphx::shape::int32_type,
+                                 std::vector<migraphx::shape::dynamic_dimension>{{n}}};
+        auto x = m0.add_parameter("x", s);
+        auto a = m0.add_instruction(
+            migraphx::make_op("convert",
+                              {{"target_type", migraphx::to_value(migraphx::shape::int64_type)}}),
+            x);
+        auto b = m0.add_instruction(
+            migraphx::make_op("convert",
+                              {{"target_type", migraphx::to_value(migraphx::shape::int32_type)}}),
+            a);
+        m0.add_return({a, b});
+    }
+    run_pass(m0);
+
+    migraphx::module m1;
+    {
+        auto s = migraphx::shape{migraphx::shape::int32_type,
+                                 std::vector<migraphx::shape::dynamic_dimension>{{n}}};
+        auto x = m1.add_parameter("x", s);
+        auto a = m1.add_instruction(
+            migraphx::make_op("convert",
+                              {{"target_type", migraphx::to_value(migraphx::shape::int64_type)}}),
+            x);
+        m1.add_return({a, x});
     }
     EXPECT(m0 == m1);
 }
@@ -336,6 +396,53 @@ TEST_CASE(nested_branch_convert1)
         m1.add_return({add_ins});
     }
     EXPECT(m0 == m1);
+}
+
+static migraphx::module make_round_trip(migraphx::shape::type_t from, migraphx::shape::type_t mid)
+{
+    migraphx::module m;
+    auto s = migraphx::shape{from, {1, 2, 3}};
+    auto x = m.add_parameter("x", s);
+    auto a = m.add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::to_value(mid)}}), x);
+    auto b = m.add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::to_value(from)}}), a);
+    m.add_return({b});
+    return m;
+}
+
+TEST_CASE(nested_convert_value_changing_kept)
+{
+    // float -> bool -> float gives 0 or 1, and float -> int32 -> float truncates, so these are not
+    // a nop
+    for(auto mid : {migraphx::shape::bool_type, migraphx::shape::int32_type})
+    {
+        auto m0 = make_round_trip(migraphx::shape::float_type, mid);
+        auto m1 = m0;
+        run_pass(m0);
+        EXPECT(m0 == m1);
+    }
+}
+
+TEST_CASE(nested_convert_precision_removed)
+{
+    // A round trip through another floating point or a wider integer type is still removed, as
+    // the converts inserted around fp8 and half ops rely on
+    for(auto [from, mid] :
+        {std::make_pair(migraphx::shape::float_type, migraphx::shape::half_type),
+         std::make_pair(migraphx::shape::float_type, migraphx::shape::fp8e4m3fnuz_type),
+         std::make_pair(migraphx::shape::bool_type, migraphx::shape::float_type),
+         std::make_pair(migraphx::shape::uint8_type, migraphx::shape::int16_type)})
+    {
+        auto m0 = make_round_trip(from, mid);
+        run_pass(m0);
+        migraphx::module m1;
+        {
+            auto x = m1.add_parameter("x", migraphx::shape{from, {1, 2, 3}});
+            m1.add_return({x});
+        }
+        EXPECT(m0 == m1);
+    }
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

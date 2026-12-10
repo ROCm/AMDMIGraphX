@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# cget prints Unicode status glyphs through rich; with the runner's default
+# cp1252 stdout a cold dependency build dies with UnicodeEncodeError.
+env:
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: "1"
+
 jobs:
   windows-cpu:
     runs-on: windows-2025
@@ -41,7 +47,8 @@ jobs:
     - name: Install LLVM/Clang
       uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0  # v2
       with:
-        version: "20"
+        version: "22.1.0"
+        force-url: https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.0/LLVM-22.1.0-win64.exe
         directory: ${{ runner.temp }}/llvm
 
     - name: Install rbuild
@@ -49,7 +56,7 @@ jobs:
 
     - name: Cache dependencies
       continue-on-error: true
-      uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0
+      uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0  # zizmor: ignore[cache-poisoning] dependency (cget) cache only; this job publishes nothing
       id: deps_cache
       with:
         path: ${{ github.workspace }}/cget
@@ -79,6 +86,8 @@ jobs:
           -DCTEST_TIMEOUT=5000
         cd build
         cmake --build . --target driver
+        # migraphx_cpu.dll loads dnnl.dll at runtime, which lives in the cget prefix
+        export PATH="$PATH:$(cygpath -u "$GITHUB_WORKSPACE")/cget/bin:$(cygpath -u "$GITHUB_WORKSPACE")/cget/lib"
         ctest -j 8 --output-on-failure --timeout 5000 -E 'test_bf16|test_float32|test_half|test_logger_test|test_schedule_test|test_ref'
 
 
@@ -96,7 +105,7 @@ jobs:
     # build-only, so any target with complete TheRock library support works.
     env:
       GPU_ARCH: gfx942
-      ROCM_VERSION: "7.13"
+      ROCM_VERSION: "10.2"
 
     steps:
     - name: Free disk space
@@ -139,10 +148,9 @@ jobs:
 
     - name: Install ROCm from TheRock python wheels
       # See https://github.com/ROCm/TheRock/blob/main/RELEASES.md
-      # repo.amd.com/rocm/whl-multi-arch is TheRock's stable release wheel index
-      # (the therock-release-python bucket)
+      # stable.repo.amd.com/rocm/whl-next is the ROCm release wheel index
       run: |
-        pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ \
+        pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ \
           "rocm[libraries,devel,device-${GPU_ARCH}]==${ROCM_VERSION}.*"
         rocm-sdk init
 
@@ -159,12 +167,12 @@ jobs:
 
     - name: Cache dependencies
       continue-on-error: true
-      uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0
+      uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0  # zizmor: ignore[cache-poisoning] dependency (cget) cache only; this job publishes nothing
       id: deps_cache
       with:
         path: ${{ github.workspace }}/cget
-        key: windows-cget-gpu-${{ hashFiles('requirements.txt', 'dev-requirements.txt', 'rbuild.ini') }}
-        restore-keys: windows-cget-gpu-
+        key: windows-cget-gpu-rocm${{ env.ROCM_VERSION }}-${{ hashFiles('requirements.txt', 'dev-requirements.txt', 'rbuild.ini') }}
+        restore-keys: windows-cget-gpu-rocm${{ env.ROCM_VERSION }}-
 
     # - name: Setup tmate session
     #   uses: mxschmitt/action-tmate@v3
@@ -176,6 +184,8 @@ jobs:
         CC: clang-cl
         CXX: clang-cl
         CXXFLAGS: "/std:c++17"
+        # To avoid long path issues, we build the dependencies in a short path.
+        CGET_BUILD_PATH: 'D:\b'
       # We disable the assembly files for BLAKE3 in rocmlir. An update to
       # rocmlirs cmake is needed.
       #

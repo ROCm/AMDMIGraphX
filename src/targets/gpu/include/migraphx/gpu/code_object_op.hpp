@@ -28,6 +28,8 @@
 #include <migraphx/value.hpp>
 #include <migraphx/argument.hpp>
 #include <migraphx/functional.hpp>
+#include <migraphx/module_ref.hpp>
+#include <migraphx/shape.hpp>
 #include <migraphx/gpu/kernel.hpp>
 #include <migraphx/gpu/pack_args.hpp>
 #include <map>
@@ -47,14 +49,29 @@ struct code_object_op
     std::vector<shape> expected_inputs{};
     shape output{};
     std::int64_t output_arg = -1;
+    // Extra attributes merged into attributes(); see hip_compile_options::annotations (e.g.
+    // "indexed_inputs", used by write_literals for gather/gathernd kernels). The MLIR-specific
+    // options below (lds_carveout, cluster_size) are dedicated fields instead, not kept here.
+    value annotations = value::object{};
 
     std::map<std::size_t, kernel_argument_value> kernel_args{};
+    // Assigned by compile_ops: code objects with the same module_id hold the same binary and
+    // share one loaded module through the context; -1 loads a private module.
+    std::int64_t module_id = -1;
     // Pre-packed kernarg buffer built in finalize(); not reflected.
     std::vector<char> packed_kernargs{};
     // (runtime arg index, byte offset) pairs for pointer patching in compute().
     std::vector<std::pair<std::size_t, std::size_t>> runtime_arg_offsets{};
 
     kernel k{};
+
+    /// The percentage (0 to 100) of the combined L1/LDS storage the kernel is launched with as
+    /// LDS, or -1 for the driver's default split.
+    int lds_carveout = -1;
+
+    /// The workgroup-cluster size the kernel is launched with (rocMLIR/Triton's numCTAs), or 1
+    /// when it is not a clustered kernel.
+    std::size_t cluster_size = 1;
 
     template <class Self, class F>
     static auto reflect(Self& self, F f)
@@ -66,15 +83,29 @@ struct code_object_op
                     f(self.expected_inputs, "expected_inputs"),
                     f(self.output, "output"),
                     f(self.output_arg, "output_arg"),
-                    f(self.kernel_args, "kernel_args"));
+                    f(self.annotations, "annotations"),
+                    f(self.lds_carveout, "lds_carveout"),
+                    f(self.cluster_size, "cluster_size"),
+                    f(self.kernel_args, "kernel_args"),
+                    f(self.module_id, "module_id"));
     }
 
-    value attributes() const { return {{"group", group()}}; }
+    value attributes() const
+    {
+        // An empty object does not survive serialization as an object
+        value result    = annotations.is_object() ? annotations : value(value::object{});
+        result["group"] = group();
+        return result;
+    }
 
     std::string group() const { return "gpu::code_object::" + symbol_name; }
 
     std::string name() const { return "gpu::code_object"; }
     shape compute_shape(std::vector<shape> inputs) const;
+    shape compute_shape(const std::vector<shape>& inputs, const std::vector<module_ref>&) const
+    {
+        return compute_shape(inputs);
+    }
     argument
     compute(context& ctx, const shape& output_shape, const std::vector<argument>& args) const;
     void finalize(context&, const shape&, const std::vector<shape>&);
@@ -96,6 +127,14 @@ struct code_object_op
         os << "local=" << op.local << ",";
         if(op.output_arg != -1)
             os << "output_arg=" << op.output_arg << ",";
+        if(not op.annotations.empty())
+            os << "annotations=" << op.annotations << ",";
+        if(op.lds_carveout >= 0)
+            os << "lds_carveout=" << op.lds_carveout << ",";
+        if(op.cluster_size > 1)
+            os << "cluster_size=" << op.cluster_size << ",";
+        if(op.module_id != -1)
+            os << "module_id=" << op.module_id << ",";
         os << "]";
         return os;
     }

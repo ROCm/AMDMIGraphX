@@ -101,6 +101,19 @@ shape
 
     :rtype: bool
 
+.. py:method:: symbolic()
+
+    Returns true if every dimension of the shape is symbolic.
+
+    :rtype: bool
+
+.. py:method:: dyn_strides()
+
+    The symbolic strides of the shape, as expression strings. Empty unless
+    :py:meth:`shape.symbolic` is true.
+
+    :rtype: list[str]
+
 dynamic_dimension
 -----------------
 
@@ -108,11 +121,81 @@ dynamic_dimension
 
     Constructs a `dynamic_dimension` from a minimum, a maximum, and optionally a set of optimals.
 
+.. py:class:: dynamic_dimension(expression, symbols={})
+    :no-index:
+
+    Constructs a symbolic `dynamic_dimension` by parsing an expression string. Each bracketed
+    interval after a variable is a constraint, and an optional final braced list contains its
+    optimals. The optional ``symbols`` map can still bind bounds to bare variable names.
+
+    :param str expression: The expression to parse, such as
+                          ``"n[1..8] * 3 + 1"``.
+    :param dict[str, dynamic_dimension] symbols: The bounds to bind each name to.
+
 .. py:method:: is_fixed()
     
     Returns true if the `dynamic_dimension` is fixed.
 
     :rtype : int
+
+.. py:method:: is_symbolic()
+
+    Returns true if the `dynamic_dimension` carries a symbolic expression.
+
+    :rtype: bool
+
+.. py:attribute:: min
+
+    The smallest size the dimension can take.
+
+.. py:attribute:: max
+
+    The largest size the dimension can take.
+
+.. py:attribute:: optimals
+
+    The set of sizes to optimize the dimension for.
+
+.. py:attribute:: expression
+
+    The expression giving the size of the dimension, or ``None`` when the dimension is
+    range-based.
+
+symbolic shapes
+---------------
+
+A dynamic dimension can be a symbolic expression rather than a plain range. Expressions are
+written as strings, with each variable carrying its constraints and optimals inline. This is also
+the spelling :py:meth:`program.to_py` emits::
+
+    s = migraphx.shape(type="float_type",
+                       dyn_dims=["n[1..8]{2, 4}", "3"])
+
+A symbol name has to be a valid identifier, that is a letter or an underscore followed by
+letters, digits or underscores, because the expression has to survive being parsed back. Names
+taken from an ONNX model are rewritten to fit. For example, an unnamed dynamic axis 0 of an input
+named ``0`` yields ``_0_d0``, while a ``dim_param`` of ``batch.size`` yields ``batch_size``.
+
+Append each interval in brackets when a symbol asserts more than one constraint, which is what
+adding two differently bounded uses of the same name produces. Append the optional optimals in
+braces::
+
+    "n[1..20][2..10]{4}"
+
+To specify optimals without constraints, append the braced list directly, for example
+``"n{2, 4}"``.
+
+A dynamic shape's dimensions must be either all symbolic or all range-based. Use a symbolic
+literal such as ``"3"`` for a fixed axis in a symbolic shape rather than mixing in
+``dynamic_dimension(3, 3)``.
+
+Pass ``dyn_strides`` for a transposed or broadcasted layout; without it an all-symbolic shape is
+given packed standard strides. Each stride is also a self-contained symbolic expression::
+
+    s = migraphx.shape(type="float_type",
+                       dyn_dims=["n[1..8]", "3"],
+                       dyn_strides=["1", "n[1..8]"])
+
 
 argument
 --------
@@ -302,6 +385,18 @@ program
     :param str name : name of the new module.
     :rtype module
 
+.. py:method:: verify(target, mode=program_verify_mode.outputs, params={}, **options)
+
+    Compares a program with the ``ref`` target using the selected verification mode.
+
+    :param target target: Target implementation to verify.
+    :param program_verify_mode mode: Verification mode.
+    :param dict[str, argument] params: Concrete input arguments. Dynamic parameters require
+        explicit arguments.
+    :param options: Verification options such as ``rms_tol``, ``atol``, ``rtol``, ``precision``,
+        ``ref_use_double``, and ``compiled_model``.
+    :rtype: program_verify_result
+
 .. py:method:: run(params)
 
     Runs the program.
@@ -398,23 +493,29 @@ parse_tf
 load
 ----
 
-.. py:function:: load(filename, format='msgpack')
+.. py:function:: load(filename, format='msgpack', external_data_path='', verify_external_weights=False, external_data_allowed_paths=[])
 
     Loads a MIGraphX program.
 
     :param str filename: Path to file.
     :param str format: Format of file. Valid options are msgpack or json.
+    :param str external_data_path: Directory that relative references to external weights resolve against. Defaults to the directory of the file.
+    :param bool verify_external_weights: Check the MD5 checksum of each externally stored literal, and reject literals saved without one. MD5 detects corruption, not tampering.
+    :param list external_data_allowed_paths: Additional directories that external data files may be in. Otherwise a file whose real location, after following symbolic links, is outside ``external_data_path`` is rejected.
 
     :rtype: program
 
 save
 ----
 
-.. py:function:: save(p, filename, format='msgpack')
+.. py:function:: save(p, filename, format='msgpack', external_weights=None, external_weights_file='', reuse_external_data=False)
 
     Saves a MIGraphX program.
 
     :param program p: Program to save.
     :param str filename: Path to file.
     :param str format: Format of file. Valid options are msgpack or json.
+    :param int external_weights: Save literals of at least this many bytes to a separate weights file, at 64-byte aligned offsets. None stores every literal in the program file.
+    :param str external_weights_file: Base name of the weights file. Defaults to the file name with ``.data`` appended. Each save writes a new file ``<stem>.<id><extension>`` beside it, before the program file, and then deletes the weights files of the replaced program that are no longer referenced.
+    :param bool reuse_external_data: Save a reference to the file each literal was read from instead of its data.
 

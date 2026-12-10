@@ -25,9 +25,8 @@
 #include <migraphx/instruction.hpp>
 #include <migraphx/ranges.hpp>
 #include <migraphx/make_op.hpp>
-#include <migraphx/env.hpp>
-
-MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_USE_DYNAMIC_NMS)
+#include <migraphx/sat_ops.hpp>
+#include <algorithm>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -38,7 +37,7 @@ struct parse_nonmaxsuppression : op_parser<parse_nonmaxsuppression>
     std::vector<op_desc> operators() const { return {{"NonMaxSuppression", "nonmaxsuppression"}}; }
 
     instruction_ref parse(const op_desc& opd,
-                          const onnx_parser& parser,
+                          onnx_parser& parser,
                           const onnx_parser::node_info& info,
                           const std::vector<instruction_ref>& args) const
     {
@@ -46,24 +45,44 @@ struct parse_nonmaxsuppression : op_parser<parse_nonmaxsuppression>
                const auto& s = arg->get_shape();
                return not s.dynamic() and s.elements() == 0;
            }))
+        {
             return info.add_instruction(make_op("undefined"));
+        }
 
         auto op      = parser.load(opd.op_name, info);
         auto nms_ins = info.add_instruction(op, args);
-        // slice with variable ends to handle dynamic shape output.
         auto indices = info.add_instruction(make_op("get_tuple_elem", {{"index", 0}}), nms_ins);
-        if(enabled(MIGRAPHX_USE_DYNAMIC_NMS{}))
+        auto num_selected =
+            info.add_instruction(make_op("get_tuple_elem", {{"index", 1}}), nms_ins);
+        auto max_selected = indices->get_shape().max_lens().front();
+        // tighten bounds on max_selected using max_output_boxes_per_class if it is constant
+        if(args.size() > 2)
         {
-            // TODO: planning to make this the default behavior and removing the env var.
-            auto num_selected =
-                info.add_instruction(make_op("get_tuple_elem", {{"index", 1}}), nms_ins);
-            return info.add_instruction(
-                make_op("slice", {{"axes", {0}}, {"starts", {0}}}), indices, num_selected);
+            auto max_output          = args.at(2)->eval();
+            const auto& scores_shape = args.at(1)->get_shape();
+            if(not max_output.empty() and scores_shape.ndim() == 3)
+            {
+                auto max_per_class = max_output.at<int64_t>();
+                if(max_per_class > 0)
+                {
+                    const std::size_t per_class = max_per_class;
+                    auto scores_max             = scores_shape.max_lens();
+                    auto batch                  = scores_max.at(0);
+                    auto classes                = scores_max.at(1);
+                    max_selected = std::min(max_selected, mul_sat(batch, classes, per_class));
+                }
+            }
         }
-        else
-        {
-            return indices;
-        }
+        auto num_selected_var =
+            sym::var(parser.symbol_names.allocate(info.name), {0, max_selected});
+        auto starts_lit = info.add_literal(literal{{shape::int64_type, {1}}, {0}});
+        return info.add_instruction(make_op("dyn_slice",
+                                            {{"axes", {0}},
+                                             {"starts", {0}},
+                                             {"ends", value::array{to_value(num_selected_var)}}}),
+                                    indices,
+                                    starts_lit,
+                                    num_selected);
     }
 };
 

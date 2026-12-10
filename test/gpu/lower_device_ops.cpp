@@ -121,6 +121,24 @@ TEST_CASE(lower_hip_copy_dynamic_noop)
     EXPECT(m == expected);
 }
 
+TEST_CASE(lower_empty_device_memory_ops)
+{
+    migraphx::shape s{migraphx::shape::float_type, {0, 3}};
+    migraphx::module copy = make_module(migraphx::make_op("hip::copy"), {s, s});
+    run_pass(copy);
+    EXPECT(copy.get_returns().front() == copy.get_parameter("x1"));
+
+    migraphx::module fill = make_module(migraphx::make_op("hip::fill", {{"value", 0}}), {s});
+    run_pass(fill);
+    EXPECT(fill.get_returns().front() == fill.get_parameter("x0"));
+
+    migraphx::shape nonstandard{migraphx::shape::float_type, {0, 3}, {1, 0}};
+    migraphx::module contiguous =
+        make_module(migraphx::make_op("gpu::contiguous"), {nonstandard, s});
+    run_pass(contiguous);
+    EXPECT(contiguous.get_returns().front() == contiguous.get_parameter("x1"));
+}
+
 // End-to-end: the hip::fill kernel compiles and fills the buffer in-place.
 TEST_CASE(hip_fill_kernel_runs)
 {
@@ -134,6 +152,27 @@ TEST_CASE(hip_fill_kernel_runs)
     auto y   = mm->add_parameter("output", s);
     mm->add_instruction(co, y);
     p.compile(migraphx::make_target("gpu"), migraphx::compile_options{});
+
+    auto result =
+        migraphx::gpu::from_gpu(p.eval({{"output", migraphx::gpu::allocate_gpu(s)}}).front());
+
+    std::vector<float> expected(s.elements(), 7.0f);
+    EXPECT(result == migraphx::literal{s, expected}.get_argument());
+}
+
+TEST_CASE(hip_fill_nonpacked_kernel_runs)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 2}, {3, 1}};
+    EXPECT(not s.packed());
+
+    migraphx::gpu::context ctx;
+    auto co = migraphx::gpu::compile_op("hip::fill", ctx, {s}, {{"value", 7}});
+
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto y   = mm->add_parameter("output", s);
+    mm->add_instruction(co, y);
+    p.finalize(migraphx::make_target("gpu"));
 
     auto result =
         migraphx::gpu::from_gpu(p.eval({{"output", migraphx::gpu::allocate_gpu(s)}}).front());

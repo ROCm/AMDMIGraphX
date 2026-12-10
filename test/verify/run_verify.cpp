@@ -35,6 +35,7 @@
 
 #include <set>
 #include <future>
+#include <iterator>
 #include <thread>
 #include <utility>
 
@@ -91,14 +92,12 @@ inline static void compile_check(migraphx::program& p,
         // for static output shapes check that the intial parsed shapes are
         // the same as the ones after compiling
         // no check for dynamic shapes because the shapes can change after compiling
-        if(not output_shape.dynamic() and not shapes[i].dynamic())
+        if(not output_shape.dynamic() and not shapes[i].dynamic() and
+           output_shape.lens() != shapes[i].lens())
         {
-            if(output_shape.lens() != shapes[i].lens())
-            {
-                std::cout << ss.str() << std::endl;
-                throw std::runtime_error("Compiling program with " + name +
-                                         " alters its static output dimensions");
-            }
+            std::cout << ss.str() << std::endl;
+            throw std::runtime_error("Compiling program with " + name +
+                                     " alters its static output dimensions");
         }
     }
     if(t.name() != "ref")
@@ -141,7 +140,7 @@ run_verify::run_target(const migraphx::target& t,
                        const migraphx::parameter_map& inputs,
                        const migraphx::compile_options& c_opts) const
 {
-    auto_print pp{p, t.name()};
+    auto_print pp{p, auto_print::make_name(t.name(), c_opts.compile_mode)};
     auto trace_target = migraphx::string_value_of(MIGRAPHX_TRACE_TEST_COMPILE{});
     compile_check(p, t, c_opts, (trace_target == t.name()));
     migraphx::parameter_map m;
@@ -173,7 +172,20 @@ static auto get_hash(const T& x)
     return std::hash<T>{}(x);
 }
 
-void run_verify::verify(const program_info& pi, migraphx::compile_modes mode) const
+// Copying a parameter_map copies each argument's handle, not its buffer, so tasks that
+// share one map still alias the same memory. An op that mutates its input in place
+// (e.g. concat_past_present writing into the kv cache) then races between the ref task
+// and the target tasks evaluating concurrently. Give each task its own deep copy.
+static migraphx::parameter_map copy_params(const migraphx::parameter_map& m)
+{
+    migraphx::parameter_map result;
+    migraphx::transform(m, std::inserter(result, result.end()), [](auto&& p) {
+        return std::make_pair(p.first, p.second.copy());
+    });
+    return result;
+}
+
+void run_verify::verify(const program_info& pi) const
 {
     const std::string name    = pi.name;
     const migraphx::program p = pi.get_program();
@@ -215,15 +227,30 @@ void run_verify::verify(const program_info& pi, migraphx::compile_modes mode) co
                 m[x.first] = migraphx::generate_argument(x.second, get_hash(x.first));
             }
         }
-        migraphx::compile_options c_opts = pi.compile_options;
-        c_opts.compile_mode              = mode;
-        auto ref_f                       = detach_async([=] { return run_ref(p, m, c_opts); });
+        for(auto&& [param_name, arg] : pi.get_inputs())
+        {
+            m[param_name] = arg;
+        }
+        const migraphx::compile_options& c_opts = pi.compile_options;
+        // Each init-capture below deep-copies m on this thread, before the task that
+        // owns the copy starts, so no two tasks ever read or write the same buffer.
+        auto ref_f = detach_async(
+            [this, p, inputs = copy_params(m), c_opts] { return run_ref(p, inputs, c_opts); });
         for(const auto& tname : target_names)
         {
             target_info ti = get_target_info(tname);
             auto t         = migraphx::make_target(tname);
-            results.emplace_back(
-                tname, detach_async([=] { return run_target(t, p, m, c_opts); }, ti.parallel));
+            for(auto mode : ti.compile_modes)
+            {
+                migraphx::compile_options mode_opts = c_opts;
+                mode_opts.compile_mode              = mode;
+                results.emplace_back(auto_print::make_name(tname, mode),
+                                     detach_async(
+                                         [this, t, p, inputs = copy_params(m), mode_opts] {
+                                             return run_target(t, p, inputs, mode_opts);
+                                         },
+                                         ti.parallel));
+            }
         }
 
         assert(ref_f.valid());
@@ -265,11 +292,7 @@ void run_verify::run(int argc, const char* argv[]) const
     for(auto&& p : get_programs())
     {
         labels[p.section].push_back(p.name);
-        test::add_test_case(p.name, [=] { verify(p, migraphx::compile_modes::balanced); });
-
-        const std::string eager_name = p.name + "_eager";
-        labels[p.section].push_back(eager_name);
-        test::add_test_case(eager_name, [=] { verify(p, migraphx::compile_modes::eager); });
+        test::add_test_case(p.name, [=] { verify(p); });
     }
     test::driver d{};
     d.get_case_names = [&](const std::string& name) -> std::vector<std::string> {
@@ -290,4 +313,10 @@ void run_verify::disable_test_for(const std::string& name, const std::vector<std
 {
     auto& disabled_tests = info[name].disabled_tests;
     disabled_tests.insert(disabled_tests.end(), tests.begin(), tests.end());
+}
+
+void run_verify::set_compile_modes_for(const std::string& name,
+                                       const std::vector<migraphx::compile_modes>& modes)
+{
+    info[name].compile_modes = modes;
 }

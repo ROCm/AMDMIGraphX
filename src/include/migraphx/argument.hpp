@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -90,6 +90,9 @@ struct MIGRAPHX_EXPORT argument : raw_data<argument>
 
     std::vector<argument> get_sub_objects() const;
 
+    /// Return the indexed tuple subobject
+    argument get_sub_object(std::size_t index) const;
+
     /// Return the ith element
     argument element(std::size_t i) const;
 
@@ -122,8 +125,11 @@ struct MIGRAPHX_EXPORT argument : raw_data<argument>
 MIGRAPHX_EXPORT std::vector<argument> flatten(const std::vector<argument>& args);
 
 MIGRAPHX_EXPORT std::vector<shape> to_shapes(const std::vector<argument>& args);
+struct serialize_context;
 MIGRAPHX_EXPORT void migraphx_to_value(value& v, const argument& a);
 MIGRAPHX_EXPORT void migraphx_from_value(const value& v, argument& a);
+MIGRAPHX_EXPORT void migraphx_to_value(value& v, const argument& a, const serialize_context& sctx);
+MIGRAPHX_EXPORT void migraphx_from_value(const value& v, argument& a, const serialize_context& sctx);
 
 MIGRAPHX_EXPORT void save_argument(const argument& a, const std::string& filename);
 MIGRAPHX_EXPORT argument load_argument(const std::string& filename);

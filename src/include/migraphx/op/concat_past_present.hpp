@@ -61,7 +61,7 @@ struct concat_past_present
 
     shape compute_shape(std::vector<shape> inputs) const
     {
-        check_shapes{inputs, *this}.has(3);
+        check_shapes{inputs, *this, true}.has(3);
         return inputs.back();
     }
 
@@ -95,7 +95,7 @@ struct concat_past_present
         const std::size_t present_buffer_sequence_length = past_buffer_sequence_length;
 
         const bool is_prompt                    = sequence_length != 1;
-        const std::size_t packed_batch_stride   = kv_num_heads * sequence_length * head_size;
+        const std::size_t input_head_stride     = sequence_length * head_size;
         const std::size_t kv_input_chunk_length = sequence_length * head_size; // L x H
         const std::size_t present_buff_chunk_length =
             present_buffer_sequence_length * head_size; // T x H
@@ -104,7 +104,6 @@ struct concat_past_present
 
         par_for(loop_len, [&](const auto i) {
             const std::size_t batch_index = i / kv_num_heads;
-            const std::size_t head_index  = i % kv_num_heads;
             // Read as signed first: when the attention mask is all zeros, seqlens_k =
             // sum(mask) - 1 = -1. An implicit conversion of that negative value to
             // std::size_t is undefined behaviour (caught by UBSan), so guard against
@@ -116,8 +115,7 @@ struct concat_past_present
                 return;
             const std::size_t past_seqlen       = static_cast<std::size_t>(signed_seqlen);
             const std::size_t past_chunk_length = is_prompt ? 0 : past_seqlen * head_size;
-            auto current                        = present_key + packed_batch_stride * batch_index +
-                           kv_input_chunk_length * head_index;
+            auto current                        = present_key + input_head_stride * i;
             concat_state_chunk(current,
                                past_key,
                                present_buff_chunk_length,
@@ -139,7 +137,10 @@ struct concat_past_present
         auto past_kv_shape                = past.get_shape();
         const auto& past_kv_lens          = past_kv_shape.lens();
         auto past_sequence_length         = past_kv_lens[2];
-        std::size_t head_size             = present_lens[3];
+        if(sequence_length > past_sequence_length)
+            MIGRAPHX_THROW(
+                "CONCAT_PAST_PRESENT: sequence length exceeds the destination cache capacity");
+        std::size_t head_size = present_lens[3];
 
         cache_parameters cache_params        = {};
         cache_params.batch_size              = batch_size;

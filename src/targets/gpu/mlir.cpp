@@ -23,9 +23,11 @@
  */
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <migraphx/shape.hpp>
 #include <migraphx/algorithm.hpp>
+#include <migraphx/float_equal.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/stringutils.hpp>
 #include <migraphx/dead_code_elimination.hpp>
@@ -48,7 +50,14 @@
 #include <mlir-c/Pass.h>
 #include <mlir-c/Support.h>
 #include <mutex>
-#if !defined(MLIR_MIGRAPHX_DIALECT_API_VERSION) || MLIR_MIGRAPHX_DIALECT_API_VERSION != 6
+// Version 7 adds the rock.lds_carveout kernel attribute, which tells rocMLIR the L1/LDS split the
+// kernel is launched with. Version 6 has no such attribute and is still supported.
+//
+// Separately, version 3 of the Rock C API (MLIR_ROCK_C_API_VERSION) lets rocMLIR build the tuning
+// space for the numCTAs and warp-specialization requests and own the carveout. It is used when
+// available; older libraries ignore those two requests and keep the handling above.
+#if !defined(MLIR_MIGRAPHX_DIALECT_API_VERSION) || MLIR_MIGRAPHX_DIALECT_API_VERSION < 6 || \
+    MLIR_MIGRAPHX_DIALECT_API_VERSION > 7
 #warning "Incompatible version of rocMLIR library used, disabling"
 // Only undefine when not using cppcheck
 #ifndef CPPCHECK
@@ -149,8 +158,7 @@ struct mlir_handle
 
 #define MIGRAPHX_MANAGE_MLIR_HANDLE(T, F) migraphx::gpu::mlir_handle<T, decltype(&F), &F> // NOLINT
 
-using mlir_context     = MIGRAPHX_MANAGE_MLIR_HANDLE(MlirContext, mlirContextDestroy);
-using mlir_thread_pool = MIGRAPHX_MANAGE_MLIR_HANDLE(MlirLlvmThreadPool, mlirLlvmThreadPoolDestroy);
+using mlir_context           = MIGRAPHX_MANAGE_MLIR_HANDLE(MlirContext, mlirContextDestroy);
 using mlir_dialect_registry  = MIGRAPHX_MANAGE_MLIR_HANDLE(MlirDialectRegistry,
                                                           mlirDialectRegistryDestroy);
 using mlir_module            = MIGRAPHX_MANAGE_MLIR_HANDLE(MlirModule, mlirModuleDestroy);
@@ -286,7 +294,8 @@ struct mlir_program
           mmodule(mlirModuleCreateEmpty(location)),
           logger(&ctx)
     {
-        mlirContextSetThreadPool(ctx.get(), get_thread_pool().get());
+        // Keep this context single-threaded because MIGraphX already compiles independent tuning
+        // candidates in parallel.
         mlirContextLoadAllAvailableDialects(ctx.get());
     }
 
@@ -304,15 +313,6 @@ struct mlir_program
             mlirRegisterRocMLIRPasses();
         });
         return the_registry;
-    }
-
-    static mlir_thread_pool& get_thread_pool()
-    {
-        // To save on overhead, we create one LLVM thread pool and reuse it
-        // across all MLIR contexts as recommended by MLIR upstream.
-        // Note that this is thread-safe as of C++11.
-        static mlir_thread_pool the_pool = mlirLlvmThreadPoolCreate();
-        return the_pool;
     }
 
     MlirType make_type(shape::type_t t) const
@@ -648,6 +648,22 @@ struct mlir_program
         {
             ops.add_attributes({{"rock.enable_splitk_for_tuning", mlirUnitAttrGet(ctx.get())}});
         }
+        // rocMLIR only enables it for an i64 value of 1; a bool attribute would be an i1.
+        if(float16_accumulation)
+        {
+            ops.add_attributes({{"rock.float16_accumulation", std::uint64_t{1}}});
+        }
+#if MLIR_ROCK_C_API_VERSION < 3 && MLIR_MIGRAPHX_DIALECT_API_VERSION >= 7
+        // The L1/LDS split the kernel is launched with, so that rocMLIR compiles against the LDS
+        // budget at that carveout. Absent means the driver's default split. Newer libraries set it
+        // through mlirRockSetLDSCarveout instead, see parse().
+        if(lds_carveout >= 0)
+        {
+            // The attribute type has no signed integer alternative
+            const std::uint64_t carveout = lds_carveout;
+            ops.add_attributes({{"rock.lds_carveout", carveout}});
+        }
+#endif
         ops.add_region(std::move(region));
         insert(body, std::move(ops));
 
@@ -686,14 +702,12 @@ struct mlir_program
         if(is_reshape(op.name()))
             v = {{"dims", ins->get_shape().lens()}};
 
-        if(contains({"convolution", "quant_convolution", "convolution_backwards"}, op.name()))
+        if(contains({"convolution", "quant_convolution", "convolution_backwards"}, op.name()) and
+           v.at("padding").size() == v.at("stride").size())
         {
             // Adjust symetrical padding
-            if(v.at("padding").size() == v.at("stride").size())
-            {
-                auto padding = v.at("padding");
-                std::copy(padding.begin(), padding.end(), std::back_inserter(v.at("padding")));
-            }
+            auto padding = v.at("padding");
+            std::copy(padding.begin(), padding.end(), std::back_inserter(v.at("padding")));
         }
 
         if(op.name() == "unpack_int4")
@@ -894,12 +908,32 @@ struct mlir_program
                 ins_map[ins] = outputs.front();
             }
         }
+#if MLIR_ROCK_C_API_VERSION >= 3
+        // rocMLIR owns the carveout: it validates the request and compiles against the LDS budget
+        // at that split. Left alone when unset, so modules without a carveout are unchanged.
+        if(lds_carveout >= 0 and not mlirRockSetLDSCarveout(mmodule.get(), lds_carveout))
+            MIGRAPHX_THROW("rocMLIR rejected lds_carveout " + std::to_string(lds_carveout));
+#endif
     }
 
     void run_high_level_pipeline()
     {
         mlir_pass_manager pm_front{mlirPassManagerCreate(ctx.get())};
         mlirMIGraphXAddHighLevelPipeline(pm_front.get());
+        // At trace level 3, print the IR after a failing pass for debugging
+        if(value_of(MIGRAPHX_TRACE_MLIR{}) >= 3)
+        {
+            mlirContextEnableMultithreading(ctx.get(), false);
+            MlirOpPrintingFlags flags = mlirOpPrintingFlagsCreate();
+            mlirPassManagerEnableIRPrinting(pm_front.get(),
+                                            /*printBeforeAll=*/false,
+                                            /*printAfterAll=*/true,
+                                            /*printModuleScope=*/true,
+                                            /*printAfterOnlyOnChange=*/false,
+                                            /*printAfterOnlyOnFailure=*/true,
+                                            flags,
+                                            mlirStringRefCreate("", 0));
+        }
         logger.clear();
         if(mlirLogicalResultIsFailure(
                mlirPassManagerRunOnOp(pm_front.get(), mlirModuleGetOperation(mmodule.get()))))
@@ -958,17 +992,85 @@ struct mlir_program
         code_object_op op{};
         op.symbol_name = sym_name;
         op.code_object = get_binary();
-        // TODO: update code_object_op to use cluster size
-        std::tie(std::ignore, op.global, op.local) = get_launch_params();
+        auto [cluster, grid_global, local] = get_launch_params();
+        op.local                           = local;
+        // grid_global is local * (number of clusters); the real launch grid is that many
+        // workgroups per cluster, so it scales by the cluster size (1 when not clustered).
+        op.global       = grid_global * std::max<std::size_t>(cluster, 1);
+        op.cluster_size = cluster;
+#if MLIR_ROCK_C_API_VERSION >= 3
+        // Launch with the split rocMLIR compiled the kernel against
+        std::int32_t carveout = -1;
+        if(not mlirRockGetLDSCarveout(mmodule.get(), &carveout))
+            MIGRAPHX_THROW("Failed to read the lds_carveout of the MLIR kernel");
+        op.lds_carveout = carveout;
+#else
+        // Launch with the same split the kernel was compiled against
+        op.lds_carveout = lds_carveout;
+#endif
         return op;
     }
 
     void set_gpu_properties(const context& migraphx_ctx)
     {
-        const auto& device = migraphx_ctx.get_current_device();
-        target_arch        = device.get_device_name();
-        num_cu             = device.get_cu_count();
-        num_chiplets       = device.get_chiplet_count();
+        const auto& device   = migraphx_ctx.get_current_device();
+        target_arch          = device.get_device_name();
+        num_cu               = device.get_cu_count();
+        num_chiplets         = device.get_chiplet_count();
+        float16_accumulation = migraphx_ctx.get_mlir_float16_accumulation();
+        lds_carveout         = get_lds_carveout(migraphx_ctx);
+        num_ctas_opt         = migraphx_ctx.get_mlir_num_ctas();
+        warp_specialize_opt  = migraphx_ctx.get_mlir_warp_specialize();
+#if MLIR_ROCK_C_API_VERSION < 3
+        if(num_ctas_opt != 1 or warp_specialize_opt != warp_specialize_mode::off)
+        {
+            static std::once_flag warned_old;
+            std::call_once(warned_old, [&] {
+                log::warn() << "mlir_num_ctas and mlir_warp_specialize are ignored: this rocMLIR "
+                               "library is too old to build the tuning space for them";
+            });
+        }
+#endif
+    }
+
+#if MLIR_ROCK_C_API_VERSION >= 3
+    // The numCTAs and warp-specialization requests, forwarded with no device check. rocMLIR
+    // decides which candidates can honor them, so the tuning space it returns is already what
+    // should be benchmarked, and it records the requests in the tuning key.
+    RocmlirTuningSpaceOptions get_tuning_space_options() const
+    {
+        RocmlirTuningSpaceOptions options = {};
+        options.numCTAsRequest            = num_ctas_opt;
+        switch(warp_specialize_opt)
+        {
+        case warp_specialize_mode::off: options.warpSpecialize = RocmlirWarpSpecializeOff; break;
+        case warp_specialize_mode::tune: options.warpSpecialize = RocmlirWarpSpecializeTune; break;
+        case warp_specialize_mode::force:
+            options.warpSpecialize = RocmlirWarpSpecializeForce;
+            break;
+        }
+        return options;
+    }
+#endif
+
+    // The carveout to compile and launch with: the context's value, forwarded unconditionally
+    // with no device check. Unset (-1, the driver's default split) on every device unless
+    // explicitly requested; rocMLIR owns applying it where supported and ignoring it elsewhere.
+    static int get_lds_carveout(const context& migraphx_ctx)
+    {
+        const int carveout = migraphx_ctx.get_lds_carveout();
+#if MLIR_ROCK_C_API_VERSION < 3 && MLIR_MIGRAPHX_DIALECT_API_VERSION < 7
+        if(carveout >= 0)
+        {
+            static std::once_flag warned_old;
+            std::call_once(warned_old, [&] {
+                log::warn() << "lds_carveout is applied at launch, but this rocMLIR library is "
+                               "too old to be told about it, so kernels are still compiled "
+                               "against the default LDS budget";
+            });
+        }
+#endif
+        return carveout;
     }
 
     std::tuple<std::size_t, std::size_t, std::size_t> get_launch_params() const
@@ -1012,7 +1114,17 @@ struct mlir_program
             exhaustive ? RocmlirTuningParamSetKindFull : RocmlirTuningParamSetKindQuick;
         if(enabled(MIGRAPHX_MLIR_TUNE_EXHAUSTIVE{}))
             tuning_mode = RocmlirTuningParamSetKindExhaustive;
+#if MLIR_ROCK_C_API_VERSION >= 3
+        const auto space_options = get_tuning_space_options();
+        mlir_tuning_space params{
+            mlirRockTuningSpaceCreateWithOptions(mmodule.get(), tuning_mode, &space_options)};
+        if(params.get().ptr == nullptr)
+            MIGRAPHX_THROW("rocMLIR rejected the tuning space request: mlir_num_ctas=" +
+                           std::to_string(num_ctas_opt) +
+                           ", mlir_warp_specialize=" + to_string(warp_specialize_opt));
+#else
         mlir_tuning_space params{mlirRockTuningSpaceCreate(mmodule.get(), tuning_mode)};
+#endif
         const auto limit =
             value_of(MIGRAPHX_MLIR_TUNE_LIMIT{}, std::numeric_limits<std::size_t>::max());
         for(auto i : range(std::min<std::size_t>(limit, mlirRockTuningGetNumParams(params.get()))))
@@ -1030,12 +1142,28 @@ struct mlir_program
                 std::string(perf_key.begin(), perf_key.begin() + perf_key_bytes));
         }
         std::array<char, ROCMLIR_TUNING_KEY_BUFSZ> tuning_key;
+#if MLIR_ROCK_C_API_VERSION >= 3
+        // The key records the numCTAs and warp-specialization requests, so a config tuned under
+        // one request is not reused under another.
+        size_t tuning_key_bytes = mlirRockTuningGetKeyWithOptions(
+            mmodule.get(), &space_options, tuning_key.data(), tuning_key.size());
+#else
         size_t tuning_key_bytes =
             mlirRockTuningGetKey(mmodule.get(), tuning_key.data(), tuning_key.size());
+#endif
         if(tuning_key_bytes > tuning_key.size())
             MIGRAPHX_THROW("Tuning table key was " + std::to_string(tuning_key_bytes) +
                            " bytes and thus too long");
-        tc.problem = std::string(tuning_key.begin(), tuning_key.begin() + tuning_key_bytes);
+        std::string problem(tuning_key.begin(), tuning_key.begin() + tuning_key_bytes);
+        // rocMLIR's key omits the accumulation mode, so keep the two modes' tuning apart. The
+        // suffix is the matching rocmlir-gen flag, so the key still reproduces the kernel.
+        if(float16_accumulation)
+            problem += " -float16-accumulation";
+        // The fastest config depends on the split the kernel is launched with, so tuning results
+        // for different carveouts are kept apart. Keys without a carveout are unchanged.
+        if(lds_carveout >= 0)
+            problem += " -lds_carveout " + std::to_string(lds_carveout);
+        tc.problem = std::move(problem);
         return tc;
     }
 
@@ -1048,8 +1176,20 @@ struct mlir_program
         std::string tuning_cfg_path = string_value_of(MIGRAPHX_MLIR_TUNING_CFG{});
         if(not tuning_cfg_path.empty())
         {
+            // The problem is the last field of the key; the fields before it (arch, CU count,
+            // chiplet count) vary between rocMLIR versions.
             std::vector<std::string> tokens = split_string(prob_config, '\t');
-            std::string prob                = tokens[2];
+            std::string prob                = tokens.back();
+            prob =
+                trim(prob, [](unsigned char c) { return (c == '\0') or (std::isspace(c) != 0); });
+            // rocMLIR's tuning scripts have no way to express the accumulation mode, so a line for
+            // this problem would tune the 32-bit kernel instead.
+            if(float16_accumulation)
+            {
+                log::warn() << "Not adding " << prob << " to MIGRAPHX_MLIR_TUNING_CFG: rocMLIR's "
+                            << "tuning scripts cannot tune 16-bit accumulation";
+                return;
+            }
 
             if(starts_with(prob, "conv"))
             {
@@ -1060,8 +1200,6 @@ struct mlir_program
                 tuning_cfg_path += ".gemm";
             }
             std::ofstream tuning_cfg(tuning_cfg_path, std::ios::app);
-            prob =
-                trim(prob, [](unsigned char c) { return (c == '\0') or (std::isspace(c) != 0); });
             tuning_cfg << prob << std::endl;
         }
     }
@@ -1134,9 +1272,16 @@ struct mlir_program
     mlir_logger logger;
     problem_params pp;
     std::deque<std::string> strings{};
-    std::string target_arch  = "";
-    std::size_t num_cu       = 0;
-    std::size_t num_chiplets = 0;
+    std::string target_arch   = "";
+    std::size_t num_cu        = 0;
+    std::size_t num_chiplets  = 0;
+    bool float16_accumulation = false;
+    // Percentage of the L1/LDS storage given to LDS, or -1 for the driver's default split
+    int lds_carveout = -1;
+    // The mlir_num_ctas backend option (0, 1, 2, 4, 8 or 16; 1 asks for no clusters)
+    int num_ctas_opt = 1;
+    // The mlir_warp_specialize backend option
+    warp_specialize_mode warp_specialize_opt = warp_specialize_mode::off;
     std::string sym_name;
 };
 
@@ -1144,18 +1289,63 @@ static void prepare(module& m) { run_passes(m, {prepare_mlir{}}); }
 
 bool is_module_fusible(const module& m, const context& migraphx_ctx, const value& solution)
 {
+    // A string tuning solution is required here; a null one has no config and the
+    // MLIR backend pipeline rejects it downstream, so fail fast with a clear error.
+    const auto* tuning = solution.if_string();
+    if(tuning == nullptr)
+        MIGRAPHX_THROW("is_module_fusible requires a string tuning solution");
     auto mm = m;
     prepare(mm);
     mlir_program mp;
     mp.set_gpu_properties(migraphx_ctx);
     mp.parse(mm);
     mp.run_high_level_pipeline();
-    return mlirIsModuleFusible(mp.mmodule.get(), make_mlir_string_ref(*solution.if_string()));
+    return mlirIsModuleFusible(mp.mmodule.get(), make_mlir_string_ref(*tuning));
 }
 
-void adjust_param_shapes(module& m, const std::vector<shape>& inputs)
+// rocMLIR can only map a layout with a unit stride to memory
+static bool has_unit_stride(const shape& s) { return s.standard() or contains(s.strides(), 1); }
+
+static shape append_unit_dim(const shape& s)
 {
-    auto names = m.get_parameter_names();
+    auto lens    = s.lens();
+    auto strides = s.strides();
+    lens.push_back(1);
+    strides.push_back(1);
+    return {s.type(), lens, strides};
+}
+
+// Unsqueeze the return values whose output layout has no unit stride
+static std::vector<shape> adjust_return_shapes(module& m, const std::vector<shape>& outputs)
+{
+    auto ret = std::prev(m.end());
+    assert(ret->name() == "@return");
+    auto returns = ret->inputs();
+    assert(returns.size() == outputs.size());
+    std::vector<instruction_ref> new_returns;
+    std::transform(returns.begin(),
+                   returns.end(),
+                   outputs.begin(),
+                   std::back_inserter(new_returns),
+                   [&](instruction_ref ins, const shape& s) {
+                       if(has_unit_stride(s))
+                           return ins;
+                       return m.insert_instruction(
+                           ret, make_op("unsqueeze", {{"axes", {s.ndim()}}}), ins);
+                   });
+    if(new_returns != returns)
+        m.replace_return(new_returns);
+    std::vector<shape> result;
+    std::transform(outputs.begin(), outputs.end(), std::back_inserter(result), [](const shape& s) {
+        return has_unit_stride(s) ? s : append_unit_dim(s);
+    });
+    return result;
+}
+
+std::vector<shape> adjust_param_shapes(module& m, const std::vector<shape>& inputs)
+{
+    auto result = inputs;
+    auto names  = m.get_parameter_names();
     std::sort(names.begin(), names.end());
     for(auto i : range(names.size()))
     {
@@ -1165,10 +1355,29 @@ void adjust_param_shapes(module& m, const std::vector<shape>& inputs)
         assert(param->get_shape().standard());
         if(input.standard())
             continue;
-        auto new_param = m.add_parameter(name + ".0", input);
+        instruction_ref new_param;
+        if(has_unit_stride(input))
+        {
+            new_param = m.add_parameter(name + ".0", input);
+        }
+        else
+        {
+            // Give the buffer a trailing unit dimension and squeeze it away
+            // inside the kernel so the layout stays expressible
+            auto unit_param = m.add_parameter(name + ".0", append_unit_dim(input));
+            new_param       = m.insert_instruction(
+                std::next(unit_param), make_op("squeeze", {{"axes", {input.ndim()}}}), unit_param);
+        }
         m.replace_instruction(param, new_param);
         m.remove_instruction(param);
     }
+    // The output buffers are handled the same way with an unsqueeze before the return
+    const auto& output = inputs.back();
+    if(output.type() == shape::tuple_type)
+        result.back() = shape{adjust_return_shapes(m, output.sub_shapes())};
+    else
+        result.back() = adjust_return_shapes(m, {output}).front();
+    return result;
 }
 
 static void replace_params_with_literals(module& m, const std::vector<instruction_ref>& inputs)
@@ -1191,13 +1400,14 @@ static void replace_params_with_literals(module& m, const std::vector<instructio
 std::string dump_mlir(module m, const std::vector<shape>& inputs)
 {
     const_module_ref mr = &m;
+    auto shapes         = inputs;
     if(not inputs.empty())
     {
-        adjust_param_shapes(m, inputs);
+        shapes = adjust_param_shapes(m, inputs);
     }
     prepare(m);
     mlir_program mp;
-    mp.parse(*mr, inputs);
+    mp.parse(*mr, shapes);
     auto mod_op = mlirModuleGetOperation(mp.mmodule.get());
     return mlir_print(&mlirOperationPrint, mod_op);
 }
@@ -1247,14 +1457,18 @@ static std::string compute_dump_name(const module& m, const std::string& ext)
     return fname;
 }
 
-void dump_mlir_to_file(module m, const std::vector<shape>& inputs, const fs::path& location)
+void dump_mlir_to_file(const context& migraphx_ctx,
+                       module m,
+                       const std::vector<shape>& inputs,
+                       const fs::path& location)
 {
     static std::mutex mutex;
     const std::lock_guard<std::mutex> lock(mutex);
 
+    auto shapes = inputs;
     if(not inputs.empty())
     {
-        adjust_param_shapes(m, inputs);
+        shapes = adjust_param_shapes(m, inputs);
     }
     prepare(m);
 
@@ -1262,8 +1476,10 @@ void dump_mlir_to_file(module m, const std::vector<shape>& inputs, const fs::pat
     auto f    = location / name;
     log::info() << "Dumping MLIR file to: " << f;
 
+    // Use the compile's properties so the dump reproduces the kernel, accumulation mode included
     mlir_program mp;
-    mp.parse(m, inputs);
+    mp.set_gpu_properties(migraphx_ctx);
+    mp.parse(m, shapes);
     auto mod_op = mlirModuleGetOperation(mp.mmodule.get());
 
     std::string mlir_str = mlir_print(&mlirOperationPrint, mod_op);
@@ -1278,7 +1494,7 @@ mlir_code_object compile_mlir(const context& migraphx_ctx,
                               const std::vector<shape>& in_shapes,
                               const value& solution)
 {
-    adjust_param_shapes(m, in_shapes);
+    auto shapes = adjust_param_shapes(m, in_shapes);
     prepare(m);
     const bool trace = enabled(MIGRAPHX_TRACE_MLIR{});
 
@@ -1292,7 +1508,7 @@ mlir_code_object compile_mlir(const context& migraphx_ctx,
     mlir_program mp;
 
     mp.set_gpu_properties(migraphx_ctx);
-    mp.parse(m, in_shapes);
+    mp.parse(m, shapes);
     auto mod_op = mlirModuleGetOperation(mp.mmodule.get());
     if(trace)
     {
@@ -1317,17 +1533,73 @@ mlir_code_object compile_mlir(const context& migraphx_ctx,
         std::transform(prefill_mlir_values.begin(),
                        prefill_mlir_values.end(),
                        prefill_values.begin(),
-                       [](const auto& v) {
-                           // mlir sets fill attribute as float but migx hip::fill operator only
-                           // supports integer type.
-                           // TODO: Need to add checks that it is indeed an integer.
-                           double dv = mlirFloatAttrGetValueDouble(v);
-                           return static_cast<int>(dv);
+                       [](const auto& v) -> value {
+                           // migx hip::fill only supports integer type. rocMLIR types the
+                           // prefill after the element type of the buffer being filled, so a
+                           // kernel writing an integer output (an int8 convolution
+                           // accumulating into i32, say) hands back an integer attribute
+                           // rather than a float one.
+                           if(mlirAttributeIsAInteger(v))
+                               return static_cast<int>(mlirIntegerAttrGetValueInt(v));
+                           if(mlirAttributeIsAFloat(v))
+                           {
+                               auto d = mlirFloatAttrGetValueDouble(v);
+                               if(not float_equal(std::trunc(d), d))
+                                   MIGRAPHX_THROW("rock.prefill value " + std::to_string(d) +
+                                                  " is not representable as an integer");
+                               return static_cast<int>(d);
+                           }
+                           MIGRAPHX_THROW("Unsupported rock.prefill attribute type");
                        });
         mco.prefill_indices = prefill_indices;
         mco.prefill_values  = prefill_values;
     }
     return mco;
+}
+
+std::string mlir_compile_key(const context& migraphx_ctx,
+                             module m,
+                             const std::vector<shape>& in_shapes,
+                             const value& solution)
+{
+    auto shapes = adjust_param_shapes(m, in_shapes);
+    prepare(m);
+
+    mlir_program mp;
+    mp.set_gpu_properties(migraphx_ctx);
+    mp.parse(m, shapes);
+
+    std::stringstream ss;
+    ss << "arch=" << migraphx_ctx.get_current_device().get_device_name() << "\n";
+    // Only when set, so the keys of kernels that do not use a carveout are unchanged. Older
+    // rocMLIR libraries do not see it in the module, but the code object carries it.
+    if(mp.lds_carveout >= 0)
+        ss << "lds_carveout=" << mp.lds_carveout << "\n";
+    ss << "solution=" << solution << "\n";
+    // The shapes are listed even though the parsed module already reflects them, because they
+    // also become fields of the code object that the caller inserts.
+    for(const auto& s : in_shapes)
+        ss << "input=" << s << "\n";
+    // The printer's defaults come from LLVM's global command-line options: rocMLIR sets
+    // --mlir-print-local-scope when it is registered, and the in-process lld linker resets every
+    // option during the first compile. Pinning the flags keeps the key the same however many
+    // kernels the process has compiled.
+    // Local scope is the form rocMLIR selects, so keys computed before any compile, which is
+    // most of those already stored, still match.
+    mlir_op_printing_flags flags{mlirOpPrintingFlagsCreate()};
+    mlirOpPrintingFlagsUseLocalScope(flags.get());
+    mlirOpPrintingFlagsEnableDebugInfo(flags.get(), /*enable=*/false, /*prettyForm=*/false);
+    // Never elide constants: kernels that differ only in a large literal must not share a key.
+    mlirOpPrintingFlagsElideLargeElementsAttrs(flags.get(), INTPTR_MAX);
+    mlirOpPrintingFlagsElideLargeResourceString(flags.get(), INTPTR_MAX);
+    // A module that fails to verify would otherwise be printed in the generic form.
+    mlirOpPrintingFlagsAssumeVerified(flags.get());
+    ss << mlir_print(
+        [&](MlirOperation op, MlirStringCallback callback, void* data) {
+            mlirOperationPrintWithFlags(op, flags.get(), callback, data);
+        },
+        mlirModuleGetOperation(mp.mmodule.get()));
+    return ss.str();
 }
 
 instruction_ref insert_mlir(module& m,
@@ -1351,11 +1623,11 @@ tuning_config get_tuning_config_mlir(const context& migraphx_ctx,
                                      const std::vector<shape>& inputs,
                                      bool exhaustive)
 {
-    adjust_param_shapes(m, inputs);
+    auto shapes = adjust_param_shapes(m, inputs);
     prepare(m);
     mlir_program mp;
     mp.set_gpu_properties(migraphx_ctx);
-    mp.parse(m, inputs);
+    mp.parse(m, shapes);
     const bool trace = enabled(MIGRAPHX_TRACE_MLIR{});
     if(trace)
     {
@@ -1409,7 +1681,7 @@ void dump_mlir_to_mxr(module m,
     auto name = compute_dump_name(m, ".mxr");
     auto f    = location / name;
     log::info() << "Dumping MXR file to: " << f;
-    save(program{std::move(m)}, f.string());
+    save(program{m}, f.string());
 }
 
 #else
@@ -1431,6 +1703,11 @@ std::string dump_mlir(module m, const std::vector<shape>& inputs)
 // Disabling clang-tidy warning on non-real useage.
 // NOLINTBEGIN(performance-unnecessary-value-param)
 mlir_code_object compile_mlir(const context&, module, const std::vector<shape>&, const value&)
+{
+    return {};
+}
+
+std::string mlir_compile_key(const context&, module, const std::vector<shape>&, const value&)
 {
     return {};
 }
@@ -1459,9 +1736,9 @@ bool mlir_lds_usage_fits_arch(int64_t, const std::string&, shape::type_t, const 
 // when MIGRAPHX_MLIR is disabled.
 bool is_module_fusible(const module&, const context&, const value&) { return false; }
 
-void adjust_param_shapes(module&, const std::vector<shape>&) {}
+std::vector<shape> adjust_param_shapes(module&, const std::vector<shape>&) { return {}; }
 
-void dump_mlir_to_file(module, const std::vector<shape>&, const fs::path&) {}
+void dump_mlir_to_file(const context&, module, const std::vector<shape>&, const fs::path&) {}
 
 void dump_mlir_to_mxr(module, const std::vector<instruction_ref>&, const fs::path&) {}
 // NOLINTEND(performance-unnecessary-value-param)

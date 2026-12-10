@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  ,*
- * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -24,32 +24,42 @@
 #include <migraphx/eliminate_convert.hpp>
 #include <migraphx/module.hpp>
 #include <migraphx/instruction.hpp>
+#include <migraphx/instruction_traversal.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/matcher.hpp>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
 
+static bool keeps_values(shape::type_t from, shape::type_t to)
+{
+    if(to == shape::bool_type)
+        return from == shape::bool_type;
+    return not shape::is_integral(to) or shape::is_integral(from);
+}
+
 /**
  * Matches with some sequence of sequential convert instructions.
- * If input to the sequence of converts has the same shape as the last convert,
- * replace last convert with the input.
- * If input to the sequence is not the same shape as the last convert,
- * replace last convert with convert from the input to the last shape.
+ * Unless an intermediate convert changes the values of the input (see keeps_values), the sequence
+ * is replaced: by the input when it has the same shape as the last convert, otherwise by a
+ * convert from the input to the last shape.
  */
-struct find_nested_convert
+struct find_nested_convert : match::supports_dynamic_shapes
 {
     auto matcher() const { return match::name("convert")(match::arg(0)(match::name("convert"))); }
 
     void apply(module& m, const match::matcher_result& mr) const
     {
-        auto matched_ins  = mr.result;
-        auto prev_convert = matched_ins->inputs().front();
-        auto input        = prev_convert->inputs().front();
-        while(input->name() == "convert")
-        {
-            input = input->inputs().front();
-        }
+        auto matched_ins = mr.result;
+        auto path        = get_input_path(matched_ins->inputs().front());
+        auto it          = std::find_if(
+            path.begin(), path.end(), [](instruction_ref x) { return x->name() != "convert"; });
+        auto input      = *it;
+        auto input_type = input->get_shape().type();
+        if(not std::all_of(path.begin(), it, [&](instruction_ref c) {
+               return keeps_values(input_type, c->get_shape().type());
+           }))
+            return;
         if(matched_ins->get_shape() == input->get_shape())
         {
             m.replace_instruction(matched_ins, input);
@@ -61,7 +71,7 @@ struct find_nested_convert
     }
 };
 
-struct find_nop_converts
+struct find_nop_converts : match::supports_dynamic_shapes
 {
     auto matcher() const { return match::name("convert")(match::same_shape(match::arg(0))); }
 

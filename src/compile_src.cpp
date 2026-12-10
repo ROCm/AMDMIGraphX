@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -51,13 +51,15 @@ std::vector<char> src_compiler::compile(const std::vector<src_file>& srcs) const
         write_buffer(full_path, src.content.data(), src.content.size());
         if(src.path.extension().string() == ".cpp")
         {
-            params.emplace_back(src.path.filename().string());
+            params.emplace_back(src.path.string());
             if(out.empty())
                 out = src.path.stem().string() + out_ext;
         }
     }
 
-    params.emplace_back("-o " + out);
+    // Separate arguments: the compiler is spawned directly, with no shell to split them.
+    params.emplace_back("-o");
+    params.emplace_back(out.string());
 
     std::vector<std::string> args;
     if(not launcher.empty())

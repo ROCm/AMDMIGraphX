@@ -27,6 +27,11 @@
 #include <migraphx/instruction.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/literal.hpp>
+#include <migraphx/serialize.hpp>
+#include <migraphx/sym.hpp>
+#include <migraphx/tune_axis.hpp>
+#include <migraphx/value.hpp>
+#include <algorithm>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -35,6 +40,19 @@ namespace onnx {
 struct parse_topk : op_parser<parse_topk>
 {
     std::vector<op_desc> operators() const { return {{"TopK"}}; }
+
+    static std::vector<instruction_ref> add_topk_and_gets(const onnx_parser::node_info& info,
+                                                          const std::vector<instruction_ref>& args,
+                                                          int64_t k,
+                                                          int64_t axis,
+                                                          bool largest)
+    {
+        auto topk_ret = info.add_instruction(
+            make_op("topk", {{"k", k}, {"axis", axis}, {"largest", largest}}), args.at(0));
+        auto ret_val = info.add_instruction(make_op("get_tuple_elem", {{"index", 0}}), topk_ret);
+        auto ret_ind = info.add_instruction(make_op("get_tuple_elem", {{"index", 1}}), topk_ret);
+        return {ret_val, ret_ind};
+    }
 
     std::vector<instruction_ref> parse(const op_desc& /*opd*/,
                                        const onnx_parser& parser,
@@ -53,49 +71,65 @@ struct parse_topk : op_parser<parse_topk>
             axis = parser.parse_value(info.attributes.at("axis")).at<int>();
         }
 
-        bool var_k = false;
-        int64_t k  = 0;
-        if(args.size() == 2)
+        // opset-1 form: `k` is an ONNX attribute. Go directly into MIGX's topk operator.
+        if(args.size() == 1)
         {
-            auto arg_k = args.at(1)->eval();
-            if(not arg_k.empty())
+            int64_t k = 0;
+            if(contains(info.attributes, "k"))
             {
-                k = arg_k.at<int>();
+                k = info.attributes.at("k").i();
             }
-            else
+            return add_topk_and_gets(info, args, k, axis, largest);
+        }
+
+        // opset-10+ form: `k` is a runtime input.
+        auto k_ins = args.at(1);
+        auto arg_k = k_ins->eval();
+        if(not arg_k.empty())
+        {
+            // constant `k` value
+            int64_t k = arg_k.at<int>();
+            return add_topk_and_gets(info, args, k, axis, largest);
+        }
+        // Variable `k` is supported only for static or symbolic data. Run TopK at the largest
+        // possible `k`, then slice both outputs to the runtime `k`.
+        const auto& input_shape = args.at(0)->get_shape();
+        if(input_shape.dynamic() and not input_shape.symbolic())
+            MIGRAPHX_THROW("PARSE_TOPK: a runtime `k` needs a static or symbolic data shape; "
+                           "parse with symbolic shapes enabled");
+
+        auto norm_axis = tune_axis(input_shape.ndim(), axis, "TopK");
+        int64_t max_k  = input_shape.max_lens().at(norm_axis);
+        sym::expr k_end;
+        auto symbolic_k = k_ins->sym_eval();
+        if(not symbolic_k.empty() and symbolic_k.get_shape().elements() == 1 and
+           shape::is_integral(symbolic_k.get_shape().type()))
+        {
+            const auto expression = symbolic_k.get()[0];
+            auto interval         = expression.eval_interval_default();
+            if(interval.valid())
             {
-                var_k = true;
+                auto min_k          = sym::to<int64_t>(interval.min);
+                auto max_symbolic_k = sym::to<int64_t>(interval.max);
+                if(min_k >= 0 and max_symbolic_k > 0)
+                {
+                    max_k = std::min(max_k, max_symbolic_k);
+                    k_end = max_symbolic_k > max_k ? sym::resolve_min(expression, sym::lit(max_k))
+                                                   : expression;
+                }
             }
         }
-        else if(contains(info.attributes, "k"))
-        {
-            k = info.attributes.at("k").i();
-        }
-
-        if(var_k)
-        {
-            // set `k` to axis dimension
-            auto input_shape = args.at(0)->get_shape();
-            auto norm_axis   = axis < 0 ? axis + input_shape.ndim() : axis;
-            k                = input_shape.max_lens().at(norm_axis);
-        }
-
-        auto topk_ret = info.add_instruction(
-            make_op("topk", {{"k", k}, {"axis", axis}, {"largest", largest}}), args.at(0));
-
-        auto ret_val = info.add_instruction(make_op("get_tuple_elem", {{"index", 0}}), topk_ret);
-        auto ret_ind = info.add_instruction(make_op("get_tuple_elem", {{"index", 1}}), topk_ret);
-
-        if(var_k)
-        {
-            // dynamic slice on outputs of `topk`
-            ret_val = info.add_instruction(
-                make_op("slice", {{"starts", {0}}, {"axes", {axis}}}), ret_val, args.at(1));
-            ret_ind = info.add_instruction(
-                make_op("slice", {{"starts", {0}}, {"axes", {axis}}}), ret_ind, args.at(1));
-        }
-
-        return {ret_val, ret_ind};
+        if(k_end.empty())
+            k_end = sym::var(info.name, {0, max_k});
+        auto outputs = add_topk_and_gets(info, args, max_k, norm_axis, largest);
+        auto starts  = info.add_literal(literal{{shape::int64_type, {1}}, {0}});
+        auto slice   = make_op(
+            "dyn_slice",
+            {{"axes", {norm_axis}}, {"starts", {0}}, {"ends", value::array{to_value(k_end)}}});
+        std::transform(outputs.begin(), outputs.end(), outputs.begin(), [&](auto output) {
+            return info.add_instruction(slice, output, starts, k_ins);
+        });
+        return outputs;
     }
 };
 

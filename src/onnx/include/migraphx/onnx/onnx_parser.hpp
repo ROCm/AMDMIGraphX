@@ -27,6 +27,7 @@
 #include <migraphx/config.hpp>
 #include <migraphx/filesystem.hpp>
 #include <migraphx/program.hpp>
+#include <migraphx/sym.hpp>
 #include <google/protobuf/text_format.h>
 #include <google/protobuf/io/zero_copy_stream_impl.h>
 #include <onnx.pb.h>
@@ -49,14 +50,19 @@ struct onnx_parser
     std::string filename;
     fs::path path;
     std::string external_data_path;
+    std::unordered_map<std::string, std::pair<const char*, std::size_t>> external_initializers;
     using attribute_map = std::unordered_map<std::string, onnx::AttributeProto>;
     struct node_info
     {
         attribute_map attributes{};
         std::size_t num_outputs = 1;
-        // unique identifier for MIGX, not given ONNX node name
+        // Unique identifier for MIGX, not the given ONNX node name. Formatted as
+        // "<module_name>_<op_type>_<instruction_number>", so it is unique across modules.
         std::string name = "";
         module* mod      = nullptr;
+        // ONNX node domain. Empty for the default domain. MatMulNBits uses this to
+        // choose the com.microsoft input layout versus com.ryzenai.
+        std::string domain{};
         instruction_ref make_contiguous(instruction_ref ins) const;
         instruction_ref add_bias(const std::vector<instruction_ref>& args,
                                  instruction_ref curr_ins,
@@ -104,6 +110,7 @@ struct onnx_parser
     shape::dynamic_dimension default_dyn_dim_value = {1, 1};
     bool default_set                               = false;
     std::unordered_map<std::string, std::vector<std::size_t>> map_input_dims;
+    std::unordered_map<std::string, std::vector<double>> map_input_values;
     std::unordered_map<std::string, shape::dynamic_dimension> dim_params;
     std::unordered_map<std::string, std::vector<shape::dynamic_dimension>> map_dyn_input_dims;
     bool skip_unknown_operators  = false;
@@ -112,6 +119,9 @@ struct onnx_parser
     int64_t max_loop_iterations  = 10;
     int64_t limit_max_iterations = std::numeric_limits<uint16_t>::max();
     int64_t opset_version        = 13;
+
+    // Keep sanitized ONNX symbols stable and collision-free across every module in this model.
+    sym::symbol_name_registry symbol_names;
 
     std::unordered_map<std::string, op_func> ops;
 
@@ -130,11 +140,13 @@ struct onnx_parser
     parse_graph(module* mod, const onnx::GraphProto& graph, bool inlining = false);
     literal parse_value(const onnx::AttributeProto& attr) const;
     literal parse_tensor(const onnx::TensorProto& t) const;
-    shape parse_type(const onnx::TypeProto& t, const std::string& name) const;
-    shape parse_type(const onnx::TypeProto& t,
-                     const std::string& name,
-                     const std::vector<shape::dynamic_dimension>& override_dims) const;
-    shape parse_type(const onnx::TypeProto& t, const std::vector<std::size_t>& input_dims) const;
+    shape parse_param_shape(
+        const onnx::TypeProto& t,
+        const std::string& name,
+        const std::vector<shape::dynamic_dimension>& override_dims,
+        const std::unordered_map<std::string, shape::dynamic_dimension>& resolved_dim_params);
+    shape parse_param_shape(const onnx::TypeProto& t,
+                            const std::vector<std::size_t>& input_dims) const;
     std::string to_string(const onnx::AttributeProto& attr) const;
 };
 

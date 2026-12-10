@@ -440,39 +440,81 @@ std::vector<std::size_t> output_alias_op(const T&, const std::vector<shape>&)
 }
 
 template <class T>
-auto finalize_op(
-    rank<1>, T& x, context& ctx, const shape& output_shape, const std::vector<shape>& input)
+auto finalize_op(rank<2>,
+                 T& x,
+                 context& ctx,
+                 const shape& output_shape,
+                 const std::vector<shape>& input,
+                 const std::vector<module_ref>& mod_args)
+    -> decltype(x.finalize(auto_any_cast(ctx), output_shape, input, mod_args), void())
+{
+    x.finalize(auto_any_cast(ctx), output_shape, input, mod_args);
+}
+
+template <class T>
+auto finalize_op(rank<1>,
+                 T& x,
+                 context& ctx,
+                 const shape& output_shape,
+                 const std::vector<shape>& input,
+                 const std::vector<module_ref>&)
     -> decltype(x.finalize(auto_any_cast(ctx), output_shape, input), void())
 {
     x.finalize(auto_any_cast(ctx), output_shape, input);
 }
 
 template <class T>
-void finalize_op(rank<0>, T&, context&, const shape&, const std::vector<shape>&)
+void finalize_op(
+    rank<0>, T&, context&, const shape&, const std::vector<shape>&, const std::vector<module_ref>&)
 {
+}
+
+template <class T>
+void finalize_op(T& x,
+                 context& ctx,
+                 const shape& output_shape,
+                 const std::vector<shape>& input,
+                 const std::vector<module_ref>& mod_args)
+{
+    finalize_op(rank<2>{}, x, ctx, output_shape, input, mod_args);
 }
 
 template <class T>
 void finalize_op(T& x, context& ctx, const shape& output_shape, const std::vector<shape>& input)
 {
-    finalize_op(rank<1>{}, x, ctx, output_shape, input);
+    finalize_op(rank<1>{}, x, ctx, output_shape, input, {});
 }
 
 template <class T>
-auto has_finalize_op(
-    rank<1>, T& x, context& ctx, const shape& output_shape, const std::vector<shape>& input)
+auto has_finalize_op(rank<2>,
+                     T& x,
+                     context& ctx,
+                     const shape& output_shape,
+                     const std::vector<shape>& input,
+                     const std::vector<module_ref>& mod_args)
+    -> decltype(x.finalize(auto_any_cast(ctx), output_shape, input, mod_args), std::true_type{});
+
+template <class T>
+auto has_finalize_op(rank<1>,
+                     T& x,
+                     context& ctx,
+                     const shape& output_shape,
+                     const std::vector<shape>& input,
+                     const std::vector<module_ref>&)
     -> decltype(x.finalize(auto_any_cast(ctx), output_shape, input), std::true_type{});
 
 template <class T>
-auto has_finalize_op(rank<0>, T&, context&, const shape&, const std::vector<shape>&)
+auto has_finalize_op(
+    rank<0>, T&, context&, const shape&, const std::vector<shape>&, const std::vector<module_ref>&)
     -> std::false_type;
 
 template <class T>
-auto has_finalize_op(const T&) -> decltype(has_finalize_op(rank<1>{},
+auto has_finalize_op(const T&) -> decltype(has_finalize_op(rank<2>{},
                                                            std::declval<T&>(),
                                                            std::declval<context&>(),
                                                            std::declval<const shape&>(),
-                                                           std::declval<std::vector<shape>>()))
+                                                           std::declval<std::vector<shape>>(),
+                                                           std::declval<std::vector<module_ref>>()))
 {
     return {};
 }
@@ -513,11 +555,25 @@ value to_value_op(const T& x)
 }
 
 template <class T>
+value to_value_op(const T& x, const serialize_context& sctx)
+{
+    return migraphx::to_value(x, sctx);
+}
+
+template <class T>
 void from_value_op(T& x, const value& v)
 {
     if(not(v.is_object() or (v.empty() and v.is_array())))
         MIGRAPHX_THROW("Value is not an object");
     return migraphx::from_value(v, x);
+}
+
+template <class T>
+void from_value_op(T& x, const value& v, const serialize_context& sctx)
+{
+    if(not(v.is_object() or (v.empty() and v.is_array())))
+        MIGRAPHX_THROW("Value is not an object");
+    return migraphx::from_value(v, x, sctx);
 }
 
 template <class T>
@@ -550,6 +606,11 @@ struct MIGRAPHX_EXPORT operation
     // (optional)
     void finalize(context& ctx, const shape& output, const std::vector<shape>& input);
     // (optional)
+    void finalize(context& ctx,
+                  const shape& output,
+                  const std::vector<shape>& input,
+                  const std::vector<module_ref>& mod_args);
+    // (optional)
     shape compute_shape(const std::vector<shape>& input) const;
     // (optional)
     shape compute_shape(const std::vector<shape>& inputs,
@@ -577,7 +638,11 @@ struct MIGRAPHX_EXPORT operation
     // (optional)
     value to_value() const;
     // (optional)
+    value to_value(const serialize_context& sctx) const;
+    // (optional)
     void from_value(const value& v);
+    // (optional)
+    void from_value(const value& v, const serialize_context& sctx);
     // (optional)
     value attributes() const;
     //
@@ -699,6 +764,29 @@ struct operation
                                                    const std::vector<shape>& input)
     {
         detail::finalize_op(private_detail_te_self, ctx, output, input);
+    }
+
+    template <class T>
+    static auto private_detail_te_default_finalize(char,
+                                                   T&& private_detail_te_self,
+                                                   context& ctx,
+                                                   const shape& output,
+                                                   const std::vector<shape>& input,
+                                                   const std::vector<module_ref>& mod_args)
+        -> decltype(private_detail_te_self.finalize(ctx, output, input, mod_args))
+    {
+        private_detail_te_self.finalize(ctx, output, input, mod_args);
+    }
+
+    template <class T>
+    static void private_detail_te_default_finalize(float,
+                                                   T&& private_detail_te_self,
+                                                   context& ctx,
+                                                   const shape& output,
+                                                   const std::vector<shape>& input,
+                                                   const std::vector<module_ref>& mod_args)
+    {
+        detail::finalize_op(private_detail_te_self, ctx, output, input, mod_args);
     }
 
     template <class T>
@@ -869,6 +957,23 @@ struct operation
     }
 
     template <class T>
+    static auto private_detail_te_default_to_value(char,
+                                                   T&& private_detail_te_self,
+                                                   const serialize_context& sctx)
+        -> decltype(private_detail_te_self.to_value(sctx))
+    {
+        return private_detail_te_self.to_value(sctx);
+    }
+
+    template <class T>
+    static value private_detail_te_default_to_value(float,
+                                                    T&& private_detail_te_self,
+                                                    const serialize_context& sctx)
+    {
+        return detail::to_value_op(private_detail_te_self, sctx);
+    }
+
+    template <class T>
     static auto
     private_detail_te_default_from_value(char, T&& private_detail_te_self, const value& v)
         -> decltype(private_detail_te_self.from_value(v))
@@ -881,6 +986,25 @@ struct operation
     private_detail_te_default_from_value(float, T&& private_detail_te_self, const value& v)
     {
         detail::from_value_op(private_detail_te_self, v);
+    }
+
+    template <class T>
+    static auto private_detail_te_default_from_value(char,
+                                                     T&& private_detail_te_self,
+                                                     const value& v,
+                                                     const serialize_context& sctx)
+        -> decltype(private_detail_te_self.from_value(v, sctx))
+    {
+        private_detail_te_self.from_value(v, sctx);
+    }
+
+    template <class T>
+    static void private_detail_te_default_from_value(float,
+                                                     T&& private_detail_te_self,
+                                                     const value& v,
+                                                     const serialize_context& sctx)
+    {
+        detail::from_value_op(private_detail_te_self, v, sctx);
     }
 
     template <class T>
@@ -934,6 +1058,12 @@ struct operation
                                                     std::declval<context&>(),
                                                     std::declval<const shape&>(),
                                                     std::declval<const std::vector<shape>&>()),
+                 private_detail_te_default_finalize(char(0),
+                                                    std::declval<PrivateDetailTypeErasedT>(),
+                                                    std::declval<context&>(),
+                                                    std::declval<const shape&>(),
+                                                    std::declval<const std::vector<shape>&>(),
+                                                    std::declval<const std::vector<module_ref>&>()),
                  private_detail_te_default_compute_shape(char(0),
                                                          std::declval<PrivateDetailTypeErasedT>(),
                                                          std::declval<const std::vector<shape>&>()),
@@ -975,9 +1105,16 @@ struct operation
                          module_ref&, const std::unordered_map<std::string, argument>&)>>()),
                  private_detail_te_default_to_value(char(0),
                                                     std::declval<PrivateDetailTypeErasedT>()),
+                 private_detail_te_default_to_value(char(0),
+                                                    std::declval<PrivateDetailTypeErasedT>(),
+                                                    std::declval<const serialize_context&>()),
                  private_detail_te_default_from_value(char(0),
                                                       std::declval<PrivateDetailTypeErasedT>(),
                                                       std::declval<const value&>()),
+                 private_detail_te_default_from_value(char(0),
+                                                      std::declval<PrivateDetailTypeErasedT>(),
+                                                      std::declval<const value&>(),
+                                                      std::declval<const serialize_context&>()),
                  private_detail_te_default_attributes(char(0),
                                                       std::declval<PrivateDetailTypeErasedT>()),
                  void());
@@ -1102,6 +1239,15 @@ struct operation
         (*this).private_detail_te_get_handle().finalize(ctx, output, input);
     }
 
+    void finalize(context& ctx,
+                  const shape& output,
+                  const std::vector<shape>& input,
+                  const std::vector<module_ref>& mod_args)
+    {
+        assert((*this).private_detail_te_handle_mem_var);
+        (*this).private_detail_te_get_handle().finalize(ctx, output, input, mod_args);
+    }
+
     shape compute_shape(const std::vector<shape>& input) const
     {
         assert((*this).private_detail_te_handle_mem_var);
@@ -1163,10 +1309,22 @@ struct operation
         return (*this).private_detail_te_get_handle().to_value();
     }
 
+    value to_value(const serialize_context& sctx) const
+    {
+        assert((*this).private_detail_te_handle_mem_var);
+        return (*this).private_detail_te_get_handle().to_value(sctx);
+    }
+
     void from_value(const value& v)
     {
         assert((*this).private_detail_te_handle_mem_var);
         (*this).private_detail_te_get_handle().from_value(v);
+    }
+
+    void from_value(const value& v, const serialize_context& sctx)
+    {
+        assert((*this).private_detail_te_handle_mem_var);
+        (*this).private_detail_te_get_handle().from_value(v, sctx);
     }
 
     value attributes() const
@@ -1210,6 +1368,10 @@ struct operation
         compile(context& ctx, const shape& output, const std::vector<shape>& input) = 0;
         virtual void
         finalize(context& ctx, const shape& output, const std::vector<shape>& input)       = 0;
+        virtual void finalize(context& ctx,
+                              const shape& output,
+                              const std::vector<shape>& input,
+                              const std::vector<module_ref>& mod_args)                     = 0;
         virtual shape compute_shape(const std::vector<shape>& input) const                 = 0;
         virtual shape compute_shape(const std::vector<shape>& inputs,
                                     const std::vector<module_ref>& mod_args) const         = 0;
@@ -1232,7 +1394,9 @@ struct operation
                 std::function<std::vector<argument>(
                     module_ref&, const std::unordered_map<std::string, argument>&)> run) const = 0;
         virtual value to_value() const                                                         = 0;
+        virtual value to_value(const serialize_context& sctx) const                            = 0;
         virtual void from_value(const value& v)                                                = 0;
+        virtual void from_value(const value& v, const serialize_context& sctx)                 = 0;
         virtual value attributes() const                                                       = 0;
         virtual std::ostream& operator_shift_left(std::ostream& os) const                      = 0;
         virtual bool operator==(const operation& y) const                                      = 0;
@@ -1311,6 +1475,16 @@ struct operation
                 char(0), private_detail_te_value, ctx, output, input);
         }
 
+        void finalize(context& ctx,
+                      const shape& output,
+                      const std::vector<shape>& input,
+                      const std::vector<module_ref>& mod_args) override
+        {
+
+            private_detail_te_default_finalize(
+                char(0), private_detail_te_value, ctx, output, input, mod_args);
+        }
+
         shape compute_shape(const std::vector<shape>& input) const override
         {
 
@@ -1380,10 +1554,22 @@ struct operation
             return private_detail_te_default_to_value(char(0), private_detail_te_value);
         }
 
+        value to_value(const serialize_context& sctx) const override
+        {
+
+            return private_detail_te_default_to_value(char(0), private_detail_te_value, sctx);
+        }
+
         void from_value(const value& v) override
         {
 
             private_detail_te_default_from_value(char(0), private_detail_te_value, v);
+        }
+
+        void from_value(const value& v, const serialize_context& sctx) override
+        {
+
+            private_detail_te_default_from_value(char(0), private_detail_te_value, v, sctx);
         }
 
         value attributes() const override
@@ -1404,6 +1590,8 @@ struct operation
             return private_detail_te_value == y;
         }
 
+        // A reference when type-erasing a std::reference_wrapper for reference semantics.
+        // NOLINTNEXTLINE(cppcoreguidelines-avoid-const-or-ref-data-members)
         PrivateDetailTypeErasedT private_detail_te_value;
     };
 
@@ -1561,6 +1749,10 @@ bool has_finalize(const T& x)
 
 MIGRAPHX_EXPORT void migraphx_to_value(value& v, const operation& op);
 MIGRAPHX_EXPORT void migraphx_from_value(const value& v, operation& op);
+MIGRAPHX_EXPORT void
+migraphx_to_value(value& v, const operation& op, const serialize_context& sctx);
+MIGRAPHX_EXPORT void
+migraphx_from_value(const value& v, operation& op, const serialize_context& sctx);
 
 #endif
 

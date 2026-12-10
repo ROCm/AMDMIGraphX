@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -27,6 +27,8 @@
 #include <migraphx/iterator_for.hpp>
 #include <migraphx/verify.hpp>
 #include <onnx_test.hpp>
+#include <algorithm>
+#include <iterator>
 
 TEST_CASE(group_query_attention_decode_local_test)
 {
@@ -80,11 +82,16 @@ TEST_CASE(group_query_attention_decode_local_test)
     std::vector<float> pres_val_vector;
     pres_val.visit([&](auto output) { pres_val_vector.assign(output.begin(), output.end()); });
 
-    std::vector<float> gold   = {1,        1,         1,        1,       1,        1,        1,
-                                 1,        1,         1,        1,       1,        1,        1,
-                                 1,        1,         2.80469,  7.04297, 2.4668,   8.39844,  0.737793,
-                                 -3.96094, -4.94531,  7.45703,  2.5332,  -4.35156, -5.60547, 2.41016,
-                                 -7.48438, -0.263916, -7.88672, 0.12793};
+    // output from onnxruntime CPU EP. Only this array is ORT-sourced: ORT zeroes the present
+    // cache rows it does not write whereas this implementation leaves the incoming
+    // past_key_values in place, so gold_k and gold_v below still pin our own behavior.
+    std::vector<float> gold   = {1,           1,          1,           1,           1,
+                                 1,           1,          1,           1,           1,
+                                 1,           1,          1,           1,           1,
+                                 1,           2.8046875,  7.04296875,  2.46679688,  8.40625,
+                                 0.737792969, -3.9609375, -4.94921875, 7.4609375,   2.53320312,
+                                 -4.35546875, -5.609375,  2.41015625,  -7.48828125, -0.263916016,
+                                 -7.88671875, 0.128051758};
     std::vector<float> gold_k = {
         1,        1,        1,        1,        1,         1,        1,        1,        1,
         1,        1,        1,        1,        1,         1,        1,        1,        1,
@@ -457,11 +464,16 @@ TEST_CASE(group_query_attention_decode_test)
     std::vector<float> pres_val_vector;
     pres_val.visit([&](auto output) { pres_val_vector.assign(output.begin(), output.end()); });
 
-    std::vector<float> gold   = {1,        1,         1,        1,       1,        1,        1,
-                                 1,        1,         1,        1,       1,        1,        1,
-                                 1,        1,         2.80469,  7.04297, 2.4668,   8.39844,  0.737793,
-                                 -3.96094, -4.94531,  7.45703,  2.5332,  -4.35156, -5.60547, 2.41016,
-                                 -7.48438, -0.263916, -7.88672, 0.12793};
+    // output from onnxruntime CPU EP. Only this array is ORT-sourced: ORT zeroes the present
+    // cache rows it does not write whereas this implementation leaves the incoming
+    // past_key_values in place, so gold_k and gold_v below still pin our own behavior.
+    std::vector<float> gold   = {1,           1,          1,           1,           1,
+                                 1,           1,          1,           1,           1,
+                                 1,           1,          1,           1,           1,
+                                 1,           2.8046875,  7.04296875,  2.46679688,  8.40625,
+                                 0.737792969, -3.9609375, -4.94921875, 7.4609375,   2.53320312,
+                                 -4.35546875, -5.609375,  2.41015625,  -7.48828125, -0.263916016,
+                                 -7.88671875, 0.128051758};
     std::vector<float> gold_k = {
         1,        1,        1,        1,        1,         1,        1,        1,        1,
         1,        1,        1,        1,        1,         1,        1,        1,        1,
@@ -658,39 +670,43 @@ TEST_CASE(group_query_attention_prefill_test)
     std::vector<float> pres_val_vector;
     pres_val.visit([&](auto output) { pres_val_vector.assign(output.begin(), output.end()); });
 
+    // fp16 output, pinning this implementation rather than GroupQueryAttention's specified
+    // behavior. The last two rows are the query positions past seqlens_k = 8, where a degenerate
+    // softmax denominator turns a 1-ULP input change into swings of up to 860 ULP, so expect them
+    // to move on any unrelated numeric change in the chain.
     std::vector<float> gold = {
-        -5.27734,  -8.74219,  -9.92188,  7.54297,    -7.33984,  2.73047,  -2.63477,  -9.71094,
-        5.64062,   -6.34766,  5.39062,   -0.0889893, -9.89844,  1.39355,  9.28125,   1.88281,
-        3.09375,   -4.55469,  -7.85547,  -8.69531,   -9.21875,  7.72656,  -5.00781,  -4.86328,
-        7.47266,   5.55859,   7.19922,   -2.01367,   3.63281,   -1.8291,  -7.31641,  -2.49805,
-        -5.27734,  -8.74219,  -9.92188,  7.54297,    -7.33984,  2.73047,  -2.63477,  -9.71094,
-        5.64062,   -6.34766,  5.39062,   -0.0889893, -9.89844,  1.39355,  9.28125,   1.88281,
-        4.24609,   6.50781,   -0.36084,  8.125,      3.66211,   8.73438,  -1.6543,   -9.41406,
-        -0.26709,  4.73438,   -7.57031,  6.92969,    5.19141,   7.09766,  0.733887,  -3.17578,
-        -5.27734,  -8.74219,  -9.92188,  7.54297,    -7.33984,  2.73047,  -2.63477,  -9.71094,
-        5.64062,   -6.34766,  5.39062,   -0.0889893, -9.89844,  1.39355,  9.28125,   1.88281,
-        3.09375,   -4.55469,  -7.85547,  -8.69531,   -9.21875,  7.72656,  -5.00781,  -4.86328,
-        7.47266,   5.55859,   7.19922,   -2.01367,   3.63281,   -1.8291,  -7.31641,  -2.49805,
-        -4.5,      -0.932617, 3.39844,   -7.63281,   -5.40625,  -5.71484, 1.62988,   -3.6875,
-        -5.69922,  -0.234985, -5,        7.41797,    -0.95752,  -8.77344, 0.35376,   -2.50781,
-        1.12598,   0.172974,  -8.19531,  -0.0739746, -2.24609,  6.70703,  -1.00586,  1.31152,
-        -2.73438,  -2.82031,  5.6875,    -9.5,       1.7373,    -6.84375, -3.88281,  -5.38672,
-        -9.97656,  -1.72852,  -0.695801, -6.9375,    -9.15625,  -8,       9.83594,   -9.82812,
-        -5.86328,  4.36719,   -7.26562,  8.78125,    6.35156,   -9.45312, 5.94922,   4.5,
-        4.24609,   6.50781,   -0.360596, 8.125,      3.66406,   8.73438,  -1.6543,   -9.41406,
-        -0.267578, 4.73438,   -7.57422,  6.92969,    5.19141,   7.09766,  0.734375,  -3.17578,
-        -9.97656,  -1.72852,  -0.695801, -6.9375,    -9.15625,  -8,       9.83594,   -9.82812,
-        -5.86328,  4.36719,   -7.26562,  8.78125,    6.35156,   -9.45312, 5.94922,   4.5,
-        -8.19531,  0.342529,  -4.73047,  -9.65625,   2.1582,    3.67578,  9.14062,   6.8125,
-        -0.891113, 1.65918,   -9.07031,  -6.33203,   -3.10352,  1.64941,  4.05078,   -6.29688,
-        5.5,       9.42188,   -5.66797,  -4.57812,   -9.64062,  5.79688,  -1.7041,   -3.07617,
-        -4.66797,  -3.44336,  2.33008,   -0.194946,  0.473877,  -9.22656, 2.58789,   8.46094,
-        6.95312,   -5.23047,  -0.549805, 5.53516,    -2.53516,  4.41406,  -7.74219,  -4.73828,
-        -3.51953,  -5.45703,  7.875,     -8.01562,   -4.01562,  -9.04688, 5.53125,   -8.61719,
-        5.5,       9.42188,   -5.66797,  -4.57812,   -9.64062,  5.79688,  -1.7041,   -3.07617,
-        -4.66797,  -3.44336,  2.33008,   -0.194946,  0.473877,  -9.22656, 2.58789,   8.46094,
-        -3.34375,  -1.7627,   -6.07422,  -9.24219,   -2.73242,  5.41406,  3.05859,   1.79297,
-        2.70312,   3.33398,   -2.07617,  -4.47266,   -0.207642, 0.153931, -0.834961, -4.66406};
+        -5.27734,  -8.74219,  -9.92188,  7.54297,    -7.33984,  2.73047,   -2.63477, -9.71094,
+        5.64062,   -6.34766,  5.39062,   -0.0889893, -9.89844,  1.39355,   9.28125,  1.88281,
+        3.09375,   -4.55469,  -7.85547,  -8.69531,   -9.21875,  7.72656,   -5.00781, -4.86328,
+        7.47266,   5.55859,   7.19922,   -2.01367,   3.63281,   -1.8291,   -7.31641, -2.49805,
+        -5.27734,  -8.74219,  -9.92188,  7.54297,    -7.33984,  2.73047,   -2.63477, -9.71094,
+        5.64062,   -6.34766,  5.39062,   -0.0889893, -9.89844,  1.39355,   9.28125,  1.88281,
+        4.24609,   6.50781,   -0.36084,  8.125,      3.66211,   8.73438,   -1.6543,  -9.41406,
+        -0.26709,  4.73438,   -7.57031,  6.92969,    5.19141,   7.09766,   0.733887, -3.17578,
+        -5.27734,  -8.74219,  -9.92188,  7.54297,    -7.33984,  2.73047,   -2.63477, -9.71094,
+        5.64062,   -6.34766,  5.39062,   -0.0889893, -9.89844,  1.39355,   9.28125,  1.88281,
+        3.09375,   -4.55469,  -7.85547,  -8.69531,   -9.21875,  7.72656,   -5.00781, -4.86328,
+        7.47266,   5.55859,   7.19922,   -2.01367,   3.63281,   -1.8291,   -7.31641, -2.49805,
+        -4.5,      -0.932617, 3.39844,   -7.63281,   -5.40625,  -5.71484,  1.62988,  -3.6875,
+        -5.69922,  -0.234985, -5,        7.41797,    -0.95752,  -8.77344,  0.35376,  -2.50781,
+        1.12598,   0.172974,  -8.19531,  -0.0739746, -2.24609,  6.70703,   -1.00586, 1.31152,
+        -2.73438,  -2.82031,  5.6875,    -9.5,       1.7373,    -6.84375,  -3.88281, -5.38672,
+        -9.97656,  -1.72852,  -0.695801, -6.9375,    -9.15625,  -8,        9.83594,  -9.82812,
+        -5.86328,  4.36719,   -7.26562,  8.78125,    6.35156,   -9.45312,  5.94922,  4.5,
+        4.24609,   6.50781,   -0.360596, 8.125,      3.66406,   8.73438,   -1.6543,  -9.41406,
+        -0.267578, 4.73438,   -7.57422,  6.92969,    5.19141,   7.09766,   0.734375, -3.17578,
+        -9.97656,  -1.72852,  -0.695801, -6.9375,    -9.15625,  -8,        9.83594,  -9.82812,
+        -5.86328,  4.36719,   -7.26562,  8.78125,    6.35156,   -9.45312,  5.94922,  4.5,
+        -8.19531,  0.342529,  -4.73047,  -9.65625,   2.1582,    3.67578,   9.14062,  6.8125,
+        -0.891113, 1.65918,   -9.07031,  -6.33203,   -3.10352,  1.64941,   4.05078,  -6.29688,
+        5.5,       9.42188,   -5.66797,  -4.57812,   -9.64062,  5.79688,   -1.7041,  -3.07617,
+        -4.66797,  -3.44336,  2.33008,   -0.194946,  0.473877,  -9.22656,  2.58789,  8.46094,
+        6.95312,   -5.23047,  -0.549805, 5.53516,    -2.53516,  4.41406,   -7.74219, -4.73828,
+        -3.51953,  -5.45703,  7.875,     -8.01562,   -4.01562,  -9.04688,  5.53125,  -8.61719,
+        5.5,       9.42188,   -5.66797,  -4.57812,   -9.64062,  5.79688,   -1.7041,  -3.07617,
+        -4.66797,  -3.44336,  2.33008,   -0.194946,  0.473877,  -9.22656,  2.58789,  8.46094,
+        -3.17188,  -1.83887,  -6.125,    -9.23438,   -2.91016,  5.48438,   2.84375,  1.61133,
+        2.83594,   3.39844,   -1.82324,  -4.41016,   -0.102661, 0.0997925, -1.01465, -4.60547};
     std::vector<float> gold_k = {
         7.26172,  -5.59766,  -1.66797, -9.42188, 2.16406,    -3.23242, 5.25781,  -6.56641,
         8.35938,  -1.27148,  16.5156,  -2.81055, 16.2969,    -6.88281, -9.64062, -5.35938,
@@ -780,4 +796,158 @@ TEST_CASE(group_query_attention_prefill_test)
                                                          migraphx::verify::expected{gold_k}));
     EXPECT(migraphx::verify::verify_range_with_tolerance(pres_val_vector,
                                                          migraphx::verify::expected{gold_v}));
+}
+
+TEST_CASE(group_query_attention_batched_seqlens_verify_test)
+{
+    auto static_program = read_onnx("group_query_attention_batched_seqlens_test.onnx");
+    static_program.compile(migraphx::make_target("ref"));
+
+    auto sequence = migraphx::sym::var("sequence", {1, 2});
+
+    migraphx::onnx_options options;
+    options.use_symbolic_shapes = true;
+    options.map_dyn_input_dims["qkv"] =
+        sym_dims({migraphx::sym::lit(2), sequence, migraphx::sym::lit(16)});
+
+    auto symbolic_program = read_onnx("group_query_attention_batched_seqlens_test.onnx", options);
+    symbolic_program.compile(migraphx::make_target("ref"));
+
+    migraphx::shape qkv_shape{migraphx::shape::half_type, {2, 1, 16}};
+    std::vector<float> qkv_data(qkv_shape.elements());
+    float qkv_value = -1.0f;
+    std::generate(qkv_data.begin(), qkv_data.end(), [&] {
+        qkv_value += 0.1f;
+        return qkv_value;
+    });
+    migraphx::literal qkv{qkv_shape, qkv_data};
+
+    migraphx::shape key_value_shape{migraphx::shape::float_type, {1}};
+    migraphx::literal key{key_value_shape, {0.0f}};
+    migraphx::literal value{key_value_shape, {0.0f}};
+
+    migraphx::shape cache_shape{migraphx::shape::half_type, {2, 2, 4, 2}};
+    std::vector<float> key_data(cache_shape.elements());
+    float key_value = -0.5f;
+    std::generate(key_data.begin(), key_data.end(), [&] {
+        key_value += 0.05f;
+        return key_value;
+    });
+    std::vector<float> value_data(cache_shape.elements());
+    float value_value = 0.25f;
+    std::generate(value_data.begin(), value_data.end(), [&] {
+        value_value += 0.1f;
+        return value_value;
+    });
+    migraphx::literal past_key_values_key{cache_shape, key_data};
+    migraphx::literal past_key_values_value{cache_shape, value_data};
+
+    auto evaluate = [&](migraphx::program& p, const std::vector<int>& sequence_lengths) {
+        migraphx::literal seqlens_k{migraphx::shape{migraphx::shape::int32_type, {2}},
+                                    sequence_lengths};
+        migraphx::parameter_map parameters;
+        parameters["qkv"]                   = qkv.get_argument();
+        parameters["key"]                   = key.get_argument();
+        parameters["value"]                 = value.get_argument();
+        parameters["past_key_values_key"]   = past_key_values_key.get_argument();
+        parameters["past_key_values_value"] = past_key_values_value.get_argument();
+        parameters["seqlens_k"]             = seqlens_k.get_argument();
+        std::vector<std::vector<float>> outputs;
+        auto results = p.eval(parameters);
+        std::transform(results.begin(),
+                       results.end(),
+                       std::back_inserter(outputs),
+                       [](const auto& result) { return result.template to_vector<float>(); });
+        return outputs;
+    };
+
+    auto mixed_outputs        = evaluate(symbolic_program, {1, 3});
+    auto low_outputs          = evaluate(symbolic_program, {1, 1});
+    auto high_outputs         = evaluate(symbolic_program, {3, 3});
+    auto static_mixed_outputs = evaluate(static_program, {1, 3});
+    const auto& mixed         = mixed_outputs.front();
+    const auto& low           = low_outputs.front();
+    const auto& high          = high_outputs.front();
+    const auto& static_mixed  = static_mixed_outputs.front();
+    auto batch                = [](const auto& values, std::size_t index) {
+        constexpr std::size_t batch_elements = 8;
+        auto first                           = values.begin() + index * batch_elements;
+        return std::vector<float>{first, first + batch_elements};
+    };
+
+    EXPECT(migraphx::verify::verify_range_with_tolerance(
+        batch(mixed, 0), migraphx::verify::expected{batch(low, 0)}));
+    EXPECT(migraphx::verify::verify_range_with_tolerance(
+        batch(mixed, 1), migraphx::verify::expected{batch(high, 1)}));
+    EXPECT(not migraphx::verify::verify_range_with_tolerance(
+        batch(mixed, 1), migraphx::verify::expected{batch(low, 1)}));
+    EXPECT(migraphx::verify::verify_range_with_tolerance(mixed,
+                                                         migraphx::verify::expected{static_mixed}));
+    EXPECT(mixed_outputs.size() == static_mixed_outputs.size());
+    for(std::size_t i = 1; i < mixed_outputs.size(); ++i)
+    {
+        EXPECT(migraphx::verify::verify_range_with_tolerance(
+            mixed_outputs[i], migraphx::verify::expected{static_mixed_outputs[i]}));
+    }
+}
+
+TEST_CASE(group_query_attention_right_padded_prompt_symbolic_test)
+{
+    auto static_program = read_onnx("group_query_attention_right_padded_prompt_test.onnx");
+    static_program.compile(migraphx::make_target("ref"));
+
+    auto sequence = migraphx::sym::var("sequence", {1, 8});
+
+    migraphx::onnx_options options;
+    options.use_symbolic_shapes = true;
+    options.map_dyn_input_dims["qkv"] =
+        sym_dims({migraphx::sym::lit(1), sequence, migraphx::sym::lit(24)});
+
+    auto symbolic_program =
+        read_onnx("group_query_attention_right_padded_prompt_test.onnx", options);
+    symbolic_program.compile(migraphx::make_target("ref"));
+
+    migraphx::shape qkv_shape{migraphx::shape::half_type, {1, 8, 24}};
+    std::vector<float> qkv_data(qkv_shape.elements());
+    std::generate(qkv_data.begin(), qkv_data.end(), [i = 0]() mutable {
+        return static_cast<float>(i++) / 10.0f - 4.0f;
+    });
+    migraphx::literal qkv{qkv_shape, qkv_data};
+
+    migraphx::shape cache_shape{migraphx::shape::half_type, {1, 1, 8, 8}};
+    std::vector<float> cache_data(cache_shape.elements(), 0.0f);
+    migraphx::literal past_key_values_key{cache_shape, cache_data};
+    migraphx::literal past_key_values_value{cache_shape, cache_data};
+
+    auto evaluate = [&](migraphx::program& p) {
+        migraphx::parameter_map parameters;
+        parameters["qkv"]                   = qkv.get_argument();
+        parameters["past_key_values_key"]   = past_key_values_key.get_argument();
+        parameters["past_key_values_value"] = past_key_values_value.get_argument();
+        return p.eval(parameters).front().to_vector<float>();
+    };
+    auto result_vector        = evaluate(symbolic_program);
+    auto static_result_vector = evaluate(static_program);
+
+    // Gold from the ONNX Runtime CPU EP for a first prompt of sequence length 8 with
+    // seqlens_k = 4: positions 0-4 are valid and 5-7 are right padding.
+    std::vector<float> gold = {
+        -2.400390625,  -2.30078125,   -2.19921875,   -2.099609375,  -2.0,        -1.900390625,
+        -1.80078125,   -1.69921875,   -2.400390625,  -2.30078125,   -2.19921875, -2.099609375,
+        -1.9990234375, -1.8994140625, -1.7998046875, -1.6982421875, 2.396484375, 2.498046875,
+        2.599609375,   2.697265625,   2.798828125,   2.896484375,   2.998046875, 3.099609375,
+        4.796875,      4.8984375,     5.0,           5.1015625,     5.203125,    5.296875,
+        5.3984375,     5.5,           7.203125,      7.296875,      7.3984375,   7.5,
+        7.6015625,     7.703125,      7.796875,      7.8984375,     7.203125,    7.296875,
+        7.3984375,     7.5,           7.6015625,     7.703125,      7.796875,    7.8984375,
+        7.203125,      7.296875,      7.3984375,     7.5,           7.6015625,   7.703125,
+        7.796875,      7.8984375,     7.203125,      7.296875,      7.3984375,   7.5,
+        7.6015625,     7.703125,      7.796875,      7.8984375};
+
+    EXPECT(migraphx::verify::verify_range_with_tolerance(result_vector,
+                                                         migraphx::verify::expected{gold}));
+    EXPECT(migraphx::verify::verify_range_with_tolerance(static_result_vector,
+                                                         migraphx::verify::expected{gold}));
+    EXPECT(migraphx::verify::verify_range_with_tolerance(
+        result_vector, migraphx::verify::expected{static_result_vector}));
 }

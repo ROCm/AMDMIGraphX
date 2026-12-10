@@ -27,6 +27,7 @@
 #include <migraphx/register_op.hpp>
 #include <migraphx/gpu/context.hpp>
 #include <migraphx/gpu/device/contiguous.hpp>
+#include <migraphx/gpu/device/fill.hpp>
 #include <migraphx/gpu/device/generate_random.hpp>
 #if MIGRAPHX_USE_MIOPEN
 #include <miopen/miopen.h>
@@ -42,6 +43,7 @@ namespace gpu {
 MIGRAPHX_REGISTER_OP(hip_allocate)
 MIGRAPHX_REGISTER_OP(hip_fill)
 MIGRAPHX_REGISTER_OP(hip_sync_stream)
+MIGRAPHX_REGISTER_OP(hip_load_scalar)
 MIGRAPHX_REGISTER_OP(hip_copy_to_gpu)
 MIGRAPHX_REGISTER_OP(hip_copy_from_gpu)
 MIGRAPHX_REGISTER_OP(hip_copy)
@@ -152,8 +154,10 @@ static std::vector<T> read_from_gpu(const void* x, std::size_t sz)
 std::shared_ptr<void> write_to_gpu(const void* x, std::size_t sz, bool host)
 {
     gpu_sync();
-    auto result = allocate_gpu(sz, host);
+    auto result = allocate_gpu(sz == 0 ? 1 : sz, host);
     assert(host or is_device_ptr(result.get()));
+    if(sz == 0)
+        return result;
     assert(not is_device_ptr(x));
     auto status = hipMemcpy(result.get(), x, sz, hipMemcpyHostToDevice);
     if(status != hipSuccess)
@@ -167,12 +171,23 @@ argument allocate_gpu(const shape& s, bool host)
     return {s, [p]() mutable { return reinterpret_cast<char*>(p.get()); }};
 }
 
+// Unregistering waits for pending gpu work that may still read the host buffer, so the
+// registration is declared last to be released before the buffer
+struct registered_host_buffer
+{
+    argument host;
+    std::shared_ptr<void> registration;
+};
+
 argument register_on_gpu(const argument& arg)
 {
-    auto arg_shared = arg.share();
-    auto p          = register_on_gpu(arg_shared.data(), arg_shared.get_shape().bytes());
-    auto s          = arg_shared.get_shape();
-    return {s, [p, a = std::move(arg_shared)]() mutable { return get_device_ptr(p.get()); }};
+    // An empty argument, such as a KV cache of length 0, has no host memory to register
+    if(arg.get_shape().bytes() == 0)
+        return arg;
+    auto r          = std::make_shared<registered_host_buffer>();
+    r->host         = arg.share();
+    r->registration = register_on_gpu(r->host.data(), r->host.get_shape().bytes());
+    return {r->host.get_shape(), [r] { return get_device_ptr(r->registration.get()); }};
 }
 
 argument to_gpu(const argument& arg, bool host)
@@ -209,6 +224,8 @@ argument from_gpu(const argument& arg)
     }
     else
     {
+        if(arg_shape.elements() == 0)
+            return argument{arg_shape};
         auto v = read_from_gpu<migraphx::byte>(arg.data(), arg.get_shape().bytes());
         // cppcheck-suppress returnDanglingLifetime
         result = {arg.get_shape(), [v]() mutable { return v.data(); }};
@@ -232,6 +249,18 @@ void gpu_sync()
 
 void gpu_sync(const context& ctx) { ctx.finish(); }
 
+void gpu_spin_sync(context& ctx)
+{
+    for(;;)
+    {
+        auto status = hipStreamQuery(ctx.get_stream().get());
+        if(status == hipSuccess)
+            return;
+        if(status != hipErrorNotReady)
+            MIGRAPHX_THROW("hip stream query failed: " + hip_error(status));
+    }
+}
+
 static void hip_async_memset(context& ctx, const argument& dst, int value)
 {
     std::size_t dst_size = dst.get_shape().bytes();
@@ -254,6 +283,9 @@ hip_async_copy(context& ctx, const argument& src, const argument& dst, hipMemcpy
 
 void gpu_copy(context& ctx, const argument& src, const argument& dst)
 {
+    // Launching the copy kernel on an empty argument fails
+    if(src.get_shape().elements() == 0)
+        return;
     // Workaround: Use contiguous as hip's memcpy is broken
     device::contiguous(ctx.get_stream().get(), dst, src);
     // hip_async_copy(ctx, src, dst, hipMemcpyDeviceToDevice);
@@ -273,6 +305,10 @@ void copy_to_gpu(context& ctx, const argument& src, const argument& dst)
 
 void copy_from_gpu(context& ctx, const argument& src, const argument& dst)
 {
+    if(src.get_shape().type() != shape::tuple_type and
+       dst.get_shape().type() != shape::tuple_type and src.get_shape().elements() == 0 and
+       dst.get_shape().elements() == 0)
+        return;
     if(src.get_shape() == dst.get_shape() and dst.get_shape().packed())
     {
         hip_async_copy(ctx, src, dst, hipMemcpyDeviceToHost);
@@ -292,9 +328,17 @@ void gpu_fill(context& ctx, const argument& dst, int value)
 {
     if(dst.get_sub_objects().empty())
     {
-        // TODO: Handle non-packed tensor when value is not 0
-        assert(dst.get_shape().packed() and value == 0);
-        hip_async_memset(ctx, dst, value);
+        if(dst.get_shape().packed())
+        {
+            // A packed tensor can be zeroed bytewise; memset with other values
+            // would fill bytes, not elements
+            assert(value == 0);
+            hip_async_memset(ctx, dst, value);
+        }
+        else
+        {
+            device::fill(ctx.get_stream().get(), dst, value);
+        }
     }
     else
     {

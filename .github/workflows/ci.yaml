@@ -9,8 +9,6 @@ on:
       - 'release/**'
 
 env:
-  DOCKER_USER: ${{secrets.DOCKERHUB_USERID}}
-  DOCKER_TOKEN: ${{secrets.DOCKERHUB_TOKEN}}
   DOCKER_IMAGE_UBUNTU: "rocm/migraphx-ci-ubuntu"
   DOCKER_IMAGE_SLES: "rocm/migraphx-ci-sles"
 
@@ -75,7 +73,13 @@ jobs:
     name: Build image
     runs-on: ROCM-Ubuntu
     needs: check_image
-    if: ${{ needs.check_image.outputs.imageexists != 'true' }}
+    if: >-
+      ${{ needs.check_image.outputs.imageexists != 'true'
+      && (github.event_name != 'pull_request'
+          || github.event.pull_request.head.repo.full_name == github.repository) }}
+    env:
+      DOCKER_USER: ${{ secrets.DOCKERHUB_USERID }}
+      DOCKER_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
 
@@ -97,7 +101,13 @@ jobs:
     name: Build SLES image
     runs-on: ROCM-Ubuntu
     needs: check_image
-    if: ${{ needs.check_image.outputs.imageexists_sles != 'true' }}
+    if: >-
+      ${{ needs.check_image.outputs.imageexists_sles != 'true'
+      && (github.event_name != 'pull_request'
+          || github.event.pull_request.head.repo.full_name == github.repository) }}
+    env:
+      DOCKER_USER: ${{ secrets.DOCKERHUB_USERID }}
+      DOCKER_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
     - name: Build and publish SLES
@@ -253,14 +263,19 @@ jobs:
         docker-images: true
 
     - name: Check formatting
-      shell: bash -c "docker run -i -v=$GITHUB_WORKSPACE:/data -w /data $DOCKER_IMAGE_UBUNTU:$DOCKER_TAG_UBUNTU bash < {0}"
+      # Expressions go through env (forwarded into the container with -e)
+      # rather than being expanded into the script.
+      env:
+        BASE_REF: ${{ github.event_name == 'pull_request' && github.base_ref || 'develop' }}
+        SAME_REPO_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork != true }}
+      shell: bash -c "docker run -i -e BASE_REF -e SAME_REPO_PR -v=$GITHUB_WORKSPACE:/data -w /data $DOCKER_IMAGE_UBUNTU:$DOCKER_TAG_UBUNTU bash < {0}"
       run: |
         set -e
         git config --global --add safe.directory /data
-        if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.fork }}" != "true" ]; then
-          python3 tools/format.py -i --exit-zero origin/${{ github.base_ref }}
+        if [ "$SAME_REPO_PR" = "true" ]; then
+          python3 tools/format.py -i --exit-zero "origin/$BASE_REF"
         else
-          python3 tools/format.py origin/${{ github.event_name == 'pull_request' && github.base_ref || 'develop' }}
+          python3 tools/format.py "origin/$BASE_REF"
         fi
 
     - name: Fix file ownership
@@ -282,7 +297,7 @@ jobs:
     env:
       DOCKER_TAG_SLES: ${{ needs.check_image.outputs.imagetag_sles }}
     
-    if: ${{ !cancelled() && (needs.build_SLES_image.result == 'success' || needs.build_SLES_image.result == 'skipped') }}      
+    if: ${{ !cancelled() && (needs.build_SLES_image.result == 'success' || (needs.build_SLES_image.result == 'skipped' && needs.check_image.outputs.imageexists_sles == 'true')) }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       with:
@@ -389,7 +404,9 @@ jobs:
       with:
         python-version: 3.12
     - name: Run License Check
-      run: python3 tools/check_stamped.py origin/${{ github.event_name == 'pull_request' && github.base_ref || 'develop' }}
+      env:
+        BASE_REF: ${{ github.event_name == 'pull_request' && github.base_ref || 'develop' }}
+      run: python3 tools/check_stamped.py "origin/$BASE_REF"
 
   linux:
 
@@ -447,7 +464,7 @@ jobs:
     - name: Cache dependencies
       # Ignore the failure of a step and avoid terminating the job.
       continue-on-error: true
-      uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0
+      uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0  # zizmor: ignore[cache-poisoning] dependency (cget) cache only; this job publishes nothing
       id: deps_cache
       with:
         # This path is specific to Ubuntu
@@ -508,7 +525,7 @@ jobs:
     - name: Upload code coverage
       if: "matrix.configuration == 'codecov'"
       env:
-        CODECOV_TOKEN: "f5d5a10b-3177-4c76-b25f-9b1c2f165e8b"
+        CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
       run: |
         sudo apt-get update
         sudo apt-get install -y lcov
@@ -567,7 +584,7 @@ jobs:
     - name: Cache dependencies
       # Ignore the failure of a step and avoid terminating the job.
       continue-on-error: true
-      uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0
+      uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0  # zizmor: ignore[cache-poisoning] dependency (cget) cache only; this job publishes nothing
       with:
         # This path is specific to Ubuntu
         path: ${{ github.workspace }}/cget
@@ -630,20 +647,6 @@ jobs:
         path: ${{ github.workspace }}/ccache
         key: ${{ matrix.os }}-${{ matrix.configuration }}-ccache-${{ github.ref }}
 
-      #- name: Upload code coverage
-      #  if: "matrix.configuration == 'codecov'"
-      #  env:
-      #    CODECOV_TOKEN: "8545af1c-f90b-4345-92a5-0d075503ca56"
-      #  run: |
-      #    sudo apt-get install -y lcov
-      #    cd build
-      #    lcov --directory . --capture --output-file $(pwd)/coverage.info
-      #    lcov --remove $(pwd)/coverage.info '/usr/*' --output-file $(pwd)/coverage.info
-      #    lcov --list $(pwd)/coverage.info
-      #    curl -Os https://uploader.codecov.io/latest/linux/codecov
-      #    chmod +x codecov
-      #    ./codecov -t ${CODECOV_TOKEN}
-      #    echo "Uploaded"
   misspell:
     name: misspell
     runs-on: ubuntu-24.04
@@ -654,7 +657,7 @@ jobs:
       - name: Check out code.
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - name: misspell
-        uses: reviewdog/action-misspell@d6429416b12b09b4e2768307d53bef58d172e962  # v1
+        uses: reviewdog/action-misspell@ba7ac4030fa6812f8c8b2d4e516af8bc99553c32 # v1.28
         with:
           locale: "US"
           reporter: github-pr-check

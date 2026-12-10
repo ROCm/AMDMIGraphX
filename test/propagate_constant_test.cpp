@@ -111,8 +111,8 @@ TEST_CASE(const_add_scalar)
     run_pass(m1);
 
     migraphx::module m2;
-    auto total =
-        m2.add_literal(migraphx::literal{{migraphx::shape::int32_type, {2, 2}}, {3, 3, 3, 3}});
+    auto total = m2.add_literal(
+        migraphx::literal{{migraphx::shape::int32_type, {2, 2}, {0, 0}}, {3, 3, 3, 3}});
     m2.add_instruction(non_const_pass_op{}, total);
     EXPECT(m1 == m2);
 }
@@ -387,7 +387,7 @@ TEST_CASE(skip_ops)
         auto scale = m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 2}}}),
                                         m1.add_literal(0.5f));
         auto zp    = m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 2}}}),
-                                     m1.add_literal(0));
+                                        m1.add_literal(0));
         auto q     = m1.add_instruction(migraphx::make_op("quantizelinear"), l, scale, zp);
         m1.add_instruction(migraphx::make_op("dequantizelinear"), q, scale, zp);
     }
@@ -554,8 +554,8 @@ TEST_CASE(pack_unpack_fp4)
     {
         using migraphx::shape;
         const std::vector<uint8_t> vec = {0x2, 0x4};
-        auto l                         = m2.add_literal(migraphx::literal(s2, vec.data()));
-        auto unpack                    = m2.add_instruction(migraphx::make_op("unpack_fp4"), l);
+        auto l      = m2.add_literal(migraphx::literal::from_raw_buffer(s2, vec.data()));
+        auto unpack = m2.add_instruction(migraphx::make_op("unpack_fp4"), l);
         m2.add_return({unpack});
     }
 
@@ -626,6 +626,25 @@ TEST_CASE(propagate_narrowing_convert)
     {
         auto lit = m2.add_literal(
             migraphx::literal{{migraphx::shape::bf16_type, {4}}, {1.0f, 2.0f, 3.0f, 4.0f}});
+        m2.add_instruction(non_const_pass_op{}, lit);
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
+TEST_CASE(propagate_widening_convert_of_scalar)
+{
+    migraphx::module m1;
+    {
+        auto lit  = m1.add_literal(migraphx::literal{{migraphx::shape::float_type, {1}}, {5.0f}});
+        auto conv = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::int64_type}}), lit);
+        m1.add_instruction(non_const_pass_op{}, conv);
+    }
+    run_pass(m1);
+    migraphx::module m2;
+    {
+        auto lit =
+            m2.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {int64_t{5}}});
         m2.add_instruction(non_const_pass_op{}, lit);
     }
     EXPECT(m1.sort() == m2.sort());

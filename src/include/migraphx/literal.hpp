@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2023 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -30,12 +30,20 @@
 #include <migraphx/tensor_view.hpp>
 #include <migraphx/raw_data.hpp>
 #include <migraphx/make_shared_array.hpp>
+#include <migraphx/errors.hpp>
 #include <migraphx/config.hpp>
 
+#include <algorithm>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
+
+struct external_data;
+struct external_data_source;
+struct mapped_file;
 
 /**
  * @brief Represents a raw literal
@@ -51,41 +59,73 @@ struct literal : raw_data<literal>
     explicit literal(shape::type_t shape_type) : m_shape(shape_type, {}) {}
 
     template <class U, class T = deduce<U>, shape::type_t ShapeType = shape::get_type<T>{}>
-    literal(U x) : buffer(make_shared_array<char>(sizeof(T))), m_shape(ShapeType)
+    literal(U x) : m_shape(ShapeType)
     {
         static_assert(std::is_trivially_copyable<T>{}, "Literals can only be trivial types");
-        *(reinterpret_cast<T*>(buffer.get())) = x;
+        auto b                           = make_shared_array<char>(sizeof(T));
+        *(reinterpret_cast<T*>(b.get())) = x;
+        buffer                           = std::move(b);
     }
 
     template <class T>
-    literal(const shape& s, const std::vector<T>& x)
-        : buffer(make_shared_array<char>(s.bytes())), m_shape(s)
+    literal(const shape& s, const std::vector<T>& x) : m_shape(s)
     {
         static_assert(std::is_trivially_copyable<T>{}, "Literals can only be trivial types");
         fill(x.begin(), x.end());
     }
 
     template <class T>
-    literal(const shape& s, const std::initializer_list<T>& x)
-        : buffer(make_shared_array<char>(s.bytes())), m_shape(s)
+    literal(const shape& s, const std::initializer_list<T>& x) : m_shape(s)
     {
         static_assert(std::is_trivially_copyable<T>{}, "Literals can only be trivial types");
         fill(x.begin(), x.end());
     }
 
     template <class Iterator>
-    literal(const shape& s, Iterator start, Iterator end)
-        : buffer(make_shared_array<char>(s.bytes())), m_shape(s)
+    literal(const shape& s, Iterator start, Iterator end) : m_shape(s)
     {
         fill(start, end);
     }
 
-    // Directly copies buffer of x
+    // x holds s.bytes(): raw storage in the layout described by s's strides
     template <class T, MIGRAPHX_REQUIRES(sizeof(T) == 1)>
-    literal(const shape& s, T* x) : buffer(make_shared_array<char>(s.bytes())), m_shape(s)
+    static literal from_raw_buffer(const shape& s, T* x)
     {
-        std::copy(x, x + s.bytes(), buffer.get());
+        literal result;
+        result.m_shape = s;
+        result.buffer  = make_shared_array<char>(x, x + s.bytes());
+        return result;
     }
+
+    // x holds nbytes: the elements of s in row-major order of s.lens(), regardless of s's strides
+    template <class T, MIGRAPHX_REQUIRES(sizeof(T) == 1)>
+    static literal from_standard_buffer(const shape& s, T* x, std::size_t nbytes)
+    {
+        if(nbytes != s.elements() * s.type_size())
+            MIGRAPHX_THROW("literal: buffer size " + std::to_string(nbytes) +
+                           " does not hold shape elements " + std::to_string(s.elements()) +
+                           " of type size " + std::to_string(s.type_size()));
+        literal result;
+        result.m_shape = s;
+        if(s.standard())
+        {
+            result.buffer = make_shared_array<char>(x, x + nbytes);
+            return result;
+        }
+        // x may not be aligned for the element type, so copy it into typed storage first
+        s.visit_type([&](auto as) {
+            std::vector<typename decltype(as)::type> values(s.elements());
+            std::copy(x, x + nbytes, reinterpret_cast<char*>(values.data()));
+            result.fill(values.begin(), values.end());
+        });
+        return result;
+    }
+
+    /// The literal whose data is ext.size bytes at ext.offset of file, in the layout described by
+    /// s's strides. The data aliases the mapping when the offset is aligned for the element type,
+    /// otherwise it is copied; either way the literal keeps the reference and the mapping.
+    MIGRAPHX_EXPORT static literal
+    from_mapped_file(const shape& s, std::shared_ptr<mapped_file> file, external_data ext);
 
     /// Whether data is available
     bool empty() const { return this->buffer == nullptr; }
@@ -94,6 +134,15 @@ struct literal : raw_data<literal>
     const char* data() const { return this->buffer.get(); }
 
     const shape& get_shape() const { return this->m_shape; }
+
+    /// Whether the data was read from an external file
+    bool is_external() const { return this->m_source != nullptr; }
+
+    /// Where the data is stored outside the program file, or nullptr when it is inline
+    MIGRAPHX_EXPORT const external_data* get_external_data() const;
+
+    /// The mapping the external data was read from, or nullptr when it is inline
+    MIGRAPHX_EXPORT std::shared_ptr<mapped_file> get_mapped_file() const;
 
     std::vector<literal> get_sub_objects() const { return {}; }
 
@@ -104,19 +153,30 @@ struct literal : raw_data<literal>
         return {m_shape, [b]() { return b.get(); }};
     }
 
-    private:
-    std::shared_ptr<char> buffer;
-    shape m_shape;
+    /// An argument aliasing the data without copying it. The data may be a read-only mapping, so
+    /// the argument must only be read.
+    MIGRAPHX_EXPORT argument share_argument() const;
 
-    // Keeps the same data ordering as the given container
+    private:
+    std::shared_ptr<const char> buffer;
+    shape m_shape;
+    std::shared_ptr<const external_data_source> m_source = nullptr;
+
+    // Keeps the same data ordering as the given container. Fewer values than the shape's
+    // elements fills only the leading elements; the rest remain zero.
     template <class Iterator>
     void fill(Iterator start, Iterator end)
     {
-        assert(std::distance(start, end) == m_shape.elements());
+        if(m_shape.elements() < std::distance(start, end))
+            MIGRAPHX_THROW("literal: number of values " +
+                           std::to_string(std::distance(start, end)) + " exceeds shape elements " +
+                           std::to_string(m_shape.elements()));
+        auto b = make_shared_array<char>(m_shape.bytes());
         m_shape.visit_type([&](auto as) {
-            auto output = make_view(m_shape, as.from(buffer.get()));
+            auto output = make_view(m_shape, as.from(b.get()));
             std::copy(start, end, output.begin());
         });
+        buffer = std::move(b);
     }
 };
 
@@ -149,6 +209,8 @@ literal transform(literal l1, literal l2, F f)
 
 MIGRAPHX_EXPORT void migraphx_to_value(value& v, const literal& l);
 MIGRAPHX_EXPORT void migraphx_from_value(const value& v, literal& l);
+MIGRAPHX_EXPORT void migraphx_to_value(value& v, const literal& l, const serialize_context& sctx);
+MIGRAPHX_EXPORT void migraphx_from_value(const value& v, literal& l, const serialize_context& sctx);
 
 } // namespace MIGRAPHX_INLINE_NS
 } // namespace migraphx

@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2023 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -23,9 +23,17 @@
  */
 
 #include <migraphx/literal.hpp>
+#include <migraphx/external_data.hpp>
+#include <migraphx/file_buffer.hpp>
+#include <migraphx/mapped_file.hpp>
 #include <migraphx/serialize.hpp>
+#include <migraphx/tmp_dir.hpp>
+#include <algorithm>
+#include <cstdint>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 #include "test.hpp"
 
 TEST_CASE(literal_test)
@@ -66,6 +74,106 @@ TEST_CASE(literal_nstd_shape_vector)
     std::vector<float> results_vector(12);
     l0.visit([&](auto output) { results_vector.assign(output.begin(), output.end()); });
     EXPECT(results_vector == data);
+}
+
+TEST_CASE(literal_standard_buffer_size)
+{
+    migraphx::shape s{migraphx::shape::int32_type, {2}};
+    std::vector<int32_t> data = {7, 9};
+    const auto* buf           = reinterpret_cast<const char*>(data.data());
+
+    auto l = migraphx::literal::from_standard_buffer(s, buf, s.bytes());
+    EXPECT(l.to_vector<int32_t>() == data);
+
+    EXPECT(test::throws<migraphx::exception>(
+        [&] { migraphx::literal::from_standard_buffer(s, buf, s.bytes() - 1); }));
+    EXPECT(test::throws<migraphx::exception>(
+        [&] { migraphx::literal::from_standard_buffer(s, buf, s.bytes() + 1); }));
+    EXPECT(test::throws<migraphx::exception>(
+        [&] { migraphx::literal::from_standard_buffer(s, buf, 0); }));
+}
+
+TEST_CASE(literal_standard_buffer_transposed)
+{
+    migraphx::shape s{migraphx::shape::int32_type, {2, 3}, {1, 2}};
+    std::vector<int32_t> data = {0, 1, 2, 3, 4, 5};
+    const auto* buf           = reinterpret_cast<const char*>(data.data());
+
+    auto l = migraphx::literal::from_standard_buffer(s, buf, s.elements() * s.type_size());
+    EXPECT(l.get_shape() == s);
+    EXPECT(l.to_vector<int32_t>() == data);
+
+    const auto* stored = reinterpret_cast<const int32_t*>(l.data());
+    EXPECT(std::vector<int32_t>(stored, stored + 6) == std::vector<int32_t>{0, 3, 1, 4, 2, 5});
+}
+
+TEST_CASE(literal_standard_buffer_unaligned)
+{
+    std::vector<float> data = {0, 1, 2, 3, 4, 5};
+    migraphx::literal src{migraphx::shape{migraphx::shape::float_type, {6}}, data};
+    auto nbytes = src.get_shape().bytes();
+    std::vector<char> storage(nbytes + 1);
+    std::copy(src.data(), src.data() + nbytes, storage.begin() + 1);
+    const char* buf = storage.data() + 1;
+
+    migraphx::shape standard{migraphx::shape::float_type, {2, 3}};
+    auto l1 = migraphx::literal::from_standard_buffer(standard, buf, nbytes);
+    EXPECT(l1.to_vector<float>() == data);
+
+    migraphx::shape transposed{migraphx::shape::float_type, {2, 3}, {1, 2}};
+    auto l2 = migraphx::literal::from_standard_buffer(transposed, buf, nbytes);
+    EXPECT(l2.to_vector<float>() == data);
+}
+
+TEST_CASE(literal_standard_buffer_broadcast)
+{
+    migraphx::shape s{migraphx::shape::int32_type, {3}, {0}};
+    std::vector<int32_t> data = {5, 5, 5};
+    const auto* buf           = reinterpret_cast<const char*>(data.data());
+
+    EXPECT(test::throws<migraphx::exception>(
+        [&] { migraphx::literal::from_standard_buffer(s, buf, s.bytes()); }));
+    auto l = migraphx::literal::from_standard_buffer(s, buf, s.elements() * s.type_size());
+    EXPECT(l.get_shape() == s);
+    EXPECT(l.to_vector<int32_t>() == data);
+}
+
+TEST_CASE(literal_raw_buffer_transposed)
+{
+    migraphx::shape s{migraphx::shape::int32_type, {2, 3}, {1, 2}};
+    migraphx::literal src{migraphx::shape{migraphx::shape::int32_type, {6}},
+                          std::vector<int32_t>{0, 3, 1, 4, 2, 5}};
+
+    auto l = migraphx::literal::from_raw_buffer(s, src.data());
+    EXPECT(l.get_shape() == s);
+    EXPECT(l.to_vector<int32_t>() == std::vector<int32_t>{0, 1, 2, 3, 4, 5});
+    EXPECT(std::equal(l.data(), l.data() + s.bytes(), src.data()));
+}
+
+TEST_CASE(literal_raw_buffer_broadcast)
+{
+    migraphx::shape s{migraphx::shape::int32_type, {3}, {0}};
+    migraphx::literal src{migraphx::shape{migraphx::shape::int32_type, {1}}, {7}};
+
+    auto l = migraphx::literal::from_raw_buffer(s, src.data());
+    EXPECT(l.get_shape() == s);
+    EXPECT(l.to_vector<int32_t>() == std::vector<int32_t>{7, 7, 7});
+}
+
+TEST_CASE(literal_vector_too_many_values)
+{
+    migraphx::shape s{migraphx::shape::float_type, {4}};
+    EXPECT(test::throws<migraphx::exception>(
+        [&] { migraphx::literal{s, std::vector<float>{1, 2, 3, 4, 5}}; }));
+    EXPECT(test::throws<migraphx::exception>(
+        [&] { migraphx::literal{s, {1.0f, 2.0f, 3.0f, 4.0f, 5.0f}}; }));
+}
+
+TEST_CASE(literal_vector_partial_fill)
+{
+    migraphx::shape s{migraphx::shape::float_type, {4}};
+    migraphx::literal l{s, std::vector<float>{1, 2}};
+    EXPECT(l.to_vector<float>() == std::vector<float>{1, 2, 0, 0});
 }
 
 TEST_CASE(literal_os1)
@@ -177,10 +285,150 @@ TEST_CASE(value_literal)
     EXPECT(l4 == l2);
 }
 
+TEST_CASE(value_literal_data_size_mismatch)
+{
+    migraphx::shape s{migraphx::shape::float_type, {1024, 1024}};
+    std::vector<char> data(4);
+    migraphx::value v = {{"shape", migraphx::to_value(s)}, {"data", migraphx::value::binary{data}}};
+    EXPECT(test::throws<migraphx::exception>([&] { migraphx::from_value<migraphx::literal>(v); }));
+}
+
+TEST_CASE(value_literal_transposed)
+{
+    migraphx::shape s{migraphx::shape::int32_type, {2, 3}, {1, 2}};
+    migraphx::literal l1{s, std::vector<int32_t>{0, 1, 2, 3, 4, 5}};
+    auto l2 = migraphx::from_value<migraphx::literal>(migraphx::to_value(l1));
+    EXPECT(l2.get_shape() == s);
+    EXPECT(l2 == l1);
+    EXPECT(l2.to_vector<int32_t>() == std::vector<int32_t>{0, 1, 2, 3, 4, 5});
+}
+
+TEST_CASE(value_literal_broadcast)
+{
+    migraphx::shape s{migraphx::shape::int32_type, {3}, {0}};
+    migraphx::literal l1{s, std::vector<int32_t>{5, 5, 5}};
+    auto l2 = migraphx::from_value<migraphx::literal>(migraphx::to_value(l1));
+    EXPECT(l2.get_shape() == s);
+    EXPECT(l2.to_vector<int32_t>() == std::vector<int32_t>{5, 5, 5});
+}
+
 TEST_CASE(literal_to_string_float_precision)
 {
     migraphx::literal x{126.99993142003703f};
     EXPECT(x.to_string() != "127");
+}
+
+TEST_CASE(literal_from_mapped_file)
+{
+    migraphx::tmp_dir td{"literal"};
+    auto p = td.path / "weights.data";
+    std::vector<int32_t> values{1, 2, 3, 4, 5, 6, 7, 8};
+    const auto* bytes  = reinterpret_cast<const char*>(values.data());
+    std::size_t nbytes = values.size() * sizeof(int32_t);
+    // values at offset 4, aligned for int32, and again at the unaligned offset 37
+    std::vector<char> content(4, 0);
+    content.insert(content.end(), bytes, bytes + nbytes);
+    content.push_back(0);
+    content.insert(content.end(), bytes, bytes + nbytes);
+    migraphx::write_buffer(p, content);
+
+    auto file = std::make_shared<migraphx::mapped_file>(p);
+    migraphx::shape s{migraphx::shape::int32_type, {8}};
+    {
+        auto l = migraphx::literal::from_mapped_file(s, file, {p.string(), 4, s.bytes(), ""});
+        EXPECT(l.data() == file->data() + 4);
+        EXPECT(l.to_vector<int32_t>() == values);
+        EXPECT(l.is_external());
+        EXPECT(l.get_external_data()->offset == 4);
+        EXPECT(l.get_mapped_file() == file);
+
+        migraphx::literal copy = l; // NOLINT
+        EXPECT(copy.is_external());
+        EXPECT(copy.data() == l.data());
+    }
+    {
+        auto l = migraphx::literal::from_mapped_file(s, file, {p.string(), 37, s.bytes(), ""});
+        EXPECT(l.data() != file->data() + 37);
+        EXPECT(l.to_vector<int32_t>() == values);
+        EXPECT(l.is_external());
+        EXPECT(l.get_external_data()->offset == 37);
+        EXPECT(l.get_mapped_file() == file);
+    }
+}
+
+TEST_CASE(literal_from_mapped_file_invalid)
+{
+    migraphx::tmp_dir td{"literal"};
+    auto p = td.path / "weights.data";
+    migraphx::write_buffer(p, std::vector<char>(16, 1));
+    auto file = std::make_shared<migraphx::mapped_file>(p);
+    migraphx::shape s{migraphx::shape::int32_type, {2}};
+    EXPECT(test::throws(
+        [&] { migraphx::literal::from_mapped_file(s, nullptr, {p.string(), 0, s.bytes(), ""}); }));
+    EXPECT(test::throws(
+        [&] { migraphx::literal::from_mapped_file(s, file, {p.string(), 0, 4, ""}); }));
+    EXPECT(test::throws(
+        [&] { migraphx::literal::from_mapped_file(s, file, {p.string(), 12, s.bytes(), ""}); }));
+}
+
+TEST_CASE(literal_from_mapped_file_rejects_tuple_and_dynamic)
+{
+    migraphx::tmp_dir td{"literal"};
+    auto p = td.path / "weights.data";
+    migraphx::write_buffer(p, std::vector<char>(16, 1));
+    auto file = std::make_shared<migraphx::mapped_file>(p);
+    migraphx::shape tuple{std::vector<migraphx::shape>{{migraphx::shape::int32_type, {2}}}};
+    EXPECT(tuple.type() == migraphx::shape::tuple_type);
+    EXPECT(test::throws(
+        [&] { migraphx::literal::from_mapped_file(tuple, file, {p.string(), 0, 8, ""}); }));
+    migraphx::shape dynamic{migraphx::shape::int32_type,
+                            {migraphx::shape::dynamic_dimension{1, 4}}};
+    EXPECT(test::throws(
+        [&] { migraphx::literal::from_mapped_file(dynamic, file, {p.string(), 0, 8, ""}); }));
+}
+
+TEST_CASE(literal_share_argument_aliases_data)
+{
+    migraphx::shape s{migraphx::shape::float_type, {3}};
+    migraphx::literal l{s, {1.0f, 2.0f, 3.0f}};
+    auto shared = l.share_argument();
+    EXPECT(shared.get_shape() == s);
+    EXPECT(shared.data() == l.data());
+    auto copied = l.get_argument();
+    EXPECT(copied.data() != l.data());
+    EXPECT(shared == copied);
+}
+
+TEST_CASE(literal_share_argument_mapped_file)
+{
+    migraphx::tmp_dir td{"literal"};
+    auto p = td.path / "weights.data";
+    std::vector<float> values{1.5f, 2.5f};
+    migraphx::shape s{migraphx::shape::float_type, {2}};
+    migraphx::write_buffer(p, migraphx::literal{s, values}.data(), s.bytes());
+    auto file   = std::make_shared<migraphx::mapped_file>(p);
+    auto shared = migraphx::literal::from_mapped_file(s, file, {p.string(), 0, s.bytes(), ""})
+                      .share_argument();
+    EXPECT(shared.data() == file->data());
+    EXPECT(shared.to_vector<float>() == values);
+}
+
+TEST_CASE(literal_from_mapped_file_serializes_inline)
+{
+    migraphx::tmp_dir td{"literal"};
+    auto p = td.path / "weights.data";
+    std::vector<float> values{1.5f, 2.5f};
+    migraphx::shape s{migraphx::shape::float_type, {2}};
+    migraphx::write_buffer(p, migraphx::literal{s, values}.data(), s.bytes());
+    auto file = std::make_shared<migraphx::mapped_file>(p);
+    auto l    = migraphx::literal::from_mapped_file(s, file, {p.string(), 0, s.bytes(), ""});
+
+    auto v = migraphx::to_value(l);
+    EXPECT(v.contains("data"));
+    EXPECT(not v.contains("external"));
+    auto l2 = migraphx::from_value<migraphx::literal>(v);
+    EXPECT(l2 == l);
+    EXPECT(not l2.is_external());
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

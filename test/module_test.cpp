@@ -376,6 +376,31 @@ TEST_CASE(parameter_name_order)
     EXPECT(param_names == names1);
 }
 
+TEST_CASE(get_parameters_order)
+{
+    migraphx::shape s{migraphx::shape::int32_type, {1}};
+    migraphx::module m;
+    auto x1 = m.add_parameter("x1", s);
+    auto x2 = m.add_parameter("x2", s);
+    auto x3 = m.insert_parameter(m.end(), "x3", s);
+    EXPECT(m.get_parameters() == std::vector<migraphx::instruction_ref>{x1, x2, x3});
+}
+
+TEST_CASE(parameter_added_after_copy_with_gaps)
+{
+    migraphx::shape s{migraphx::shape::int32_type, {1}};
+    migraphx::module m;
+    auto x = m.add_parameter("x", s);
+    auto y = m.add_parameter("y", s);
+    m.add_parameter("z", s);
+    m.remove_instruction(x);
+    m.remove_instruction(y);
+
+    auto m2 = m;
+    m2.add_parameter("w", s);
+    EXPECT(m2.get_parameter_names() == std::vector<std::string>{"z", "w"});
+}
+
 struct map_ins
 {
     using type = std::unordered_map<migraphx::instruction_ref, migraphx::instruction_ref>;

@@ -394,7 +394,8 @@ std::vector<std::vector<char>> compile_hip_src(const std::vector<src_file>& srcs
                 std::vector<std::vector<char>> code_objs;
                 code_objs.emplace_back(code_obj.begin(), code_obj.end());
                 return code_objs;
-            }catch(const std::exception& e)
+            }
+            catch(const std::exception& e)
             {
                 driver_failed = true;
                 if(!quiet)

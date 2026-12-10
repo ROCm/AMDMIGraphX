@@ -18918,6 +18918,43 @@ def slice_gather_end_test():
 
 
 @onnx_test()
+def slice_gather_end_loop_test():
+    # counts is in the outer scope and the Loop body reads the end from it with the iteration number
+    body = helper.make_graph([
+        helper.make_node('Identity', ['keep_going_inp'], ['keep_going']),
+        helper.make_node('Gather', ['counts', 'iteration_num'], ['count'],
+                         axis=0),
+        helper.make_node('Unsqueeze', ['count', 'axes'], ['ends']),
+        helper.make_node('Slice', ['data', 'starts', 'ends', 'axes'],
+                         ['rows']),
+    ], 'body', [
+        helper.make_tensor_value_info('iteration_num', TensorProto.INT64, []),
+        helper.make_tensor_value_info('keep_going_inp', TensorProto.BOOL, []),
+    ], [
+        helper.make_tensor_value_info('keep_going', TensorProto.BOOL, []),
+        helper.make_tensor_value_info('rows', TensorProto.FLOAT, [5, 4]),
+    ])
+
+    node = helper.make_node('Loop', ['max_trip_count', 'keep_going_cond'],
+                            ['y'],
+                            body=body)
+
+    data = helper.make_tensor_value_info('data', TensorProto.FLOAT, [8, 4])
+    out = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 5, 4])
+
+    max_trip_count = helper.make_tensor('max_trip_count', TensorProto.INT64,
+                                        [], [2])
+    keep_going_cond = helper.make_tensor('keep_going_cond', TensorProto.BOOL,
+                                         [], [True])
+    counts = helper.make_tensor('counts', TensorProto.INT64, [2], [5, 5])
+    starts = helper.make_tensor('starts', TensorProto.INT64, [1], [0])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
+
+    return ([node], [data], [out],
+            [max_trip_count, keep_going_cond, counts, starts, axes])
+
+
+@onnx_test()
 def slice_test():
     x = helper.make_tensor_value_info('0', TensorProto.FLOAT, [3, 2])
     y = helper.make_tensor_value_info('1', TensorProto.FLOAT, [1, 2])

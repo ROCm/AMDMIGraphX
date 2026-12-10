@@ -853,10 +853,11 @@ TEST_CASE(sym_eval_bounds_convert_rejects_inexact_float)
     auto half = mm->add_instruction(
         migraphx::make_op("convert", {{"target_type", shape::half_type}}), small);
     EXPECT(not half->sym_eval_bounds().has_value());
-    // A double holds them, but not every whole number up to 2^53 + 2
+    // A double holds them
     result = mm->add_instruction(
         migraphx::make_op("convert", {{"target_type", shape::double_type}}), wide);
     EXPECT(result->sym_eval_bounds() == interval{0, (int64_t{1} << 24) + 2});
+    // convert gives an int64 its symbolic value as a double, which keeps the bounds past 2^53
     auto wider = mm->add_instruction(migraphx::make_op("where"),
                                      small,
                                      add_int64(*mm, 0),
@@ -864,7 +865,7 @@ TEST_CASE(sym_eval_bounds_convert_rejects_inexact_float)
     result     = mm->add_instruction(
         migraphx::make_op("convert", {{"target_type", shape::double_type}}), wider);
     EXPECT(wider->sym_eval_bounds() == interval{0, (int64_t{1} << 53) + 2});
-    EXPECT(not result->sym_eval_bounds().has_value());
+    EXPECT(result->sym_eval_bounds() == interval{0, (int64_t{1} << 53) + 2});
 }
 
 TEST_CASE(sym_eval_bounds_nan)

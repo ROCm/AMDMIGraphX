@@ -759,7 +759,7 @@ make_spatial_tiler(index idx, TileLens, OutputShape, Padding = {}, Stride = {}, 
         else
             return block_multi[d] * tiler_type::output_lens()[d];
     });
-    constexpr index_int lanes  = tiler_type::lane_lens().product();
+    constexpr index_int lanes = tiler_type::lane_lens().product();
     MIGRAPHX_ASSERT(idx.nlocal() == lanes * LaneCopies);
     auto lane_index = idx.local;
     if constexpr(LaneCopies > 1)

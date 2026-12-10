@@ -141,6 +141,25 @@ TEST_CASE(program_with_module)
     EXPECT(p1.sort() == p2.sort());
 }
 
+TEST_CASE(parameter_order_roundtrip)
+{
+    migraphx::program p1;
+    auto* mm = p1.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {2}};
+    auto x   = mm->add_parameter("x", s);
+    auto y   = mm->add_parameter("y", s);
+    auto z   = mm->add_parameter("z", s);
+    auto add = mm->add_instruction(migraphx::make_op("add"), x, y);
+    auto sub = mm->add_instruction(migraphx::make_op("sub"), add, z);
+    mm->add_return({sub});
+
+    migraphx::file_options options;
+    options.format           = "msgpack";
+    std::vector<char> buffer = migraphx::save_buffer(p1, options);
+    migraphx::program p2     = migraphx::load_buffer(buffer, options);
+    EXPECT(p2.get_parameter_names() == p1.get_parameter_names());
+}
+
 TEST_CASE(symbolic_shape_msgpack_roundtrip)
 {
     using migraphx::shape;

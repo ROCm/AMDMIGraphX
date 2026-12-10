@@ -46,7 +46,8 @@ struct compile_options
     bool exhaustive_tune = false;
     /**
      * Keep what the target needs to recompile the program's kernels, so program::recompile can
-     * recompile them for the same or another device without the original model.
+     * recompile them for the same or another device without the original model. The GPU target
+     * refuses a program that would use an external library, which recompile cannot regenerate.
      */
     bool recompilable = false;
 

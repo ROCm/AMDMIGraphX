@@ -1779,6 +1779,16 @@ struct find_concat_op
                       });
            }))
             return {start, last};
+        // apply() moves the other users of a multi-use input after the concat, so none of them
+        // can feed the concat.
+        if(std::any_of(start, last, [&](instruction_ref orig) {
+               return orig->outputs().size() > 1 and
+                      std::any_of(
+                          orig->outputs().begin(), orig->outputs().end(), [&](instruction_ref out) {
+                              return out != ins and reaches(out, ins);
+                          });
+           }))
+            return {start, last};
         auto op = x->get_operator();
         if(not is_valid_op(op))
             return {start, last};

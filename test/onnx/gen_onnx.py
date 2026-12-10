@@ -1690,6 +1690,58 @@ def constant_test():
     return ([node], [], [y])
 
 
+# int32_data holds fp8 bit patterns; make_tensor would encode values instead
+@onnx_test()
+def constant_fp8e4m3fn_int32_data_test():
+    y = helper.make_tensor_value_info('0', TensorProto.FLOAT8E4M3FN, [3])
+
+    node = onnx.helper.make_node(
+        'Constant',
+        inputs=[],
+        outputs=['0'],
+        value=TensorProto(name='const_tensor',
+                          data_type=TensorProto.FLOAT8E4M3FN,
+                          dims=[3],
+                          int32_data=[0x38, 0xB8, 0x01]),
+    )
+
+    return ([node], [], [y])
+
+
+@onnx_test()
+def constant_fp8e5m2_int32_data_test():
+    y = helper.make_tensor_value_info('0', TensorProto.FLOAT8E5M2, [3])
+
+    node = onnx.helper.make_node(
+        'Constant',
+        inputs=[],
+        outputs=['0'],
+        value=TensorProto(name='const_tensor',
+                          data_type=TensorProto.FLOAT8E5M2,
+                          dims=[3],
+                          int32_data=[0x38, 0xB8, 0x01]),
+    )
+
+    return ([node], [], [y])
+
+
+@onnx_test()
+def constant_fp8e4m3fnuz_int32_data_test():
+    y = helper.make_tensor_value_info('0', TensorProto.FLOAT8E4M3FNUZ, [3])
+
+    node = onnx.helper.make_node(
+        'Constant',
+        inputs=[],
+        outputs=['0'],
+        value=TensorProto(name='const_tensor',
+                          data_type=TensorProto.FLOAT8E4M3FNUZ,
+                          dims=[3],
+                          int32_data=[0x38, 0xB8, 0x01]),
+    )
+
+    return ([node], [], [y])
+
+
 @onnx_test()
 def constant_value_float_test():
 
@@ -5040,6 +5092,20 @@ def gather_elements_axis1_test():
         outputs=['y'],
         axis=1,
     )
+
+    return ([node], [x, i], [y])
+
+
+@onnx_test()
+def gather_elements_dyn_axis_test():
+    x = helper.make_tensor_value_info('data', TensorProto.FLOAT, [2, 5])
+    i = helper.make_tensor_value_info('indices', TensorProto.INT64, [2, None])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, None])
+
+    node = onnx.helper.make_node('GatherElements',
+                                 inputs=['data', 'indices'],
+                                 outputs=['y'],
+                                 axis=1)
 
     return ([node], [x, i], [y])
 
@@ -12933,6 +12999,48 @@ def nms_dynamic_classes_test():
                                  outputs=['selected_indices'])
 
     return ([node], [b, s, mo, iou, st], [out])
+
+
+@onnx_test()
+def nms_pad_int32_test():
+    # Pads the selected indices with zeros to 10 entries, with the pad size computed in int32 the
+    # way tf2onnx exports it
+    b = helper.make_tensor_value_info('boxes', TensorProto.FLOAT, [1, 6, 4])
+    s = helper.make_tensor_value_info('scores', TensorProto.FLOAT, [1, 1, 6])
+    mo = helper.make_tensor_value_info('max_output_boxes_per_class',
+                                       TensorProto.INT64, [1])
+    iou = helper.make_tensor_value_info('iou_threshold', TensorProto.FLOAT,
+                                        [1])
+    st = helper.make_tensor_value_info('score_threshold', TensorProto.FLOAT,
+                                       [1])
+    out = helper.make_tensor_value_info('y', TensorProto.INT64, [10])
+
+    starts = helper.make_tensor('starts', TensorProto.INT64, [1], [2])
+    ends = helper.make_tensor('ends', TensorProto.INT64, [1], [3])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [1])
+    size = helper.make_tensor('size', TensorProto.INT32, [1], [10])
+    zero = helper.make_tensor('zero', TensorProto.INT64, [], [0])
+
+    nodes = [
+        helper.make_node('NonMaxSuppression', [
+            'boxes', 'scores', 'max_output_boxes_per_class', 'iou_threshold',
+            'score_threshold'
+        ], ['selected_indices']),
+        helper.make_node('Slice',
+                         ['selected_indices', 'starts', 'ends', 'axes'],
+                         ['box_column']),
+        helper.make_node('Squeeze', ['box_column', 'axes'], ['box_indices']),
+        helper.make_node('Shape', ['box_indices'], ['num_selected']),
+        helper.make_node('Cast', ['num_selected'], ['num_selected_int32'],
+                         to=TensorProto.INT32),
+        helper.make_node('Sub', ['size', 'num_selected_int32'], ['pad_int32']),
+        helper.make_node('Cast', ['pad_int32'], ['pad'], to=TensorProto.INT64),
+        helper.make_node('Expand', ['zero', 'pad'], ['zeros']),
+        helper.make_node('Concat', ['box_indices', 'zeros'], ['y'], axis=0),
+    ]
+
+    return (nodes, [b, s, mo, iou,
+                    st], [out], [starts, ends, axes, size, zero])
 
 
 @onnx_test()

@@ -285,8 +285,8 @@ TEST_CASE(direct_conv_tall_filter)
     EXPECT(m1 == m2);
 }
 
-// Dilation 48 on a 3x3 filter needs (7 + 97) * (63 + 97) floats of halo for one input
-// channel of the fallback 8x64 tile, more than the 64KB of shared memory a block may use
+// Dilation 100 on a 3x3 filter needs (7 + 201) * (63 + 201) floats of halo for one input
+// channel of the fallback 8x64 tile, more than the shared memory of any device
 TEST_CASE(direct_conv_halo_too_large)
 {
     migraphx::gpu::context ctx;
@@ -295,7 +295,7 @@ TEST_CASE(direct_conv_halo_too_large)
         auto x = m1.add_parameter("x", {migraphx::shape::float_type, {1, 4, 257, 257}});
         auto w = m1.add_parameter("w", {migraphx::shape::float_type, {8, 4, 3, 3}});
         auto conv =
-            m1.add_instruction(migraphx::make_op("convolution", {{"dilation", {48, 48}}}), x, w);
+            m1.add_instruction(migraphx::make_op("convolution", {{"dilation", {100, 100}}}), x, w);
         m1.add_return({conv});
     }
     migraphx::module m2 = m1;

@@ -36,10 +36,12 @@
 #include <migraphx/op/quant_convolution.hpp>
 #include <migraphx/op/dot.hpp>
 #include <migraphx/op/quant_dot.hpp>
+#include <migraphx/op/common.hpp>
 #include <migraphx/op/concat.hpp>
 #include <migraphx/register_op.hpp>
 #include <migraphx/fp8_types.hpp>
 #include <migraphx/match/dq_helpers.hpp>
+#include <migraphx/reshape_dims.hpp>
 #include <algorithm>
 #include <numeric>
 #include <optional>
@@ -112,11 +114,66 @@ rebias_uint8_to_int8(module& m, instruction_ref pos, instruction_ref qdata, inst
 
 struct match_find_quantizable_ops
 {
-    static bool
-    is_valid_qparam(instruction_ref qparam, std::vector<std::size_t> lens, std::size_t axis)
+    static optional<shape> reshape_qparam(const shape& input, const std::vector<std::size_t>& lens)
     {
-        return qparam->get_shape().elements() == 1 or
-               qparam->get_shape().elements() == lens.at(axis);
+        // Singleton strides do not constrain the logical layout of a quantization parameter.
+        auto squeezed = make_op("squeeze").compute_shape({input});
+        std::vector<std::size_t> dims;
+        std::copy_if(
+            lens.begin(), lens.end(), std::back_inserter(dims), [](auto n) { return n != 1; });
+        auto layout = reshape_dims(squeezed, dims, {.lazy = true});
+        if(not layout.has_value())
+            return nullopt;
+        auto result = layout->symbolic() ? layout->to_static() : *layout;
+        std::vector<std::size_t> strides(lens.size());
+        std::transform(
+            lens.begin(),
+            lens.end(),
+            strides.begin(),
+            [stride = result.strides().begin()](auto n) mutable { return n == 1 ? 0 : *stride++; });
+        return shape{input.type(), lens, strides};
+    }
+
+    static bool is_valid_qparam(instruction_ref qparam,
+                                instruction_ref dq,
+                                std::size_t index,
+                                instruction_ref operand,
+                                std::size_t axis)
+    {
+        const auto& lens = qparam->get_shape().lens();
+        if(qparam->get_shape().elements() == 1)
+            return true;
+        if(std::count_if(lens.begin(), lens.end(), [](auto n) { return n != 1; }) != 1 or
+           qparam->get_shape().elements() != operand->get_shape().lens().at(axis))
+            return false;
+        auto expanded          = qparam->get_shape();
+        auto between           = get_between_ins(dq, operand);
+        auto parameter_between = get_between_ins(qparam, dq->inputs().at(index));
+        between.insert(between.end(), parameter_between.begin(), parameter_between.end());
+        for(auto ins : reverse_iterator_for(between))
+        {
+            // Materialization changes storage strides, but not which parameter values repeat.
+            if((*ins)->name() == "contiguous")
+                continue;
+            auto output = (*ins)->get_operator().compute_shape({expanded});
+            if((*ins)->name() == "reshape")
+            {
+                auto layout = reshape_qparam(expanded, output.lens());
+                if(not layout.has_value())
+                    return false;
+                expanded = *layout;
+            }
+            else
+                expanded = output;
+        }
+        if(expanded.lens() != operand->get_shape().lens())
+            return false;
+        for(std::size_t i = 0; i < expanded.ndim(); ++i)
+        {
+            if(expanded.lens()[i] != 1 and i != axis and expanded.strides()[i] != 0)
+                return false;
+        }
+        return expanded.strides()[axis] != 0;
     }
 
     static bool is_symmetric_zero_point(instruction_ref zp)
@@ -132,17 +189,19 @@ struct match_find_quantizable_ops
         return all_zeros;
     }
 
-    static auto
-    qparam_broadcast_op(instruction_ref qparam, std::vector<std::size_t> lens, std::size_t axis)
+    static instruction_ref insert_qparam_broadcast(module& m,
+                                                   instruction_ref pos,
+                                                   instruction_ref qparam,
+                                                   const std::vector<std::size_t>& lens,
+                                                   std::size_t axis)
     {
-        if(qparam->get_shape().scalar())
-        {
-            return migraphx::make_op("multibroadcast", {{"out_lens", lens}});
-        }
-        else
-        {
-            return migraphx::make_op("broadcast", {{"out_lens", lens}, {"axis", axis}});
-        }
+        // Per-axis ONNX parameters carry singleton dimensions belonging to the operand rank.
+        if(qparam->get_shape().ndim() > 1)
+            qparam = m.insert_instruction(pos, make_op("squeeze"), qparam);
+        auto op = qparam->get_shape().elements() == 1
+                      ? make_op("multibroadcast", {{"out_lens", lens}})
+                      : make_op("broadcast", {{"out_lens", lens}, {"axis", axis}});
+        return m.insert_instruction(pos, op, qparam);
     }
 
     auto matcher() const
@@ -164,15 +223,29 @@ struct match_find_quantizable_ops
         auto zp1    = r.instructions["zp1"];
         auto zp2    = r.instructions["zp2"];
 
-        // Propagate q1 and q2 through any broadcasts and transposes before qop
-        auto qop_args      = qop->inputs();
-        bool is_fp16_model = false;
-        if(dq1->get_shape().type() != qop->get_shape().type() and
-           qop->get_shape().type() == migraphx::shape::half_type)
+        auto qop_args = qop->inputs();
+        if(qop->name() == "convolution")
         {
-            assert(dq1->get_shape().type() == migraphx::shape::float_type);
-            is_fp16_model = true;
+            if(scale1->get_shape().elements() != 1 or zp1->get_shape().elements() != 1 or
+               not is_valid_qparam(scale2, dq2, 1, qop_args[1], 0) or
+               not is_valid_qparam(zp2, dq2, 2, qop_args[1], 0))
+                return;
         }
+        else
+        {
+            if(qop_args[0]->get_shape().ndim() < 2 or qop_args[1]->get_shape().ndim() < 2)
+                return;
+            auto axis1 = qop_args[0]->get_shape().ndim() - 2;
+            auto axis2 = qop_args[1]->get_shape().ndim() - 1;
+            if(not is_valid_qparam(scale1, dq1, 1, qop_args[0], axis1) or
+               not is_valid_qparam(zp1, dq1, 2, qop_args[0], axis1) or
+               not is_valid_qparam(scale2, dq2, 1, qop_args[1], axis2) or
+               not is_valid_qparam(zp2, dq2, 2, qop_args[1], axis2))
+                return;
+        }
+        const bool is_fp16_model = dq1->get_shape().type() != qop->get_shape().type() and
+                                   qop->get_shape().type() == migraphx::shape::half_type;
+        assert(not is_fp16_model or dq1->get_shape().type() == migraphx::shape::float_type);
 
         auto qop_between_arg0 = get_between_ins(dq1, qop_args[0]);
         auto qop_between_arg1 = get_between_ins(dq2, qop_args[1]);
@@ -216,17 +289,11 @@ struct match_find_quantizable_ops
             // Input is of shape [n, c, x1, ..., xn]. Only scalar quantization allowed
             // Weight is of shape [k, c, y1, ... , yn]. Valid quantization axis is k
 
-            if(not(scale1->get_shape().elements() == 1 and zp1->get_shape().elements() == 1 and
-                   is_valid_qparam(scale2, arg2_lens, 0) and is_valid_qparam(zp2, arg2_lens, 0)))
-                return;
-
             // This implementation supports affine quantization for both input and weight
             // In practice, weight is quantized symmetrically
 
-            auto s1_bcast =
-                m.insert_instruction(qop, qparam_broadcast_op(scale1, out_lens, 1), scale1);
-            auto s2_bcast =
-                m.insert_instruction(qop, qparam_broadcast_op(scale2, out_lens, 1), scale2);
+            auto s1_bcast = insert_qparam_broadcast(m, qop, scale1, out_lens, 1);
+            auto s2_bcast = insert_qparam_broadcast(m, qop, scale2, out_lens, 1);
 
             out_scale = m.insert_instruction(qop, migraphx::make_op("mul"), s1_bcast, s2_bcast);
 
@@ -235,8 +302,8 @@ struct match_find_quantizable_ops
             out_zp        = m.insert_instruction(
                 qop, make_op("multibroadcast", {{"out_lens", dq->get_shape().lens()}}), zero_lit);
 
-            auto inp_zp_bc = m.insert_instruction(qop, qparam_broadcast_op(zp1, arg1_lens, 1), zp1);
-            auto w_zp_bc   = m.insert_instruction(qop, qparam_broadcast_op(zp2, arg2_lens, 0), zp2);
+            auto inp_zp_bc = insert_qparam_broadcast(m, qop, zp1, arg1_lens, 1);
+            auto w_zp_bc   = insert_qparam_broadcast(m, qop, zp2, arg2_lens, 0);
 
             if(not is_symmetric_zero_point(zp1))
             {
@@ -266,21 +333,11 @@ struct match_find_quantizable_ops
 
             // For (..., M, N) x (..., N, K) dot, valid quantization axes are M for input1 and K for
             // input 2
-            if(not(is_valid_qparam(scale1, out_lens, out_lens.size() - 2) and
-                   is_valid_qparam(zp1, out_lens, out_lens.size() - 2) and
-                   is_valid_qparam(scale2, out_lens, out_lens.size() - 1) and
-                   is_valid_qparam(zp2, out_lens, out_lens.size() - 1)))
-            {
-                return;
-            }
-
             // This implementation supports both arguments being per-axis affine quantized
             // In practice, inputs are per-tensor affine and weights are per-axis symmetric
 
-            auto s1_bcast = m.insert_instruction(
-                qop, qparam_broadcast_op(scale1, out_lens, out_lens.size() - 2), scale1);
-            auto s2_bcast = m.insert_instruction(
-                qop, qparam_broadcast_op(scale2, out_lens, out_lens.size() - 1), scale2);
+            auto s1_bcast = insert_qparam_broadcast(m, qop, scale1, out_lens, out_lens.size() - 2);
+            auto s2_bcast = insert_qparam_broadcast(m, qop, scale2, out_lens, out_lens.size() - 1);
 
             out_scale = m.insert_instruction(qop, migraphx::make_op("mul"), s1_bcast, s2_bcast);
 
@@ -289,10 +346,8 @@ struct match_find_quantizable_ops
             out_zp        = m.insert_instruction(
                 qop, make_op("multibroadcast", {{"out_lens", dq->get_shape().lens()}}), zero_lit);
 
-            auto zp1_bc = m.insert_instruction(
-                qop, qparam_broadcast_op(zp1, arg1_lens, arg1_lens.size() - 2), zp1);
-            auto zp2_bc = m.insert_instruction(
-                qop, qparam_broadcast_op(zp2, arg2_lens, arg2_lens.size() - 1), zp2);
+            auto zp1_bc = insert_qparam_broadcast(m, qop, zp1, arg1_lens, arg1_lens.size() - 2);
+            auto zp2_bc = insert_qparam_broadcast(m, qop, zp2, arg2_lens, arg2_lens.size() - 1);
 
             if(not is_symmetric_zero_point(zp1))
             {
@@ -326,95 +381,151 @@ struct match_find_quantizable_ops
     }
 };
 
-// Rewrites the QLinearAdd pattern quantizelinear(add(dq(x1, s1, z1), dq(x2, s2, z2)), s, z) to
-// quantizelinear(add(dq(x1, s1/s, z1), dq(x2, s2/s, z2)), 1, z), the form used by the onnxruntime
-// kernel. The folded scales also keep remove_qdq_pairs from dropping the rounding around the add.
-struct match_find_quantizable_add
+bool is_int8(shape::type_t t) { return t == shape::int8_type or t == shape::uint8_type; }
+
+bool is_unit_scale(instruction_ref scale)
 {
-    static bool is_int8(shape::type_t t) { return t == shape::int8_type or t == shape::uint8_type; }
+    bool result = false;
+    scale->eval().visit([&](auto v) {
+        result = std::all_of(v.begin(), v.end(), [](auto x) { return float_equal(x, 1); });
+    });
+    return result;
+}
 
-    static bool is_unit_scale(instruction_ref scale)
-    {
-        bool result = false;
-        scale->eval().visit([&](auto v) {
-            result = std::all_of(v.begin(), v.end(), [](auto x) { return float_equal(x, 1); });
-        });
-        return result;
-    }
+instruction_ref convert_to(module& m, instruction_ref pos, instruction_ref x, shape::type_t type)
+{
+    if(x->get_shape().type() == type)
+        return x;
+    return m.insert_instruction(pos, make_op("convert", {{"target_type", type}}), x);
+}
 
-    static instruction_ref
-    convert_to(module& m, instruction_ref pos, instruction_ref x, shape::type_t type)
-    {
-        if(x->get_shape().type() == type)
-            return x;
-        return m.insert_instruction(pos, make_op("convert", {{"target_type", type}}), x);
-    }
+// A constant scale can be computed after the branches, where the folded scales are inserted, so
+// use its value as a literal.
+instruction_ref materialize_constant(module& m, instruction_ref ins)
+{
+    if(ins->name() == "@literal")
+        return ins;
+    // Only used for single-element scales, so the literal is a scalar of the same rank.
+    const auto& lens = ins->get_shape().lens();
+    auto result      = ins;
+    ins->eval().visit([&](auto v) {
+        result = m.add_literal(
+            literal{shape{ins->get_shape().type(), lens, std::vector<std::size_t>(lens.size(), 0)},
+                    v.begin(),
+                    v.begin() + 1});
+    });
+    return result;
+}
 
-    // Copy dq with its scale divided by out_scale and replay the ops between dq and the add. The
-    // math runs in the common scale type: converts between dq and the add are dropped, since
-    // narrowing the folded scale to fp16 could overflow intermediates finite in the original.
-    static instruction_ref requantize_input(module& m,
-                                            instruction_ref dq,
-                                            instruction_ref scale,
-                                            instruction_ref out_scale,
-                                            instruction_ref add_arg,
-                                            shape::type_t type)
-    {
-        auto scale_lens = scale->get_shape().lens();
-        auto scale_t    = convert_to(m, dq, scale, type);
-        auto out_t      = convert_to(m, dq, out_scale, type);
-        if(out_t->get_shape().lens() != scale_lens)
-            out_t = m.insert_instruction(
-                dq, make_op("multibroadcast", {{"out_lens", scale_lens}}), out_t);
-        auto ratio  = m.insert_instruction(dq, make_op("div"), scale_t, out_t);
-        auto inputs = dq->inputs();
-        inputs[1]   = propagate_quantized_ins(m, dq, ratio, get_between_ins(scale, inputs[1]));
-        auto new_dq = m.insert_instruction(dq, dq->get_operator(), inputs);
-        return propagate_quantized_ins(m, dq, new_dq, get_between_ins(dq, add_arg), true);
-    }
+// Copy dq with its scale divided by out_scale and replay the ops between dq and op_arg. The math
+// runs in the common scale type: converts between dq and op_arg are dropped, since narrowing the
+// folded-scale output to fp16 could overflow intermediates finite in the original.
+instruction_ref requantize_input(module& m,
+                                 instruction_ref dq,
+                                 instruction_ref scale,
+                                 instruction_ref out_scale,
+                                 instruction_ref op_arg,
+                                 shape::type_t type)
+{
+    const auto& scale_lens = scale->get_shape().lens();
+    auto scale_t           = convert_to(m, dq, scale, type);
+    auto out_t             = convert_to(m, dq, out_scale, type);
+    if(out_t->get_shape().lens() != scale_lens)
+        out_t =
+            m.insert_instruction(dq, make_op("multibroadcast", {{"out_lens", scale_lens}}), out_t);
+    auto ratio  = m.insert_instruction(dq, make_op("div"), scale_t, out_t);
+    auto inputs = dq->inputs();
+    inputs[1]   = propagate_quantized_ins(m, dq, ratio, get_between_ins(scale, inputs[1]));
+    auto new_dq = m.insert_instruction(dq, dq->get_operator(), inputs);
+    return propagate_quantized_ins(m, dq, new_dq, get_between_ins(dq, op_arg), true);
+}
 
-    static auto dequantizelinear_scale(const std::string& scale)
+// Matches a constant scale argument through its broadcasts
+auto constant_scale_arg(const std::string& name)
+{
+    return match::arg(1)(match::skip_broadcasts(match::is_constant().bind(name)));
+}
+
+// Replace q's input with x and its scale with 1, keeping the zero point.
+void replace_with_unit_scale(module& m, instruction_ref q, instruction_ref x)
+{
+    auto one    = m.add_literal(literal{shape{x->get_shape().type()}, {1}});
+    auto inputs = q->inputs();
+    inputs[0]   = x;
+    inputs[1]   = m.insert_instruction(
+        q, make_op("multibroadcast", {{"out_lens", x->get_shape().lens()}}), one);
+    m.replace_instruction(q, q->get_operator(), inputs);
+}
+
+// Rewrites the QLinearAdd/QLinearConcat pattern quantizelinear(op(dq(xi, si, zi)...), s, z) to
+// quantizelinear(op(dq(xi, si/s, zi)...), 1, z), the onnxruntime kernel form, which also keeps
+// remove_qdq_pairs from dropping each branch's rounding. Needs op(s * x...) == s * op(x...).
+struct match_find_quantizable_add_concat
+{
+    static auto dq_branch()
     {
-        return match::name("dequantizelinear")(
-            match::arg(1)(match::skip_broadcasts(match::is_constant().bind(scale))));
+        return skip_post_dq_ops(
+            match::name("dequantizelinear")(constant_scale_arg("scale")).bind("dq"));
     }
 
     auto matcher() const
     {
-        auto dq1 = match::arg(0)(skip_post_dq_ops(dequantizelinear_scale("scale1").bind("dq1")));
-        auto dq2 = match::arg(1)(skip_post_dq_ops(dequantizelinear_scale("scale2").bind("dq2")));
-        auto add = match::name("add")(dq1, dq2).bind("add");
-        auto out_scale =
-            match::arg(1)(match::skip_broadcasts(match::is_constant().bind("out_scale")));
-        return match::name("quantizelinear")(match::arg(0)(add), out_scale);
+        auto op = match::name("add", "concat")(match::all_of[match::inputs()](dq_branch()));
+        return match::name("quantizelinear")(match::arg(0)(op.bind("op")),
+                                             constant_scale_arg("out_scale"));
     }
 
     void apply(module& m, const match::matcher_result& r) const
     {
         auto q         = r.result;
-        auto add       = r.instructions["add"];
-        auto dq1       = r.instructions["dq1"];
-        auto dq2       = r.instructions["dq2"];
-        auto scale1    = r.instructions["scale1"];
-        auto scale2    = r.instructions["scale2"];
+        auto op        = r.instructions["op"];
         auto out_scale = r.instructions["out_scale"];
 
-        if(not is_int8(dq1->inputs().front()->get_shape().type()) or
-           not is_int8(dq2->inputs().front()->get_shape().type()))
-            return;
         if(out_scale->get_shape().elements() != 1 or is_unit_scale(out_scale))
             return;
 
-        auto type   = compute_common_type(scale1->get_shape().type(), scale2->get_shape().type());
-        auto x1     = requantize_input(m, dq1, scale1, out_scale, add->inputs().at(0), type);
-        auto x2     = requantize_input(m, dq2, scale2, out_scale, add->inputs().at(1), type);
-        auto sum    = m.insert_instruction(q, make_op("add"), x1, x2);
-        auto one    = m.add_literal(literal{shape{sum->get_shape().type()}, {1}});
-        auto inputs = q->inputs();
-        inputs[0]   = sum;
-        inputs[1]   = m.insert_instruction(
-            q, make_op("multibroadcast", {{"out_lens", sum->get_shape().lens()}}), one);
-        m.replace_instruction(q, q->get_operator(), inputs);
+        // Each input matched dq_branch above, so this only recovers its bindings
+        auto branch = dq_branch();
+        std::vector<match::matcher_result> branches;
+        std::transform(op->inputs().begin(),
+                       op->inputs().end(),
+                       std::back_inserter(branches),
+                       [&](auto arg) { return match::match_instruction(m, arg, branch); });
+        if(not std::all_of(branches.begin(), branches.end(), [](const auto& b) {
+               return is_int8(b.instructions["dq"]->inputs().front()->get_shape().type());
+           }))
+            return;
+        if(not std::equal(
+               branches.begin(), branches.end(), op->inputs().begin(), [](const auto& b, auto arg) {
+                   auto between = get_between_ins(b.instructions["dq"], arg);
+                   return std::none_of(between.begin(), between.end(), [](auto ins) {
+                       return ins->name() == "convert" and
+                              shape::is_integral(ins->get_shape().type());
+                   });
+               }))
+            return;
+
+        std::vector<instruction_ref> scales;
+        std::transform(branches.begin(),
+                       branches.end(),
+                       std::back_inserter(scales),
+                       [](const auto& b) { return b.instructions["scale"]; });
+        out_scale   = materialize_constant(m, out_scale);
+        auto shapes = to_shapes(scales);
+        shapes.push_back(out_scale->get_shape());
+        auto type = compute_common_types(shapes);
+        std::vector<instruction_ref> inputs;
+        std::transform(
+            branches.begin(),
+            branches.end(),
+            op->inputs().begin(),
+            std::back_inserter(inputs),
+            [&](const auto& b, auto arg) {
+                return requantize_input(
+                    m, b.instructions["dq"], b.instructions["scale"], out_scale, arg, type);
+            });
+        auto new_op = m.insert_instruction(q, op->get_operator(), inputs);
+        replace_with_unit_scale(m, q, new_op);
     }
 };
 
@@ -498,6 +609,9 @@ bool compare_literals(instruction_ref ins1, instruction_ref ins2)
         ins2 = ins2->inputs().front();
     auto y = ins2->eval();
     if(y.empty())
+        return false;
+    // For example an fp16 quantize scale and the float scale of a rewritten dequantize
+    if(x.get_shape().type() != y.get_shape().type())
         return false;
 
     bool diff_shapes_equal_vals = false;
@@ -792,6 +906,57 @@ struct remove_qdq_pairs
     }
 };
 
+// Rewrites the QLinearAveragePool pattern quantizelinear(pooling(dq(q(y, s1, z1), s1, z1)), s, z)
+// to quantizelinear(pooling(dq(q(y, s1, z1), s1/s, z1)), 1, z), as
+// match_find_quantizable_add_concat does for add and concat. Average pooling is not quantized, so
+// remove_qdq_pairs would drop the rounding and the clamping of the pooling input. The clamp
+// matters: a uint8 quantize with zero point 0 is often the model's relu.
+struct match_find_quantizable_pooling
+{
+    auto matcher() const
+    {
+        auto q_in = match::skip(match::make_basic_pred_matcher(&remove_qdq_pairs::is_skip_op))(
+            match::name("quantizelinear").bind("q_in"));
+        auto dq   = match::arg(0)(skip_post_dq_ops(
+            match::name("dequantizelinear")(constant_scale_arg("scale"), match::arg(0)(q_in))
+                .bind("dq")));
+        auto pool = match::name("pooling")(dq).bind("pool");
+        return match::name("quantizelinear")(match::arg(0)(pool), constant_scale_arg("out_scale"));
+    }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto q         = r.result;
+        auto pool      = r.instructions["pool"];
+        auto dq        = r.instructions["dq"];
+        auto q_in      = r.instructions["q_in"];
+        auto scale     = r.instructions["scale"];
+        auto out_scale = r.instructions["out_scale"];
+
+        // Only average pooling is linear in its input. Only a pair remove_qdq_pairs would remove
+        // needs the rewrite; a pair already rewritten to scale 1 (two pools in a row) must stay.
+        if(pool->get_operator().to_value().at("mode").to<op::pooling_mode>() !=
+               op::pooling_mode::average or
+           not is_int8(dq->inputs().front()->get_shape().type()) or
+           not is_same_scale_zero(dq, q_in) or out_scale->get_shape().elements() != 1 or
+           is_unit_scale(out_scale))
+            return;
+
+        // Fold in at least float: s1/s can overflow fp16 inputs before the averaging.
+        out_scale = materialize_constant(m, out_scale);
+        auto type = compute_common_types(
+            {scale->get_shape(), out_scale->get_shape(), shape{shape::float_type}});
+        auto x        = requantize_input(m, dq, scale, out_scale, pool->inputs().front(), type);
+        auto new_pool = m.insert_instruction(q, pool->get_operator(), x);
+        auto one      = m.add_literal(literal{shape{new_pool->get_shape().type()}, {1}});
+        auto inputs   = q->inputs();
+        inputs[0]     = new_pool;
+        inputs[1]     = m.insert_instruction(
+            q, make_op("multibroadcast", {{"out_lens", new_pool->get_shape().lens()}}), one);
+        m.replace_instruction(q, m.insert_instruction(q, q->get_operator(), inputs));
+    }
+};
+
 void remove_zero_point(module& m)
 {
     for(auto ins : iterator_for(m))
@@ -876,7 +1041,9 @@ void simplify_qdq::apply(module& m) const
         add_int4_pack_unpack_pair(m);
         match::find_matches(m, match_find_quantizable_ops{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
-        match::find_matches(m, match_find_quantizable_add{});
+        match::find_matches(m, match_find_quantizable_add_concat{});
+        migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
+        match::find_matches(m, match_find_quantizable_pooling{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         if(use_mx_quant)
         {

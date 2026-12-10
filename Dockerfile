@@ -27,7 +27,7 @@ FROM ubuntu:24.04@sha256:33ceb71981b602c1a7443a53469e4dba065f7503eab3078a2d7a57a
 
 ARG PREFIX=/usr/local
 # ROCm release version (used in versioned package names, e.g. amdrocm-developer-tools7.13)
-ARG ROCM_VERSION="10.1"
+ARG ROCM_VERSION="10.2"
 # GPU architecture family (e.g. gfx942, gfx120x); leave empty for arch-independent packages
 ARG GPU_ARCH=""
 # Install location for the prebuilt MIGraphX dependencies.
@@ -135,9 +135,9 @@ RUN curl -fsSL -o /tmp/clangd.zip \
 
 # Install pytorch
 RUN pip3 install --index-url "${INDEX_URL}" \
-        "torch==2.12.0+rocm${ROCM_VERSION}.0" \
-        "torchvision==0.27.0+rocm${ROCM_VERSION}.0" \
-        "torchaudio==2.11.0+rocm${ROCM_VERSION}.0"
+        "torch==2.14.0+rocm${ROCM_VERSION}.0" \
+        "torchvision==0.29.0+rocm${ROCM_VERSION}.0" \
+        "torchaudio==2.11.1+rocm${ROCM_VERSION}.0"
 
 # Location where onnx unit tests models are cached
 ENV ONNX_HOME=/.onnx

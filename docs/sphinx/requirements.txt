@@ -125,7 +125,7 @@ jupyter-client==8.6.3
     # via
     #   ipykernel
     #   nbclient
-jupyter-core==5.7.2
+jupyter-core==5.8.1
     # via
     #   ipykernel
     #   jupyter-client
@@ -220,8 +220,8 @@ requests==2.33.0
     #   pygithub
     #   rocm-docs-core
     #   sphinx
-rocm-docs-core[llms]==1.41.0
-    # via -r docs/sphinx/requirements.in
+rocm-docs-core[llms]==1.42.0
+    # via -r requirements.in
 rpds-py==0.22.3
     # via
     #   jsonschema
@@ -232,7 +232,7 @@ smmap==5.0.1
     # via gitdb
 snowballstemmer==2.2.0
     # via sphinx
-soupsieve==2.8.4
+soupsieve==2.9
     # via beautifulsoup4
 sphinx==7.4.7
     # via
@@ -254,7 +254,7 @@ sphinx==7.4.7
 sphinx-book-theme==1.1.4
     # via rocm-docs-core
 sphinx-collapse==0.1.4
-    # via -r docs/sphinx/requirements.in
+    # via -r requirements.in
 sphinx-copybutton==0.5.2
     # via rocm-docs-core
 sphinx-design==0.6.0
@@ -266,11 +266,11 @@ sphinx-markdown-builder==0.6.11
 sphinx-notfound-page==1.0.2
     # via rocm-docs-core
 sphinx-substitution-extensions==2025.1.2
-    # via -r docs/sphinx/requirements.in
+    # via -r requirements.in
 sphinxcontrib-applehelp==1.0.8
     # via sphinx
 sphinxcontrib-datatemplates==0.11.0
-    # via -r docs/sphinx/requirements.in
+    # via -r requirements.in
 sphinxcontrib-devhelp==1.0.6
     # via sphinx
 sphinxcontrib-htmlhelp==2.0.6

@@ -31,7 +31,7 @@
 namespace rocm {
 inline namespace ROCM_INLINE_NS {
 
-using nullptr_t = decltype(nullptr);
+using nullptr_t = decltype(nullptr); // NOLINT(modernize-use-nullptr)
 using size_t    = uint64_t;
 using ptrdiff_t = int64_t;
 

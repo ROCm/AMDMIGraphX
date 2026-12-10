@@ -695,21 +695,46 @@ struct find_reduce_mean_variance
                 return;
         }
 
-        auto x2 = m.insert_instruction(ins, make_op("mul"), x_ins, x_ins);
+        // mean(x^2) can overflow and mean(x^2) - mean(x)^2 loses precision in a low precision
+        // type, so compute the mean and the variance in float
+        bool upcast =
+            not contains({shape::float_type, shape::double_type}, ins->get_shape().type());
+        auto to_float = [&](instruction_ref i) {
+            if(not upcast)
+                return i;
+            return m.insert_instruction(
+                mean, make_op("convert", {{"target_type", shape::float_type}}), i);
+        };
+        auto mean_op = mean->get_operator();
+        auto xf      = to_float(x_ins);
+        auto meanf   = mean;
+        if(upcast)
+        {
+            auto mean_inputf = mean_input == x_ins ? xf : to_float(mean_input);
+            meanf            = m.insert_instruction(mean, mean_op, mean_inputf);
+            m.replace_instruction(
+                mean, make_op("convert", {{"target_type", mean->get_shape().type()}}), meanf);
+        }
+        auto x2 = m.insert_instruction(ins, make_op("mul"), xf, xf);
         if(not direct)
         {
             const auto& rlens = reduce_input->get_shape().lens();
             if(x2->get_shape().lens() != rlens)
                 x2 = m.insert_instruction(ins, make_op("reshape", {{"dims", rlens}}), x2);
         }
-        auto mean_x2  = m.insert_instruction(ins, mean->get_operator(), x2);
-        auto mean_x_2 = m.insert_instruction(ins, make_op("mul"), mean, mean);
+        auto mean_x2  = m.insert_instruction(ins, mean_op, x2);
+        auto mean_x_2 = m.insert_instruction(ins, make_op("mul"), meanf, meanf);
         auto variance = m.insert_instruction(ins, make_op("sub"), mean_x2, mean_x_2);
         // mean(x^2) - mean(x)^2 is a single-pass variance formula, so it can round
         // slightly negative from cancellation even though the true variance can't be
         // negative; clamp before any downstream rsqrt(variance + eps) sees it.
         auto zero             = m.add_literal(literal{shape{variance->get_shape().type()}, {0}});
         auto variance_clamped = insert_common_op(m, ins, make_op("max"), {variance, zero});
+        if(upcast)
+            variance_clamped =
+                m.insert_instruction(ins,
+                                     make_op("convert", {{"target_type", ins->get_shape().type()}}),
+                                     variance_clamped);
         m.replace_instruction(ins, variance_clamped);
     }
 };

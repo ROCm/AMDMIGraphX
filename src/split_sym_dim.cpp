@@ -3001,11 +3001,6 @@ instruction_ref emit_static(module& m, instruction_ref ins, std::vector<instruct
     return m.insert_instruction(ins, ins->get_operator(), args, ins->module_inputs());
 }
 
-std::size_t tuple_index(instruction_ref elem)
-{
-    return elem->get_operator().to_value().at("index").to<std::size_t>();
-}
-
 // Re-emits the code after the blocks, whose shapes are fixed but symbolic, in static form.
 struct static_code_after_blocks
 {

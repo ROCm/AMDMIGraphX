@@ -1497,36 +1497,5 @@ void process::read_write(const std::function<void(writer)>& pipe_in, const write
     output(result.stdout_data.data(), result.stdout_data.size());
 }
 
-void process::read_write(const std::function<void(writer)>& pipe_in, const writer& output)
-{
-    // Neither is plumbed through: the direct spawn has nowhere to put a shell's `cd` and `VAR=x`
-    // prefixes, and no caller needs them. Better to say so than to silently drop them.
-    if(not impl->cwd.empty() or not impl->envs.empty())
-        MIGRAPHX_THROW("Command " + impl->get_command() +
-                       " uses read_write, which does not support cwd or env");
-
-    // Collected up front rather than streamed: pipe_in pushes, and the pump has to hand the kernel
-    // a contiguous buffer it can keep re-offsetting into across many poll iterations. Interleaving
-    // the two would take a second thread.
-    std::vector<char> stdin_data;
-    pipe_in([&](const char* buffer, std::size_t n) {
-        // An empty write may hand us a null pointer, which is not a valid range even for a count
-        // of zero.
-        if(n > 0)
-            stdin_data.insert(stdin_data.end(), buffer, buffer + n);
-    });
-
-    trace_read_write_command(impl->command, impl->arg_list);
-    auto result = exec_read_write(impl->command, impl->arg_list, stdin_data);
-    if(result.exit_code != 0)
-    {
-        MIGRAPHX_THROW("Command " + impl->get_command() +
-                       (result.exit_code < 0
-                            ? " terminated abnormally"
-                            : " exited with status " + std::to_string(result.exit_code)));
-    }
-    output(result.stdout_data.data(), result.stdout_data.size());
-}
-
 } // namespace MIGRAPHX_INLINE_NS
 } // namespace migraphx

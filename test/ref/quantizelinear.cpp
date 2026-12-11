@@ -85,6 +85,31 @@ TEST_CASE(quantizelinear_2)
     EXPECT(results_vector == gold);
 }
 
+TEST_CASE(quantizelinear_dyn)
+{
+    migraphx::shape dyn_shape{migraphx::shape::float_type,
+                              std::vector<migraphx::shape::dynamic_dimension>{{1, 4}}};
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter("x", dyn_shape);
+    auto s   = mm->add_parameter("scale", dyn_shape);
+    mm->add_instruction(migraphx::make_op("quantizelinear"), x, s);
+    p.compile(migraphx::make_target("ref"));
+
+    std::vector<float> xv = {-2, 4, 600};
+    std::vector<float> sv = {2, 2, 2};
+    migraphx::shape input_fixed_shape{migraphx::shape::float_type, {3}};
+    migraphx::parameter_map params;
+    params["x"]     = migraphx::argument(input_fixed_shape, xv.data());
+    params["scale"] = migraphx::argument(input_fixed_shape, sv.data());
+    auto result     = p.eval(params).back();
+    EXPECT(result.get_shape() == migraphx::shape{migraphx::shape::uint8_type, {3}});
+    std::vector<uint8_t> results_vector;
+    result.visit([&](auto output) { results_vector.assign(output.begin(), output.end()); });
+    std::vector<uint8_t> gold{0, 2, 255};
+    EXPECT(results_vector == gold);
+}
+
 template <class DType>
 static void quantizelinear_fp8e4m3()
 {

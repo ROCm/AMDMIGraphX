@@ -27,6 +27,7 @@
 #include <migraphx/check_shapes.hpp>
 #include <migraphx/config.hpp>
 #include <migraphx/argument.hpp>
+#include <migraphx/dyn_output.hpp>
 #include <migraphx/par_for.hpp>
 #include <migraphx/value.hpp>
 #include <cmath>
@@ -63,9 +64,12 @@ struct quantizelinear
         }
         auto output_type =
             inputs.size() == 3 ? inputs[2].type() : out_type.value_or(shape::uint8_type);
-        if(inputs[0].dynamic())
-            return {output_type, inputs[0].dyn_dims()};
-        return inputs[0].with_lens(output_type, inputs[0].lens());
+        const auto& input = inputs[0];
+        if(input.symbolic())
+            return input.with_lens(output_type, input.dyn_dims());
+        if(input.dynamic())
+            return {output_type, input.dyn_dims()};
+        return input.with_lens(output_type, input.lens());
     }
 
     template <class Output, class Input, class Scales, class ZeroPoints>
@@ -97,9 +101,10 @@ struct quantizelinear
         });
     }
 
-    argument compute(const shape& output_shape, std::vector<argument> args) const
+    argument compute(const dyn_output& dyn_out, std::vector<argument> args) const
     {
-        auto x       = args.at(0);
+        const auto& output_shape = dyn_out.computed_shape;
+        auto x                   = args.at(0);
         auto y_scale = args.at(1);
         std::vector<int8_t> zeros(output_shape.bytes(), 0);
         argument y_zero_point{output_shape, zeros.data()};

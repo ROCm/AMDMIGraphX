@@ -73,7 +73,7 @@ static void apply_quantizelinear(module& m, instruction_ref ins)
     instruction_ref min_arg;
     instruction_ref max_arg;
 
-    if(enabled(MIGRAPHX_ENABLE_CK_WORKAROUNDS{}))
+    if(enabled(MIGRAPHX_ENABLE_CK_WORKAROUNDS{}) and not s.dynamic())
     {
         std::vector<double> min_data(s.elements(), min_quant);
         std::vector<double> max_data(s.elements(), max_quant);

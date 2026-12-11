@@ -22,6 +22,7 @@
  * THE SOFTWARE.
  */
 
+#include <migraphx/algorithm.hpp>
 #include <migraphx/compile_options.hpp>
 #include <migraphx/gpu/lowering.hpp>
 #include <migraphx/gpu/eliminate_device_copy.hpp>
@@ -166,11 +167,15 @@ TEST_CASE(dynamic_code_object_uses_lexical_parameter_order)
         migraphx::argument{migraphx::shape{migraphx::shape::float_type, {3}}, scale_data.data()});
     params["zero_point"] = target.copy_to(
         migraphx::argument{migraphx::shape{migraphx::shape::uint8_type, {3}}, zero_data.data()});
-    for(const auto& [name, s] : p.get_parameter_shapes())
-    {
-        if(params.count(name) == 0)
-            params[name] = target.allocate(s);
-    }
+    auto param_shapes = p.get_parameter_shapes();
+    migraphx::transform_if(
+        param_shapes.begin(),
+        param_shapes.end(),
+        std::inserter(params, params.end()),
+        [&](const auto& param) { return params.count(param.first) == 0; },
+        [&](const auto& param) {
+            return std::make_pair(param.first, target.allocate(param.second));
+        });
 
     auto output = target.copy_from(p.eval(params).back());
     EXPECT(output.to_vector<std::uint8_t>() == std::vector<std::uint8_t>{2, 3, 4});

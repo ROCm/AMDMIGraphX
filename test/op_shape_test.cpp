@@ -4450,6 +4450,14 @@ TEST_CASE(qlinear_sym_zeros)
     expect_shape(result, migraphx::make_op("quantizelinear"), input, scales, zeros);
 }
 
+TEST_CASE(qlinear_sym_transposed)
+{
+    auto n = var("n", {1, 8});
+    migraphx::shape input{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}, {lit(1), n}};
+    migraphx::shape result{migraphx::shape::uint8_type, {dd{n}, dd{lit(4)}}, {lit(1), n}};
+    expect_shape(result, migraphx::make_op("quantizelinear"), input, input);
+}
+
 TEST_CASE(dqlinear)
 {
     migraphx::shape scales{migraphx::shape::float_type, {2, 4}};

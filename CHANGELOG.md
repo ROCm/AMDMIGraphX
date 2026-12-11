@@ -94,6 +94,10 @@ Full documentation for MIGraphX is available at
 
 * Optimized GPU kernels that use `uninitialized_buffer` for LDS by aligning it to at least 16 bytes by default, as clang does for plain arrays, so wide elements move with one LDS access; this recovers the ~20% FP32 `topk` slowdown introduced in #5324 (#5608).
 
+### Optimized
+
+* Optimized `loop` (ONNX `Loop`) when its inputs and its body only depend on constants, such as a `Range` exported as a `Loop`: `inline_module` evaluates the loop at compile time and replaces its outputs with literals, so the loop no longer runs on every inference (#5680).
+
 ## MIGraphX 2.19 for ROCm 10.2.0
 
 ### Added

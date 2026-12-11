@@ -38,11 +38,15 @@
 #include <migraphx/gpu/compiler.hpp>
 #include <migraphx/gpu/lowering.hpp>
 #include <migraphx/gpu/eliminate_device_copy.hpp>
+#include <migraphx/gpu/fuse_mlir.hpp>
+#include <migraphx/make_op.hpp>
 #include <migraphx/register_target.hpp>
 #include <test.hpp>
 #include <reduce.hpp>
 #include <algorithm>
+#include <cstdint>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,6 +54,7 @@
 static migraphx::fs::path executable; // NOLINT
 static const char* const dump_flag           = "--dump-benchmarks";
 static const char* const recompile_dump_flag = "--recompile-dump-benchmarks";
+static const char* const compile_dump_flag   = "--compile-dump-benchmarks";
 
 // A reduce has several exhaustive tuning candidates on every device
 static migraphx::program reduce_program()
@@ -83,6 +88,18 @@ static int recompile_dump_benchmarks(const migraphx::fs::path& mxr_file)
     migraphx::compile_options co;
     co.exhaustive_tune = true;
     p.recompile(migraphx::make_target("gpu"), co);
+    return 1;
+}
+
+// Compile the program in file for the gpu with exhaustive tuning, leaving
+// MIGRAPHX_GPU_DUMP_BENCHMARK_MXR and any other settings to the environment
+static int compile_dump_benchmarks(const migraphx::fs::path& file)
+{
+    migraphx::log::set_severity(migraphx::log::severity::warn);
+    auto p = migraphx::load(file.string());
+    migraphx::compile_options co;
+    co.exhaustive_tune = true;
+    p.compile(migraphx::make_target("gpu"), co);
     return 1;
 }
 
@@ -187,6 +204,56 @@ TEST_CASE(recompile_dumps_one_mxr_per_candidate)
         benchmark_comment(file);
 }
 
+// A split-K mlir kernel needs its output zeroed first, so its compile inserts a hip::fill that
+// is compiled by a nested batch. The precompile_op left behind by that must not be saved with
+// the benchmark program, since it cannot run.
+TEST_CASE(dumped_split_k_mxr_has_no_precompile_op)
+{
+    if(not migraphx::gpu::mlir_enabled())
+        return;
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto a   = mm->add_parameter("a", {migraphx::shape::float_type, {16, 2048}});
+    auto b   = mm->add_parameter("b", {migraphx::shape::float_type, {2048, 16}});
+    auto c   = mm->add_parameter("c", {migraphx::shape::float_type, {16, 16}});
+    auto dot = mm->add_instruction(migraphx::make_op("dot"), a, b);
+    mm->add_return({mm->add_instruction(migraphx::make_op("add"), dot, c)});
+
+    migraphx::tmp_dir src_dir{"split-k-src"};
+    auto program_file = src_dir.path / "program.mxr";
+    migraphx::save(p, program_file.string());
+
+    // Skipping benchmarking or a tuning limit inherited from the environment would leave
+    // too few candidates to dump a split-K one. An empty value is not "unlimited" to
+    // value_of, and stoul is 32-bit on Windows, so the limit is the largest 32-bit value.
+    migraphx::tmp_dir td{"split-k-benchmark-mxr"};
+    migraphx::process{executable, {compile_dump_flag, program_file.string()}}
+        .env({"MIGRAPHX_GPU_DUMP_BENCHMARK_MXR=" + td.path.string(),
+              "MIGRAPHX_MLIR_ENABLE_SPLITK=1",
+              "MIGRAPHX_MLIR_USE_SPECIFIC_OPS=dot",
+              "MIGRAPHX_SKIP_BENCHMARKING=0",
+              "MIGRAPHX_MLIR_TUNE_LIMIT=" +
+                  std::to_string(std::numeric_limits<std::uint32_t>::max())})
+        .exec();
+
+    auto files = mxr_files(td.path);
+    EXPECT(not files.empty());
+    // Count the split-K candidates, so the test fails rather than passes if none were dumped
+    auto split_k = std::count_if(files.begin(), files.end(), [](const migraphx::fs::path& file) {
+        auto loaded = migraphx::load(file.string());
+        auto* lm    = loaded.get_main_module();
+        EXPECT(std::none_of(lm->begin(), lm->end(), [](const auto& ins) {
+            return ins.name() == "gpu::precompile_op";
+        }));
+        return std::any_of(lm->begin(), lm->end(), [](const auto& ins) {
+            return ins.name() == "gpu::code_object" and
+                   ins.get_operator().to_value().at("symbol_name").template to<std::string>() ==
+                       "hip_fill_kernel";
+        });
+    });
+    EXPECT(split_k > 0);
+}
+
 int main(int argc, const char* argv[])
 {
     test::driver d{};
@@ -195,11 +262,16 @@ int main(int argc, const char* argv[])
     d.add_arg({recompile_dump_flag},
               "Internal: recompile <file.mxr> with benchmark candidates saved to the directory in "
               "MIGRAPHX_GPU_DUMP_BENCHMARK_MXR");
+    d.add_arg({compile_dump_flag},
+              "Internal: compile <file.mxr> with benchmark candidates saved to the directory in "
+              "MIGRAPHX_GPU_DUMP_BENCHMARK_MXR");
     auto args = d.parse(argc, argv);
     if(args.count(dump_flag) > 0 and not args.at(dump_flag).empty())
         return dump_benchmarks(args.at(dump_flag).front());
     if(args.count(recompile_dump_flag) > 0 and not args.at(recompile_dump_flag).empty())
         return recompile_dump_benchmarks(args.at(recompile_dump_flag).front());
+    if(args.count(compile_dump_flag) > 0 and not args.at(compile_dump_flag).empty())
+        return compile_dump_benchmarks(args.at(compile_dump_flag).front());
     // The child is spawned by path, so a bare-name argv[0] has to be resolved here.
     executable = migraphx::fs::absolute(argv[0]);
     d.run(argc, argv);

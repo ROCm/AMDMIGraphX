@@ -2954,6 +2954,129 @@ TEST_CASE(add_correctness)
     EXPECT(migraphx::verify::verify_rms_range(rv1, rv2));
 }
 
+// The add should still be quantized when unit ops sit between a dq and the add, as in yolov3,
+// whose shortcuts multiply one branch by 1
+TEST_CASE(add_quantized_unit_ops)
+{
+    migraphx::shape sh{migraphx::shape::uint8_type, {2, 4}};
+
+    auto create_module = [&](bool unit_ops) {
+        migraphx::module m;
+        auto x1     = m.add_parameter("x1", sh);
+        auto x2     = m.add_parameter("x2", sh);
+        auto scale1 = m.add_literal(0.02f);
+        auto zp1    = m.add_literal(std::uint8_t{10});
+        auto scale2 = m.add_literal(0.05f);
+        auto zp2    = m.add_literal(std::uint8_t{5});
+        auto scale3 = m.add_literal(0.03f);
+        auto zp3    = m.add_literal(std::uint8_t{20});
+
+        auto d1 = add_quantize_op(m, "dequantizelinear", x1, scale1, zp1);
+        auto d2 = add_quantize_op(m, "dequantizelinear", x2, scale2, zp2);
+        if(unit_ops)
+        {
+            auto one =
+                m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sh.lens()}}),
+                                  m.add_literal(1.0f));
+            auto zero =
+                m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sh.lens()}}),
+                                  m.add_literal(0.0f));
+            d1 = m.add_instruction(migraphx::make_op("add"), zero, d1);
+            d2 = m.add_instruction(migraphx::make_op("mul"), d2, one);
+        }
+        auto add = m.add_instruction(migraphx::make_op("add"), d1, d2);
+        auto q   = add_quantize_op(m, "quantizelinear", add, scale3, zp3);
+        m.add_return({q});
+        return m;
+    };
+
+    auto m1 = create_module(true);
+    auto m2 = create_module(false);
+    run_pass(m1);
+    run_pass(m2);
+    EXPECT(m1.sort() == m2.sort());
+}
+
+// Only a unit op directly on the dq is removed: replacing mul(transpose(dq), 1) with dq would
+// drop the transpose
+TEST_CASE(dq_unit_ops_after_transpose)
+{
+    migraphx::shape sh{migraphx::shape::int8_type, {4, 4}};
+
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", sh);
+        auto scale = m1.add_literal(0.5f);
+        auto zp    = m1.add_literal(std::int8_t{1});
+        auto dq    = add_quantize_op(m1, "dequantizelinear", x, scale, zp);
+        auto dq_t =
+            m1.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), dq);
+        auto one = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sh.lens()}}), m1.add_literal(1.0f));
+        auto mul = m1.add_instruction(migraphx::make_op("mul"), dq_t, one);
+        m1.add_return({mul});
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// The quantizelinear on each add input clips x1 and x2 to the int8 range. If the unit ops hide
+// the add from the quantized add rewrite, remove_qdq_pairs drops that clipping.
+TEST_CASE(add_unit_ops_correctness)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 4, 4}};
+
+    auto create_program = [&] {
+        migraphx::program p;
+        auto* mm    = p.get_main_module();
+        auto x1     = mm->add_parameter("x1", s);
+        auto x2     = mm->add_parameter("x2", s);
+        auto scale1 = mm->add_literal(0.02f);
+        auto zp1    = mm->add_literal(std::uint8_t{10});
+        auto scale2 = mm->add_literal(0.05f);
+        auto zp2    = mm->add_literal(std::uint8_t{5});
+        auto scale3 = mm->add_literal(0.03f);
+        auto zp3    = mm->add_literal(std::uint8_t{20});
+        auto one    = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), mm->add_literal(1.0f));
+
+        auto q1  = add_quantize_op(*mm, "quantizelinear", x1, scale1, zp1);
+        auto d1  = add_quantize_op(*mm, "dequantizelinear", q1, scale1, zp1);
+        auto q2  = add_quantize_op(*mm, "quantizelinear", x2, scale2, zp2);
+        auto d2  = add_quantize_op(*mm, "dequantizelinear", q2, scale2, zp2);
+        auto mul = mm->add_instruction(migraphx::make_op("mul"), d2, one);
+        auto add = mm->add_instruction(migraphx::make_op("add"), d1, mul);
+        auto q3  = add_quantize_op(*mm, "quantizelinear", add, scale3, zp3);
+        mm->add_return({q3});
+        return p;
+    };
+
+    auto p1 = create_program();
+    run_pass(*p1.get_main_module());
+    auto p2 = create_program();
+
+    // x1 runs past both ends of its quantized range [-0.2, 4.9], x2 stays inside its range
+    std::vector<float> v1(s.elements());
+    std::iota(v1.begin(), v1.end(), 0);
+    std::vector<float> v2 = v1;
+    std::transform(v1.begin(), v1.end(), v1.begin(), [](float x) { return 0.3f * x - 1.003f; });
+    std::transform(v2.begin(), v2.end(), v2.begin(), [](float x) { return 0.1f * x - 0.19f; });
+    auto x1 = migraphx::argument(s, v1.data());
+    auto x2 = migraphx::argument(s, v2.data());
+    p1.compile(migraphx::target(migraphx::make_target("ref")));
+    p2.compile(migraphx::target(migraphx::make_target("ref")));
+
+    auto result1 = p1.eval({{"x1", x1}, {"x2", x2}}).back();
+    std::vector<float> rv1;
+    result1.visit([&](auto output) { rv1.assign(output.begin(), output.end()); });
+    auto result2 = p2.eval({{"x1", x1}, {"x2", x2}}).back();
+    std::vector<float> rv2;
+    result2.visit([&](auto output) { rv2.assign(output.begin(), output.end()); });
+    EXPECT(migraphx::verify::verify_rms_range(rv1, rv2));
+}
+
 // float scales with an fp16 add: if the rewrite kept the fp16 converts, the folded scale
 // (0.1 / 1e-5) would saturate (or overflow to inf) the rescaled inputs, and they would cancel to
 // the output zero point even where the true sum is not zero

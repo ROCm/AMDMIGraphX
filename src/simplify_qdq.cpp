@@ -112,6 +112,33 @@ rebias_uint8_to_int8(module& m, instruction_ref pos, instruction_ref qdata, inst
     return subtract_128(m, pos, qdata);
 }
 
+// Removes mul(dq, 1), div(dq, 1), add(dq, 0) and sub(dq, 0) so the matchers below see the
+// dequantizelinear. simplify_algebra removes them too, but only after this pass, by which time
+// remove_qdq_pairs has dropped the rounding and saturation of the quantizelinear before the dq.
+struct match_dq_unit_ops
+{
+    auto matcher() const
+    {
+        auto dq    = match::name("dequantizelinear").bind("x");
+        auto mul_1 = match::name("mul")(match::either_arg(0, 1)(match::has_value(1.0f), dq));
+        auto div_1 = match::name("div")(match::args(dq, match::has_value(1.0f)));
+        auto add_0 = match::name("add")(
+            match::either_arg(0, 1)(match::has_value(0.0f, {.atol = 0, .rtol = 0}), dq));
+        auto sub_0 =
+            match::name("sub")(match::args(dq, match::has_value(0.0f, {.atol = 0, .rtol = 0})));
+        return match::any_of(mul_1, div_1, add_0, sub_0);
+    }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto ins = r.result;
+        auto x   = r.instructions["x"];
+        if(ins->get_shape() != x->get_shape())
+            return;
+        m.replace_instruction(ins, x);
+    }
+};
+
 struct match_find_quantizable_ops
 {
     static optional<shape> reshape_qparam(const shape& input, const std::vector<std::size_t>& lens)
@@ -1039,6 +1066,8 @@ void simplify_qdq::apply(module& m) const
     {
         // first step: add pack/unpack pair between qdq for int4 weights
         add_int4_pack_unpack_pair(m);
+        match::find_matches(m, match_dq_unit_ops{});
+        migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_find_quantizable_ops{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_find_quantizable_add_concat{});

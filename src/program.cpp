@@ -932,9 +932,17 @@ static void mod_from_val(module_ref mod,
 
         if(name == "@param")
         {
-            output = mod->insert_parameter(mod->end(),
-                                           fields["parameter"].to<std::string>(),
-                                           migraphx::from_value<shape>(node.at("shape")));
+            auto param = migraphx::from_value<builtin::param>(fields);
+            auto s     = migraphx::from_value<shape>(node.at("shape"));
+            // Files saved by #5643-era builds keep the order on the node
+            if(not fields.contains("order") and node.contains("order"))
+                param.order = node.at("order").to<std::uint32_t>();
+            // A file saved without an order numbers its parameters by their position
+            if(fields.contains("order") or node.contains("order"))
+                output = mod->insert_parameter(mod->end(), std::move(param), std::move(s));
+            else
+                output =
+                    mod->insert_parameter(mod->end(), std::move(param.parameter), std::move(s));
         }
         else if(name == "@literal")
         {

@@ -309,7 +309,7 @@ struct always_f
 template <class T>
 auto always(T x)
 {
-    return always_f<T>{x};
+    return always_f<T>{std::move(x)};
 }
 
 struct id

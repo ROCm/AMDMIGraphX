@@ -35,6 +35,7 @@
 #include <migraphx/float_equal.hpp>
 #include <migraphx/file_buffer.hpp>
 #include <migraphx/filesystem.hpp>
+#include <migraphx/external_data.hpp>
 #include <migraphx/checked_ops.hpp>
 #include <migraphx/op/unknown.hpp>
 #include <migraphx/float8.hpp>
@@ -46,8 +47,10 @@
 #include <cctype>
 #include <iomanip>
 #include <iterator>
+#include <optional>
 #include <set>
 #include <sstream>
+#include <unordered_set>
 #include <vector>
 
 namespace migraphx {
@@ -403,17 +406,104 @@ parse_initializer(const onnx_parser& parser, module* mod, const onnx::GraphProto
     return mod_insts;
 }
 
+static shape::dynamic_dimension dim_param_bounds(const onnx_parser& parser,
+                                                 const std::string& dim_param,
+                                                 const shape::dynamic_dimension* override_dim)
+{
+    if(override_dim != nullptr)
+        return *override_dim;
+    if(contains(parser.dim_params, dim_param))
+        return parser.dim_params.at(dim_param);
+    return parser.default_dyn_dim_value;
+}
+
+// Every occurrence of a repeated dim_param represents the same runtime extent. The first explicit
+// constraint is inherited by unspecified occurrences; any other explicit constraint must match it
+// exactly. If none is supplied, all occurrences use the default.
+static std::unordered_map<std::string, shape::dynamic_dimension>
+resolve_repeated_dim_params(const onnx_parser& parser,
+                            const onnx::GraphProto& graph,
+                            const std::unordered_map<std::string, instruction_ref>& initializers)
+{
+    std::unordered_map<std::string, std::size_t> occurrences;
+    std::unordered_map<std::string, shape::dynamic_dimension> constraints;
+    for(const auto& input : graph.input())
+    {
+        if(contains(initializers, input.name()))
+            continue;
+        const auto& model_dims = input.type().tensor_type().shape().dim();
+        for(std::size_t axis = 0; axis < model_dims.size(); ++axis)
+        {
+            const auto& model_dim = model_dims.Get(axis);
+            if(not model_dim.has_dim_param())
+                continue;
+            const auto& name = model_dim.dim_param();
+            ++occurrences[name];
+
+            std::optional<shape::dynamic_dimension> constraint;
+            if(auto static_it = parser.map_input_dims.find(input.name());
+               static_it != parser.map_input_dims.end() and axis < static_it->second.size())
+            {
+                const auto value = static_it->second.at(axis);
+                constraint       = shape::dynamic_dimension{value, value};
+            }
+            else if(auto dynamic_it = parser.map_dyn_input_dims.find(input.name());
+                    dynamic_it != parser.map_dyn_input_dims.end() and
+                    axis < dynamic_it->second.size())
+            {
+                constraint = dynamic_it->second.at(axis);
+            }
+            else if(contains(parser.dim_params, name))
+            {
+                constraint = parser.dim_params.at(name);
+            }
+            if(not constraint.has_value())
+                continue;
+
+            auto [it, inserted] = constraints.emplace(name, *constraint);
+            if(not inserted and it->second != *constraint)
+            {
+                MIGRAPHX_THROW("PARSE_GRAPH: Contradictory constraints for named dimension '" +
+                               name + "': " + migraphx::to_string(it->second) + " and " +
+                               migraphx::to_string(*constraint));
+            }
+        }
+    }
+
+    std::unordered_map<std::string, shape::dynamic_dimension> result;
+    for(const auto& [name, count] : occurrences)
+    {
+        if(count < 2)
+            continue;
+        result.emplace(name,
+                       contains(constraints, name) ? constraints.at(name)
+                                                   : parser.default_dyn_dim_value);
+    }
+    return result;
+}
+
 static std::unordered_map<std::string, instruction_ref>
 parse_inputs(onnx_parser& parser,
              module* mod,
              const onnx::GraphProto& graph,
              std::unordered_map<std::string, instruction_ref> mod_insts)
 {
+    const auto resolved_dim_params =
+        parser.use_symbolic_shapes ? resolve_repeated_dim_params(parser, graph, mod_insts)
+                                   : std::unordered_map<std::string, shape::dynamic_dimension>{};
     for(auto&& input : graph.input())
     {
         const std::string& name = input.name();
-        // input not in initializer_data, so it is a real input
-        if(not contains(mod_insts, name))
+        // An input with an initializer has a default value, which a given value replaces
+        bool has_default = contains(mod_insts, name);
+        if(has_default and not contains(parser.map_input_values, name))
+            continue;
+        shape s;
+        if(has_default)
+        {
+            s = mod_insts.at(name)->get_shape();
+        }
+        else
         {
             if(contains(parser.instructions, name))
             {
@@ -421,7 +511,6 @@ parse_inputs(onnx_parser& parser,
                                "\" existing in parent graph!");
             }
 
-            shape s;
             if(parser.map_input_dims.count(name) > 0)
             {
                 std::vector<std::size_t> dims = parser.map_input_dims.at(name);
@@ -434,7 +523,8 @@ parse_inputs(onnx_parser& parser,
                 {
                     // Name each overridden axis from the model's dim_param so it
                     // becomes a symbol; bounds/optimals come from the override.
-                    s = parser.parse_param_shape(input.type(), name, override_dims);
+                    s = parser.parse_param_shape(
+                        input.type(), name, override_dims, resolved_dim_params);
                 }
                 else
                 {
@@ -444,10 +534,23 @@ parse_inputs(onnx_parser& parser,
             }
             else
             {
-                s = parser.parse_param_shape(input.type(), name);
+                s = parser.parse_param_shape(input.type(), name, {}, resolved_dim_params);
             }
-            mod_insts[name] = mod->add_parameter(name, s);
         }
+        if(contains(parser.map_input_values, name))
+        {
+            const auto& values = parser.map_input_values.at(name);
+            if(s.dynamic())
+                MIGRAPHX_THROW("PARSE_INPUTS: input \"" + name +
+                               "\" with given values must have a static shape");
+            if(values.size() != s.elements())
+                MIGRAPHX_THROW("PARSE_INPUTS: input \"" + name + "\" has " +
+                               std::to_string(s.elements()) + " elements, but " +
+                               std::to_string(values.size()) + " values are given");
+            mod_insts[name] = mod->add_literal(literal{s, values});
+            continue;
+        }
+        mod_insts[name] = mod->add_parameter(name, s);
     }
     return mod_insts;
 }
@@ -688,6 +791,9 @@ static void log_node_parse_exception(const onnx::NodeProto& node,
 std::vector<instruction_ref>
 onnx_parser::parse_graph(module* mod, const onnx::GraphProto& graph, bool inlining)
 {
+    // Save/restore parent_input_nodes so sibling subgraphs can't see each other's inputs.
+    auto saved_parent_inputs = parent_input_nodes;
+
     std::vector<size_t> node_indices(graph.node_size());
 
     if(check_sorted(graph, parent_input_nodes))
@@ -812,6 +918,7 @@ onnx_parser::parse_graph(module* mod, const onnx::GraphProto& graph, bool inlini
         erase_if(instructions, [&](auto&& p) { return mod->has_instruction(p.second); });
     }
 
+    parent_input_nodes = std::move(saved_parent_inputs);
     return output_ins;
 }
 
@@ -894,39 +1001,6 @@ static std::size_t parse_external_size(const std::string& value, const char* fie
     }
 }
 
-// Lexically resolve '.' and '..' without touching the filesystem. The
-// Filesystem TS (std::experimental::filesystem, used on some older toolchains)
-// lacks weakly_canonical and path::lexically_relative, so normalize by hand.
-static fs::path lexically_normalize(const fs::path& p)
-{
-    auto parts = std::accumulate(
-        p.begin(), p.end(), std::vector<fs::path>{}, [](auto acc, const fs::path& part) {
-            if(part == ".")
-                return acc;
-            if(part == ".." and not acc.empty() and acc.back() != "..")
-                acc.pop_back();
-            else
-                acc.push_back(part);
-            return acc;
-        });
-    return std::accumulate(parts.begin(),
-                           parts.end(),
-                           fs::path{},
-                           [](fs::path acc, const auto& part) { return acc /= part; });
-}
-
-static fs::path resolve_external_data_path(const fs::path& base_dir, const fs::path& relative)
-{
-    const fs::path base     = lexically_normalize(base_dir);
-    const fs::path resolved = lexically_normalize(base_dir / relative);
-    // resolved must stay within base: base's components must be a strict prefix
-    // of resolved's. A '..' that climbs out of base breaks the prefix match.
-    const auto m = std::mismatch(base.begin(), base.end(), resolved.begin(), resolved.end());
-    if(m.first != base.end() or m.second == resolved.end())
-        MIGRAPHX_THROW("ONNX external data path escapes model directory: " + relative.string());
-    return resolved;
-}
-
 literal onnx_parser::parse_tensor(const onnx::TensorProto& t) const
 {
     auto tensor_shape         = parse_tensor_shape(t);
@@ -934,15 +1008,33 @@ literal onnx_parser::parse_tensor(const onnx::TensorProto& t) const
     auto type                 = tensor_shape.type();
     const auto& external_data = t.external_data();
 
+    auto initializer = external_initializers.find(t.name());
+    if(initializer != external_initializers.end())
+    {
+        const auto& [data, nbytes] = initializer->second;
+        // onnx scalars have no dims, but create_literal stores them as one element
+        auto expected_shape = dims.empty() ? shape{type} : tensor_shape;
+        if(nbytes != expected_shape.bytes())
+            MIGRAPHX_THROW("PARSE_TENSOR: external initializer \"" + t.name() + "\" has " +
+                           std::to_string(nbytes) + " bytes, expected " +
+                           std::to_string(expected_shape.bytes()) + " bytes for shape " +
+                           migraphx::to_string(expected_shape));
+        if(data == nullptr and nbytes != 0)
+            MIGRAPHX_THROW("PARSE_TENSOR: external initializer \"" + t.name() + "\" has no data");
+        return create_literal(type, dims, data, nbytes);
+    }
+
     if(not external_data.empty())
     {
-        if(tensor_shape.elements() == 0)
+        // A rank-zero tensor holds one element, which the shape without lens would not
+        const shape ext_shape = dims.empty() ? shape{type} : tensor_shape;
+        if(ext_shape.elements() == 0)
             return literal{type};
 
         const std::string& data_file = external_data.at(0).value();
         size_t num_data_fields       = external_data.size();
         size_t offset                = 0;
-        size_t nbytes                = tensor_shape.bytes();
+        size_t nbytes                = ext_shape.bytes();
 
         if(num_data_fields > 1) // if offset field is present
         {
@@ -956,12 +1048,12 @@ literal onnx_parser::parse_tensor(const onnx::TensorProto& t) const
             // and the plugin EP copies that 0 into the proto. The tensor's own size
             // is the number of bytes to read.
             if(nbytes == 0)
-                nbytes = tensor_shape.bytes();
+                nbytes = ext_shape.bytes();
         }
-        if(nbytes != tensor_shape.bytes())
+        if(nbytes != ext_shape.bytes())
             MIGRAPHX_THROW("PARSE_TENSOR: external data length " + std::to_string(nbytes) + " of " +
                            t.name() + " does not match tensor bytes " +
-                           std::to_string(tensor_shape.bytes()));
+                           std::to_string(ext_shape.bytes()));
 
         const fs::path base_dir  = external_data_path.empty() ? path : fs::path{external_data_path};
         const fs::path data_path = resolve_external_data_path(base_dir, data_file);
@@ -1013,19 +1105,15 @@ literal onnx_parser::parse_tensor(const onnx::TensorProto& t) const
 
     case onnx::TensorProto::FLOAT: return create_literal(shape::float_type, dims, t.float_data());
 
-    case onnx::TensorProto::FLOAT8E4M3FNUZ: {
-        std::vector<int32_t> data_int32(t.int32_data().begin(), t.int32_data().end());
-        std::vector<migraphx::fp8::fp8e4m3fnuz> data_fp8;
-        std::transform(data_int32.begin(),
-                       data_int32.end(),
-                       std::back_inserter(data_fp8),
-                       [](float raw_val) { return migraphx::fp8::fp8e4m3fnuz{raw_val}; });
-        return create_literal(shape::fp8e4m3fnuz_type, dims, data_fp8);
+    // ONNX stores each fp8 element of int32_data as its 8-bit pattern, not as a value
+    case onnx::TensorProto::FLOAT8E4M3FNUZ:
+    case onnx::TensorProto::FLOAT8E4M3FN:
+    case onnx::TensorProto::FLOAT8E5M2: {
+        std::vector<char> bits(t.int32_data().begin(), t.int32_data().end());
+        return create_literal(type, dims, bits.data(), bits.size());
     }
 
     case onnx::TensorProto::FLOAT8E5M2FNUZ:
-    case onnx::TensorProto::FLOAT8E5M2:
-    case onnx::TensorProto::FLOAT8E4M3FN:
     case onnx::TensorProto::UNDEFINED:
     case onnx::TensorProto::STRING:
     case onnx::TensorProto::COMPLEX64:
@@ -1038,6 +1126,8 @@ static shape::dynamic_dimension make_symbol(onnx_parser& parser,
                                             const std::string& sym_name,
                                             const shape::dynamic_dimension& bounds)
 {
+    if(bounds.is_fixed())
+        return shape::dynamic_dimension{sym::lit(bounds.get_interval().min)};
     auto iv = bounds.get_interval();
     return shape::dynamic_dimension{
         sym::var(parser.symbol_names.resolve(sym_name), {iv.min, iv.max}, sym_optimals(bounds))};
@@ -1064,26 +1154,25 @@ resolve_default_dim(onnx_parser& parser, const std::string& name, int axis)
     return resolve_dim(parser, parser.default_dyn_dim_value, name, axis);
 }
 
-static shape::dynamic_dimension dim_param_bounds(const onnx_parser& parser,
-                                                 const std::string& dim_param,
-                                                 const shape::dynamic_dimension* override_dim)
+static shape::dynamic_dimension
+map_dyn_dim(onnx_parser& parser,
+            const onnx::TensorShapeProto::Dimension* model_dim,
+            const shape::dynamic_dimension* override_dim,
+            const std::string& name,
+            int axis,
+            const std::unordered_map<std::string, shape::dynamic_dimension>& resolved_dim_params)
 {
-    if(override_dim != nullptr)
-        return *override_dim;
-    if(contains(parser.dim_params, dim_param))
-        return parser.dim_params.at(dim_param);
-    return parser.default_dyn_dim_value;
-}
-
-static shape::dynamic_dimension map_dyn_dim(onnx_parser& parser,
-                                            const onnx::TensorShapeProto::Dimension* model_dim,
-                                            const shape::dynamic_dimension* override_dim,
-                                            const std::string& name,
-                                            int axis)
-{
-    // An already-symbolic override carries its own symbol; keep it.
+    // An already-symbolic override carries its own expression; keep it verbatim.
     if(override_dim != nullptr and override_dim->is_symbolic())
         return *override_dim;
+    if(model_dim != nullptr and model_dim->has_dim_param() and parser.use_symbolic_shapes and
+       contains(resolved_dim_params, model_dim->dim_param()))
+    {
+        const auto& resolved = resolved_dim_params.at(model_dim->dim_param());
+        if(resolved.is_symbolic())
+            return resolved;
+        return make_symbol(parser, model_dim->dim_param(), resolved);
+    }
     if(model_dim != nullptr and model_dim->has_dim_param())
     {
         const auto& dim_param = model_dim->dim_param();
@@ -1111,16 +1200,13 @@ static shape::dynamic_dimension map_dyn_dim(onnx_parser& parser,
     return resolve_default_dim(parser, name, axis);
 }
 
-shape onnx_parser::parse_param_shape(const onnx::TypeProto& t, const std::string& name)
-{
-    return parse_param_shape(t, name, {});
-}
-
 // Resolve an input's dims; a map_dyn_input_dims override (if any) supplies bounds while
 // the model supplies the symbol name.
-shape onnx_parser::parse_param_shape(const onnx::TypeProto& t,
-                                     const std::string& name,
-                                     const std::vector<shape::dynamic_dimension>& override_dims)
+shape onnx_parser::parse_param_shape(
+    const onnx::TypeProto& t,
+    const std::string& name,
+    const std::vector<shape::dynamic_dimension>& override_dims,
+    const std::unordered_map<std::string, shape::dynamic_dimension>& resolved_dim_params)
 {
     shape::type_t shape_type = get_type(t.tensor_type().elem_type());
     auto&& tensor_dims       = t.tensor_type().shape().dim();
@@ -1134,7 +1220,7 @@ shape onnx_parser::parse_param_shape(const onnx::TypeProto& t,
                   const shape::dynamic_dimension* od =
                       axis < override_dims.size() ? &override_dims[axis] : nullptr;
                   const auto* d = axis < tensor_dims.size() ? &tensor_dims[axis] : nullptr;
-                  return map_dyn_dim(*this, d, od, name, axis);
+                  return map_dyn_dim(*this, d, od, name, axis, resolved_dim_params);
               });
 
     if(dynamic_dims.empty())
@@ -1167,15 +1253,15 @@ shape::type_t get_type(int dtype)
     case 11: return shape::double_type;
     case 12: return shape::uint32_type;
     case 13: return shape::uint64_type;
+    case 17: return shape::fp8e4m3fn_type;
     case 18: return shape::fp8e4m3fnuz_type;
+    case 19: return shape::fp8e5m2_type;
     case 21: return shape::uint8_type;
     case 22: return shape::int8_type;
     case 23: return shape::fp4x2_type;
     case 14:
     case 15:
     case 16: return shape::bf16_type;
-    case 17:
-    case 19:
     case 20:
     default: {
         MIGRAPHX_THROW("Prototensor data type " + std::to_string(dtype) + " not supported");

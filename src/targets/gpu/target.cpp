@@ -33,6 +33,7 @@
 #include <migraphx/eliminate_identity.hpp>
 #include <migraphx/eliminate_pad.hpp>
 #include <migraphx/fp8_ocp_to_fnuz.hpp>
+#include <migraphx/fp8_types.hpp>
 #include <migraphx/fuse_attention.hpp>
 #include <migraphx/fuse_concat.hpp>
 #include <migraphx/fuse_horizontal.hpp>
@@ -87,6 +88,7 @@
 #include <migraphx/gpu/fuse_ops.hpp>
 #include <migraphx/gpu/hipgraphify.hpp>
 #include <migraphx/gpu/prefuse_ops.hpp>
+#include <migraphx/gpu/check_external_libraries.hpp>
 #include <migraphx/gpu/check_recompiled_memory.hpp>
 #include <migraphx/gpu/eliminate_recompile_anchors.hpp>
 #include <migraphx/gpu/restore_recipes.hpp>
@@ -99,6 +101,8 @@
 #include <migraphx/gpu/target.hpp>
 #include <migraphx/gpu/write_literals.hpp>
 #include <migraphx/gpu/fuse_mlss.hpp>
+#include <migraphx/ranges.hpp>
+#include <array>
 #include <limits>
 
 namespace migraphx {
@@ -167,9 +171,29 @@ struct backend_options
     bool hiprtc_disable_processes = false;
     // Fuse the concat_past_present kv-cache append into its producer kernel.
     bool eliminate_concat_past_present = true;
+    // Use the direct convolution kernel for every convolution it supports on any device,
+    // bypassing its profitability heuristic.
+    bool enable_direct_conv = false;
+    // Never use the direct convolution kernel.
+    bool disable_direct_conv = false;
     // Size cap, as a percentage of the GPU memory shortfall, up to which literals are staged
     // through scratch largest-first (fewest copies) rather than smallest-first (lowest peak).
     std::size_t literal_staging_peak_percent = 5;
+    // Percentage (0 to 100) of the combined L1/LDS storage to use as LDS on devices with a
+    // configurable split, or -1 to keep the driver's default split (also the default when the
+    // device has no such split). The kernel is compiled against the LDS budget at this carveout
+    // and launched with the same value. Forwarded unconditionally; rocMLIR is responsible for
+    // accepting, ignoring, or rejecting it based on actual device support.
+    int lds_carveout = -1;
+    // Cluster size requested from rocMLIR for MLIR kernels: 0 leaves the cluster sizes to
+    // rocMLIR's tuning space, 1 (the default) asks for unclustered candidates only, and 2, 4, 8
+    // or 16 asks it to also offer candidates with up to that many workgroups per cluster.
+    // rocMLIR builds the candidates and caps the size by what the device supports.
+    int mlir_num_ctas = 1;
+    // Warp-specialization request for MLIR kernels: off (the default), tune (rocMLIR adds a
+    // warp-specialized copy of each eligible candidate, so the benchmark decides) or force
+    // (rocMLIR replaces each eligible candidate by its copy).
+    gpu::warp_specialize_mode mlir_warp_specialize = gpu::warp_specialize_mode::off;
 
     template <class Self, class F>
     static auto reflect(Self& self, F f)
@@ -190,7 +214,12 @@ struct backend_options
                     f(self.disable_range_based_splitting, "disable_range_based_splitting"),
                     f(self.hiprtc_disable_processes, "hiprtc_disable_processes"),
                     f(self.eliminate_concat_past_present, "eliminate_concat_past_present"),
+                    f(self.enable_direct_conv, "enable_direct_conv"),
+                    f(self.disable_direct_conv, "disable_direct_conv"),
                     f(self.literal_staging_peak_percent, "literal_staging_peak_percent"),
+                    f(self.lds_carveout, "lds_carveout"),
+                    f(self.mlir_num_ctas, "mlir_num_ctas"),
+                    f(self.mlir_warp_specialize, "mlir_warp_specialize"),
                     f(self.problem_cache_files, "problem_cache_files"),
                     f(self.read_only_problem_cache_files, "read_only_problem_cache_files"));
     }
@@ -358,7 +387,9 @@ struct pipeline_factory
             dead_code_elimination{},
             enable_pass(disabled(MIGRAPHX_ENABLE_FULL_DYNAMIC{}), fuse_horizontal{}),
             dead_code_elimination{},
-            prefuse_ops{get_context()},
+            prefuse_ops{.ctx                 = get_context(),
+                        .enable_direct_conv  = backend_opts.enable_direct_conv,
+                        .disable_direct_conv = backend_opts.disable_direct_conv},
             dead_code_elimination{},
             dead_code_elimination{},
             rewrite_reduce{.enable_skinny_dot = backend_opts.enable_skinny_dot,
@@ -378,12 +409,14 @@ struct pipeline_factory
 
     // Requesting "attention" (env var or mlir_use_specific_ops) fuses every attention block,
     // bypassing the profitability gate; otherwise the gate picks fused or separate per block.
+    // fp8 dots are never fused into attention because rocMLIR does not support fp8 attention.
     fuse_attention make_fuse_attention() const
     {
         if(mlir_attention_requested(backend_opts.mlir_use_specific_ops))
             return {.attn_enabled           = true,
                     .attn_max_head_dim      = std::numeric_limits<std::size_t>::max(),
                     .attn_min_q_rows        = 1,
+                    .unsupported_types      = fp8_types{}.get(),
                     .flash_decoding_enabled = mlir_flash_decoding_enabled()};
         const auto& ctx = *get_context();
         return {.attn_enabled = mlir_attention_enabled(backend_opts.mlir_use_specific_ops),
@@ -393,6 +426,7 @@ struct pipeline_factory
                     option_or(backend_opts.attn_min_q_rows, default_attn_min_q_rows(ctx)),
                 .attn_wide_head_kv_len  = option_or(backend_opts.attn_wide_head_kv_len,
                                                     default_attn_wide_head_kv_len(ctx)),
+                .unsupported_types      = fp8_types{}.get(),
                 .flash_decoding_enabled = mlir_flash_decoding_enabled()};
     }
 
@@ -455,6 +489,7 @@ struct pipeline_factory
             adjust_allocation{gpu_allocation_model{}},
             dead_code_elimination{},
             lower_device_ops{},
+            enable_pass(options.recompilable, check_external_libraries{}),
             compile_ops{get_context(),
                         options.exhaustive_tune,
                         options.compile_mode == compile_modes::eager,
@@ -503,6 +538,19 @@ setup_context(context& ctx, const compile_options& options, const backend_option
     ctx.set_exhaustive_tune_flag(options.exhaustive_tune);
     ctx.set_disable_processes(backend_opts.hiprtc_disable_processes);
     ctx.set_mlir_float16_accumulation(backend_opts.mlir_float16_accumulation);
+
+    if(backend_opts.lds_carveout < -1 or backend_opts.lds_carveout > 100)
+        MIGRAPHX_THROW("lds_carveout must be -1 (driver default) or a percentage between 0 and "
+                       "100, got " +
+                       std::to_string(backend_opts.lds_carveout));
+    ctx.set_lds_carveout(backend_opts.lds_carveout);
+
+    static const std::array<int, 6> valid_num_ctas = {0, 1, 2, 4, 8, 16};
+    if(not contains(valid_num_ctas, backend_opts.mlir_num_ctas))
+        MIGRAPHX_THROW("mlir_num_ctas must be 0, 1, 2, 4, 8, or 16, got " +
+                       std::to_string(backend_opts.mlir_num_ctas));
+    ctx.set_mlir_num_ctas(backend_opts.mlir_num_ctas);
+    ctx.set_mlir_warp_specialize(backend_opts.mlir_warp_specialize);
 
     if(options.compile_mode == compile_modes::max)
         ctx.set_exhaustive_tune_flag(true);

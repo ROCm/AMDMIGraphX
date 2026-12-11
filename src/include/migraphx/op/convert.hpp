@@ -27,7 +27,13 @@
 #include <migraphx/config.hpp>
 #include <migraphx/op/unary.hpp>
 #include <migraphx/sym_argument.hpp>
+#include <migraphx/float_equal.hpp>
+#include <migraphx/functional.hpp>
+#include <migraphx/ranges.hpp>
 #include <cmath>
+#include <limits>
+#include <unordered_map>
+#include <variant>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -63,28 +69,86 @@ struct convert : unary<convert>
         }
     }
 
+    static bool has_symbolic_values(shape::type_t t)
+    {
+        return contains({shape::int64_type,
+                         shape::int32_type,
+                         shape::bool_type,
+                         shape::float_type,
+                         shape::double_type},
+                        t);
+    }
+
     bool supports_symbolic_compute(const shape& output_shape,
                                    const std::vector<sym_argument>& args) const
     {
-        return args.size() == 1 and args[0].get_shape().type() == shape::int64_type and
-               output_shape.type() == target_type and
-               (target_type == shape::int64_type or target_type == shape::bool_type);
+        return args.size() == 1 and has_symbolic_values(args[0].get_shape().type()) and
+               output_shape.type() == target_type and has_symbolic_values(target_type);
+    }
+
+    // A floating-point literal is replaced by an integer only when it is a whole number that an
+    // integer and a double both hold exactly
+    static bool is_exact_integer(double d)
+    {
+        // Above 2^53 a double no longer holds every integer
+        const double largest_exact = std::ldexp(1.0, std::numeric_limits<double>::digits);
+        return std::isfinite(d) and float_equal(std::trunc(d), d) and std::abs(d) <= largest_exact;
+    }
+
+    // A floating-point value converted to an integer keeps its expression only when it is a
+    // whole number: its literals, the only part that can hold a fraction, have to be whole
+    static sym::expr to_integer(const sym::expr& x)
+    {
+        std::unordered_map<sym::expr, sym::expr> whole;
+        bool inexact = false;
+        fix([&](auto self, const sym::expr& e) -> void {
+            if(e.name() == "literal")
+            {
+                const auto value = *sym::fixed_value(e);
+                if(std::holds_alternative<int64_t>(value))
+                    return;
+                const auto d = sym::to<double>(value);
+                if(is_exact_integer(d))
+                    whole.emplace(e, sym::lit(static_cast<int64_t>(d)));
+                else
+                    inexact = true;
+                return;
+            }
+            for(const auto& child : e.children())
+                self(child);
+        })(x);
+        if(inexact)
+            return {};
+        return whole.empty() ? x : x.subs(whole);
     }
 
     auto apply() const
     {
         return [target = target_type](const sym::expr& x) {
-            if(target == shape::int64_type)
-                return x;
-            if(target != shape::bool_type)
+            // The literals have to be whole, since a fraction of a double can change when rounded
+            // to float, and is truncated when converted to an integer
+            auto whole = to_integer(x);
+            if(whole.empty())
+                return whole;
+            if(target == shape::int32_type)
+            {
+                const auto interval = whole.eval_interval_default();
+                const sym::interval target_interval{std::numeric_limits<int32_t>::lowest(),
+                                                    std::numeric_limits<int32_t>::max()};
+                if(interval.valid() and target_interval.contains(interval.min) and
+                   target_interval.contains(interval.max))
+                    return whole;
                 return sym::expr{};
-            const auto value = sym::fixed_value(x);
+            }
+            if(target != shape::bool_type)
+                return whole;
+            const auto value = sym::fixed_value(whole);
             if(not value.has_value())
                 return sym::expr{};
             const auto integer = sym::to<int64_t>(*value);
             if(integer != 0 and integer != 1)
                 return sym::expr{};
-            return x;
+            return whole;
         };
     }
 

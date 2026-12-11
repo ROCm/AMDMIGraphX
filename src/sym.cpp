@@ -344,9 +344,14 @@ static std::size_t hash_scalar(scalar s)
             using t = std::decay_t<decltype(x)>;
             if constexpr(std::is_floating_point<t>{})
             {
-                int64_t i = x;
-                if(float_equal(x, i))
-                    return hash_value(i);
+                // A value that is not a number or is outside int64_t cannot be converted
+                const double limit = std::ldexp(1.0, std::numeric_limits<int64_t>::digits);
+                if(x >= -limit and x < limit)
+                {
+                    int64_t i = x;
+                    if(float_equal(x, i))
+                        return hash_value(i);
+                }
             }
             return hash_value(x);
         },
@@ -1018,10 +1023,12 @@ static expr normalize_div(const op_def* op, std::vector<expr> args)
     return expr(op_node{op}, std::move(args));
 }
 
-static bool provable_less_equal(const expr& a, const expr& b)
+std::optional<bool> provable_less_equal(const expr& a, const expr& b, interval default_bounds)
 {
-    auto difference = (b - a).eval_interval_default();
-    return not scalar_less(difference.min, scalar{int64_t{0}});
+    auto result = strict_less(b, a, default_bounds);
+    if(not result.has_value())
+        return std::nullopt;
+    return not *result;
 }
 
 static expr normalize_min_max(const op_def* op, std::vector<expr> args)
@@ -1031,9 +1038,9 @@ static expr normalize_min_max(const op_def* op, std::vector<expr> args)
     const auto& b = args[1];
     if(same_symbol(a, b))
         return combine_symbols(args);
-    if(provable_less_equal(a, b))
+    if(provable_less_equal(a, b).value_or(false))
         return op->name == "min" ? a : b;
-    if(provable_less_equal(b, a))
+    if(provable_less_equal(b, a).value_or(false))
         return op->name == "min" ? b : a;
     return expr(op_node{op}, std::move(args));
 }
@@ -1302,6 +1309,57 @@ expr max(expr x, expr y)
         [](interval a, interval b) { return max(a, b); })(std::move(x), std::move(y));
 }
 
+static std::optional<bool>
+strict_less_min_max(const expr& a, const expr& b, interval default_bounds)
+{
+    if(a.name() == "min")
+    {
+        if(any_of(a.children(), [&](const auto& child) {
+               return strict_less(child, b, default_bounds).value_or(false);
+           }))
+            return true;
+        if(all_of(a.children(), [&](const auto& child) {
+               return provable_less_equal(b, child, default_bounds).value_or(false);
+           }))
+            return false;
+    }
+    if(a.name() == "max")
+    {
+        if(all_of(a.children(), [&](const auto& child) {
+               return strict_less(child, b, default_bounds).value_or(false);
+           }))
+            return true;
+        if(any_of(a.children(), [&](const auto& child) {
+               return provable_less_equal(b, child, default_bounds).value_or(false);
+           }))
+            return false;
+    }
+    if(b.name() == "min")
+    {
+        if(all_of(b.children(), [&](const auto& child) {
+               return strict_less(a, child, default_bounds).value_or(false);
+           }))
+            return true;
+        if(any_of(b.children(), [&](const auto& child) {
+               return provable_less_equal(child, a, default_bounds).value_or(false);
+           }))
+            return false;
+    }
+    if(b.name() == "max")
+    {
+        if(any_of(b.children(), [&](const auto& child) {
+               return strict_less(a, child, default_bounds).value_or(false);
+           }))
+            return true;
+        if(all_of(b.children(), [&](const auto& child) {
+               return provable_less_equal(child, a, default_bounds).value_or(false);
+           }))
+            return false;
+    }
+
+    return std::nullopt;
+}
+
 std::optional<bool> strict_less(const expr& a, const expr& b, interval default_bounds)
 {
     if(a.empty() or b.empty())
@@ -1309,6 +1367,10 @@ std::optional<bool> strict_less(const expr& a, const expr& b, interval default_b
 
     if(same_symbol(a, b))
         return false;
+
+    auto min_max_result = strict_less_min_max(a, b, default_bounds);
+    if(min_max_result.has_value())
+        return min_max_result;
 
     // 1. Interval of b - a. eval_interval is already monotonicity-tightened, so the
     //    cross-term correlations between b and a get picked up automatically.
@@ -1326,10 +1388,11 @@ std::optional<bool> strict_less(const expr& a, const expr& b, interval default_b
         auto q_int = (b / a).eval_interval_default(default_bounds);
         if(a_pos)
         {
-            // a > 0: a < b iff b/a > 1
+            // For a > 0, b/a > 1 proves a < b.
             if(scalar_less(scalar{int64_t{1}}, q_int.min))
                 return true;
-            if(not scalar_less(scalar{int64_t{1}}, q_int.max))
+            // Integer division truncates, so a quotient of 1 does not disprove a < b.
+            if(scalar_less(q_int.max, scalar{int64_t{1}}))
                 return false;
         }
         else
@@ -1345,6 +1408,26 @@ std::optional<bool> strict_less(const expr& a, const expr& b, interval default_b
     return std::nullopt;
 }
 
+static bool has_safe_interval(const expr& expression)
+{
+    if(fixed_value(expression).has_value() or expression.name() == "variable")
+        return true;
+    return expression.name() == "+" and std::all_of(expression.children().begin(),
+                                                    expression.children().end(),
+                                                    has_safe_interval);
+}
+
+static std::optional<interval> find_safe_interval(const expr& expression,
+                                                  const std::optional<scalar>& value,
+                                                  interval default_bounds)
+{
+    if(value.has_value())
+        return interval{*value, *value};
+    if(has_safe_interval(expression))
+        return expression.eval_interval_default(default_bounds);
+    return std::nullopt;
+}
+
 std::optional<bool> provable_equal(const expr& a, const expr& b, interval default_bounds)
 {
     if(a.empty() or b.empty())
@@ -1357,16 +1440,8 @@ std::optional<bool> provable_equal(const expr& a, const expr& b, interval defaul
     if(a_value.has_value() and b_value.has_value())
         return scalar_equal(*a_value, *b_value);
 
-    const auto safe_interval = [&](const expr& expression,
-                                   const std::optional<scalar>& value) -> std::optional<interval> {
-        if(value.has_value())
-            return interval{*value, *value};
-        if(expression.name() == "variable")
-            return expression.eval_interval_default(default_bounds);
-        return std::nullopt;
-    };
-    const auto a_interval = safe_interval(a, a_value);
-    const auto b_interval = safe_interval(b, b_value);
+    const auto a_interval = find_safe_interval(a, a_value, default_bounds);
+    const auto b_interval = find_safe_interval(b, b_value, default_bounds);
     if(a_interval.has_value() and b_interval.has_value() and
        (*a_interval < *b_interval or *b_interval < *a_interval))
         return false;

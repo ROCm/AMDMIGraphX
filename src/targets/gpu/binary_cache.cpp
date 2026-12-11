@@ -43,7 +43,7 @@ namespace gpu {
 // instructions it replaces with or when a serialized operator gains or loses a field. Such a
 // change is invisible to the key, since the source handed to the backend is unaffected. Also
 // bump it when a backend changes how it encodes an entry.
-static constexpr const char* binary_cache_format = "v2";
+static constexpr const char* binary_cache_format = "v3";
 
 #ifdef MIGRAPHX_ROCMLIR_ID
 static constexpr const char* rocmlir_id = MIGRAPHX_ROCMLIR_ID;

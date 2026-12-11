@@ -41,21 +41,32 @@
 #include <functional>
 #include <iterator>
 #include <optional>
+#include <set>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
 namespace split_sym {
 
+// When several fills satisfy a requirement, the one declared first is used.
 enum class fill_kind
 {
     dont_care,
+    neg_one,
     zero,
     lowest,
     neg_inf,
     highest,
     one
+};
+
+enum class padding_semantics
+{
+    exact,
+    max_neutral,
+    min_neutral
 };
 
 enum class mask_role
@@ -79,8 +90,9 @@ struct axis_desc
     fill_kind fill         = fill_kind::dont_care;
     // Padded values on this axis cannot leak into the result, so a cross-block input need not be
     // sliced back to its runtime extent.
-    bool coalesce_safe = false;
-    mask_role role     = mask_role::contracted;
+    bool coalesce_safe          = false;
+    mask_role role              = mask_role::contracted;
+    padding_semantics semantics = padding_semantics::exact;
 };
 
 axis_desc padded_axis(fill_kind fill, bool coalesce_safe);
@@ -106,6 +118,25 @@ struct axis_mask
     }
 };
 
+struct padding_requirement
+{
+    std::size_t axis = 0;
+    sym::expr extent;
+    std::set<fill_kind> fills;
+    padding_semantics semantics = padding_semantics::exact;
+    // False when the requirement must be transformed by an upstream operation before padding.
+    bool materializable = true;
+};
+
+struct input_padding_requirement
+{
+    std::size_t input = 0;
+    padding_requirement requirement;
+};
+
+using padding_propagator = std::function<std::optional<std::vector<input_padding_requirement>>(
+    instruction_ref, const padding_requirement&)>;
+
 struct operand_plan
 {
     std::optional<float> pad_value;
@@ -114,6 +145,7 @@ struct operand_plan
     std::vector<std::size_t> retained_slice_axes;
     // Runtime masks applied inside the clone instead of relying on the pad fill.
     std::vector<axis_mask> masks;
+    std::vector<padding_requirement> padding_requirements;
 
     bool zeros_contracted_region(const axis_mask& consumer) const
     {
@@ -122,12 +154,16 @@ struct operand_plan
     }
 };
 
+struct freezer_context
+{
+    // Non-owning view of the tables the caller keeps alive for this freeze.
+    const std::unordered_map<sym::expr, std::size_t>* values   = nullptr;
+    const std::vector<instruction_ref>* runtime_extent_sources = nullptr;
+};
+
 // Re-emits the operation in static form for the given fixed symbol values.
-using op_freezer =
-    std::function<instruction_ref(module&,
-                                  instruction_ref,
-                                  const std::vector<instruction_ref>&,
-                                  const std::unordered_map<sym::expr, std::size_t>&)>;
+using op_freezer = std::function<instruction_ref(
+    module&, instruction_ref, const std::vector<instruction_ref>&, const freezer_context&)>;
 
 struct symbolic_op_info
 {
@@ -137,9 +173,15 @@ struct symbolic_op_info
     std::vector<std::size_t> output_symbolic_axes;
     std::vector<operand_plan> operands;
     op_freezer freezer;
-    // Inputs that only carry shape metadata, such as allocate dims; they are not operands.
-    std::vector<std::size_t> shape_input_indices;
+    padding_propagator propagate_padding;
+    // Inputs that only carry reconstructable shape metadata and are not needed downstream.
+    std::vector<std::size_t> shape_metadata_indices;
+    std::vector<sym::expr> runtime_extent_expressions;
     bool supported = false;
+    // False keeps the operation in its own block so producers are not cloned per root combination.
+    bool allow_block_merge = true;
+    // Static parameter shapes are required for operations whose output layout depends on them.
+    bool force_static_parameters = false;
 
     const shape& get_output_shape() const { return ins->get_shape(); }
 
@@ -174,11 +216,45 @@ struct symbolic_op_info
 
 bool is_variable_axis(const shape::dynamic_dimension& d);
 
+bool supports_fill(shape::type_t type, fill_kind fill);
+
 bool supports_mask(shape::type_t type, fill_kind fill);
 
 float fill_value(fill_kind fill);
 
+std::optional<std::vector<input_padding_requirement>>
+propagate_padding_to_input(instruction_ref ins,
+                           std::size_t input,
+                           std::size_t input_axis,
+                           const padding_requirement& requirement,
+                           std::set<fill_kind> fills,
+                           padding_semantics semantics,
+                           bool materializable = true);
+
+std::optional<std::vector<input_padding_requirement>>
+propagate_padding_to_input(instruction_ref ins,
+                           std::size_t input,
+                           const padding_requirement& requirement,
+                           std::set<fill_kind> fills,
+                           padding_semantics semantics,
+                           bool materializable = true);
+
+std::optional<std::vector<input_padding_requirement>>
+preserve_padding(instruction_ref ins, const padding_requirement& requirement);
+
 std::optional<std::size_t> normalize_axis(int64_t axis, std::size_t rank);
+
+bool has_nonnegative_values(instruction_ref ins);
+
+// Adds extent to negative indices. Both inputs must have the same shape and type.
+instruction_ref wrap_negative_indices(module& m, instruction_ref indices, instruction_ref extent);
+
+std::vector<std::pair<std::size_t, sym::expr>> variable_prefix_axes(const shape& s,
+                                                                    std::size_t naxes);
+
+instruction_ref make_prefix_mask(module& m,
+                                 const std::vector<std::size_t>& prefix_lens,
+                                 const std::vector<std::pair<std::size_t, sym::expr>>& prefix_axes);
 
 bool windowed_zero_pad(const std::vector<std::size_t>& padding,
                        std::size_t spatial_dimensions,
@@ -186,15 +262,17 @@ bool windowed_zero_pad(const std::vector<std::size_t>& padding,
 
 template <class OutputRule, class InputRule>
 symbolic_op_info analyze_axes(instruction_ref ins,
-                              std::vector<std::size_t> shape_input_indices,
+                              const shape& output_shape,
+                              std::vector<std::size_t> shape_metadata_indices,
                               const OutputRule& output_rule,
                               const InputRule& input_rule)
 {
     symbolic_op_info info{ins};
-    info.shape_input_indices = std::move(shape_input_indices);
-    const auto& output_shape = info.get_output_shape();
-    auto output_axes         = range(output_shape.ndim());
-    auto output_dims         = output_shape.to_symbolic().dyn_dims();
+    info.shape_metadata_indices = std::move(shape_metadata_indices);
+    if(output_shape.dynamic() and not output_shape.symbolic())
+        return info;
+    auto output_axes = range(output_shape.ndim());
+    auto output_dims = output_shape.to_symbolic().dyn_dims();
 
     std::copy_if(output_axes.begin(),
                  output_axes.end(),
@@ -204,14 +282,14 @@ symbolic_op_info analyze_axes(instruction_ref ins,
     info.supported = all_of(info.output_symbolic_axes, output_rule);
 
     auto input_shapes = info.get_input_shapes();
-    assert(
-        all_of(info.shape_input_indices, [&](auto index) { return index < input_shapes.size(); }));
+    assert(all_of(info.shape_metadata_indices,
+                  [&](auto index) { return index < input_shapes.size(); }));
 
     info.operands.resize(input_shapes.size());
     auto input_indices = range(input_shapes.size());
     for(auto&& [index, input, operand] : views::zip(input_indices, input_shapes, info.operands))
     {
-        if(contains(info.shape_input_indices, index))
+        if(contains(info.shape_metadata_indices, index))
             continue;
         if(not input.symbolic())
             continue;
@@ -242,6 +320,8 @@ symbolic_op_info analyze_axes(instruction_ref ins,
                 operand.retained_slice_axes.push_back(axis);
             if(desc.fill == fill_kind::dont_care)
                 continue;
+            operand.padding_requirements.push_back(
+                {axis, dimension.sym_expr, {desc.fill}, desc.semantics});
             if(fill != fill_kind::dont_care and fill != desc.fill)
                 MIGRAPHX_THROW("SPLIT_SYM_DIM: conflicting padding fills on one operand");
             fill = desc.fill;
@@ -252,10 +332,20 @@ symbolic_op_info analyze_axes(instruction_ref ins,
 }
 
 template <class OutputRule, class InputRule>
+symbolic_op_info analyze_axes(instruction_ref ins,
+                              std::vector<std::size_t> shape_metadata_indices,
+                              const OutputRule& output_rule,
+                              const InputRule& input_rule)
+{
+    return analyze_axes(
+        ins, ins->get_shape(), std::move(shape_metadata_indices), output_rule, input_rule);
+}
+
+template <class OutputRule, class InputRule>
 symbolic_op_info
 analyze_axes(instruction_ref ins, const OutputRule& output_rule, const InputRule& input_rule)
 {
-    return analyze_axes(ins, {}, output_rule, input_rule);
+    return analyze_axes(ins, std::vector<std::size_t>{}, output_rule, input_rule);
 }
 
 template <class InputRule>
@@ -265,7 +355,7 @@ symbolic_op_info analyze_axes(instruction_ref ins, const InputRule& input_rule)
 }
 
 symbolic_op_info analyze_axes(instruction_ref ins,
-                              std::vector<std::size_t> shape_input_indices = {});
+                              std::vector<std::size_t> shape_metadata_indices = {});
 
 struct symbolic_analyzer
 {

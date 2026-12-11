@@ -38,34 +38,6 @@ inline namespace MIGRAPHX_INLINE_NS {
 namespace split_sym {
 namespace {
 
-instruction_ref
-make_scatter_prefix_mask(module& m,
-                         const std::vector<std::size_t>& prefix_lens,
-                         const std::vector<std::pair<std::size_t, sym::expr>>& prefix_axes)
-{
-    assert(not prefix_axes.empty());
-    std::optional<instruction_ref> valid;
-    auto sources = m.get_parameters();
-    for(const auto& [axis, extent_expr] : prefix_axes)
-    {
-        std::vector<int64_t> positions(prefix_lens.at(axis));
-        std::iota(positions.begin(), positions.end(), int64_t{0});
-        auto index =
-            m.add_literal(literal{shape{shape::int64_type, {positions.size()}}, positions});
-        index = m.add_instruction(make_op("broadcast", {{"axis", axis}, {"out_lens", prefix_lens}}),
-                                  index);
-        auto extent = m.add_instruction(
-            make_op("eval_expr_from_shape",
-                    {{"expressions", to_value(std::vector<sym::expr>{extent_expr})}}),
-            sources);
-        extent = m.add_instruction(make_op("multibroadcast", {{"out_lens", prefix_lens}}), extent);
-        auto current = m.add_instruction(make_op("less"), index, extent);
-        valid = valid.has_value() ? m.add_instruction(make_op("logical_and"), *valid, current)
-                                  : current;
-    }
-    return *valid;
-}
-
 // The symbols that have a single value in this clone: those that are exactly a dimension of a
 // parameter whose range is one value.
 std::unordered_map<sym::expr, sym::expr>
@@ -152,12 +124,8 @@ normalize_negative_indices(module& m, instruction_ref source, instruction_ref in
             m.add_instruction(make_op("convert", {{"target_type", shape::int64_type}}), indices);
     auto extent = m.add_instruction(
         make_op("eval_expr_from_shape", {{"expressions", to_value(extents)}}), parameters);
-    extent        = m.add_instruction(make_op("multibroadcast", {{"out_lens", lens}}), extent);
-    auto zero     = m.add_literal(literal{shape{shape::int64_type, {1}}, {int64_t{0}}});
-    zero          = m.add_instruction(make_op("multibroadcast", {{"out_lens", lens}}), zero);
-    auto negative = m.add_instruction(make_op("less"), indices, zero);
-    auto wrapped  = m.add_instruction(make_op("add"), indices, extent);
-    return m.add_instruction(make_op("where"), negative, wrapped, indices);
+    extent = m.add_instruction(make_op("multibroadcast", {{"out_lens", lens}}), extent);
+    return wrap_negative_indices(m, indices, extent);
 }
 
 struct analyze_scatternd : analyzer<analyze_scatternd>
@@ -195,11 +163,10 @@ struct analyze_scatternd : analyzer<analyze_scatternd>
         return result;
     }
 
-    static instruction_ref
-    freeze_negative_indices(module& m,
-                            instruction_ref source,
-                            const std::vector<instruction_ref>& args,
-                            const std::unordered_map<sym::expr, std::size_t>&)
+    static instruction_ref freeze_negative_indices(module& m,
+                                                   instruction_ref source,
+                                                   const std::vector<instruction_ref>& args,
+                                                   const freezer_context&)
     {
         assert(args.size() == 3);
         auto indices = normalize_negative_indices(m, source, args.at(1));
@@ -209,17 +176,13 @@ struct analyze_scatternd : analyzer<analyze_scatternd>
     static instruction_ref freeze(module& m,
                                   instruction_ref source,
                                   const std::vector<instruction_ref>& args,
-                                  const std::unordered_map<sym::expr, std::size_t>&)
+                                  const freezer_context&)
     {
         assert(args.size() == 3);
         const auto& index_shape = source->inputs().at(1)->get_shape();
         auto index_rank         = index_shape.ndim();
         assert(index_rank > 0);
-        std::vector<std::pair<std::size_t, sym::expr>> prefix_axes;
-        const auto& index_dims = index_shape.dyn_dims();
-        for(std::size_t axis = 0; axis + 1 < index_rank; ++axis)
-            if(is_variable_axis(index_dims.at(axis)))
-                prefix_axes.emplace_back(axis, index_dims.at(axis).sym_expr);
+        auto prefix_axes = variable_prefix_axes(index_shape, index_rank - 1);
         assert(not prefix_axes.empty());
 
         const auto& op  = source->get_operator();
@@ -233,7 +196,7 @@ struct analyze_scatternd : analyzer<analyze_scatternd>
         // Before the padding below changes the extents of the indexed axes
         indices = normalize_negative_indices(m, source, indices);
 
-        auto valid                 = make_scatter_prefix_mask(m, index_lens, prefix_axes);
+        auto valid                 = make_prefix_mask(m, index_lens, prefix_axes);
         auto effective_index_depth = index_depth;
         if(index_depth == 0)
         {

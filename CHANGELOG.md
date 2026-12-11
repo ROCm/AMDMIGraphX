@@ -13,6 +13,11 @@ Full documentation for MIGraphX is available at
 ### Changed
 
 * Changed ONNX `Range` parsing to give the output a bounded symbolic dimension when the range of a run-time limit (such as a count of selected elements) can be inferred, and to set `dynamic_range`'s `max_output` to that bound, instead of an unbounded length (#5667).
+* Changed symbolic evaluation of `convert` to also cover `float` and `double` for whole-number values, and extended it to `float` and `double` results of the binary operators (`add`, `sub`, `mul`, `div`, `min`, `max`), so a size computed as `int(min(limit, float(n)))`, as tf2onnx exports a TensorFlow `minimum`, keeps a symbolic value (#5515).
+
+### Changed
+
+* Changed `gather` symbolic evaluation to give the repeated value of data holding one value for every element without needing the indices, so a slice by a count read with a run-time index (as in the TensorFlow object detection postprocessing) stays static (#5513).
 
 ### Resolved issues
 
@@ -61,6 +66,7 @@ Full documentation for MIGraphX is available at
 * Fixed GPU kernel compilation aborting on HIP toolchains whose clang emits the experimental `-Wlifetime-safety-experimental-field-origin-escape` warning, which is treated as an error under the `-Weverything -Werror` flags used for JIT kernel compilation and is a false positive on `tensor_view`'s non-owning pointer accessors (ROCM-34291).
 * Fixed parsing ONNX models where a node with a subgraph (for example `Loop`) is listed before the producer of a value its subgraph reads from the outer scope, which failed with "unavailable due to unordered nodes" (#5507).
 * Fixed GPU `broadcast_with_dims` (ONNX `Expand` to a run-time shape) reading its dims on the host from GPU memory without a copy or a stream sync, which could give the output a wrong shape when a kernel computes the dims (#5531).
+* Fixed the GPU target leaving a two-input `reshape` (reshape into an output buffer) in the program when the data cannot be viewed with the buffer's layout, which copied on the host with `std::copy` over GPU memory without a stream sync. It appeared in the symbolic (`--enable-symbolic`) LLM path between padded blocks, where it made Dolly-v2's attention read unfinished keys and queries and produce wrong, run-to-run different results on MI250. The data is now copied into the buffer by a device kernel (#5662).
 * Fixed `compute_broadcasted_lens` broadcasting a dimension of 1 to 1 instead of 0 when the other dimension is 0, which made `broadcast_with_dims` produce one element for an empty target dimension (#5529).
 * Fixed a GPU memory access fault when an ONNX `Flatten` has a symbolic input: the `flatten` operator is not rewritten to a `reshape` for a symbolic shape and copied its input into a host buffer, which the next GPU kernel then read. The ONNX parser now emits a `reshape` through a new `flatten` op builder (#5627).
 * Fixed `eliminate_concat` returning a strided view of the concat buffer as a program output when a concat input is also returned (for example a time cache kept as the last frames of a `concat`), which made integrations that allocate packed outputs, such as the ONNX Runtime MIGraphX EP, write past the end of the output buffer (#5484).

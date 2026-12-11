@@ -15643,6 +15643,35 @@ def range_bounded_limit_arith_test():
 
 
 @onnx_test()
+def range_float_min_test():
+    # Range over min(5, len(x)), computed in float the way tf2onnx exports a TensorFlow minimum
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, ['N'])
+    out = helper.make_tensor_value_info('y', TensorProto.INT32, ['M'])
+
+    zero = helper.make_tensor('zero', TensorProto.INT64, [1], [0])
+    one = helper.make_tensor('one', TensorProto.INT64, [1], [1])
+    limit = helper.make_tensor('limit', TensorProto.FLOAT, [], [5.0])
+    start = helper.make_tensor('start', TensorProto.INT32, [], [0])
+    delta = helper.make_tensor('delta', TensorProto.INT32, [], [1])
+
+    nodes = [
+        helper.make_node('Shape', ['x'], ['x_shape']),
+        helper.make_node('Cast', ['x_shape'], ['x_shape_int32'],
+                         to=TensorProto.INT32),
+        helper.make_node('Slice', ['x_shape_int32', 'zero', 'one'], ['n']),
+        helper.make_node('Squeeze', ['n', 'zero'], ['n_scalar']),
+        helper.make_node('Cast', ['n_scalar'], ['n_float'],
+                         to=TensorProto.FLOAT),
+        helper.make_node('Min', ['limit', 'n_float'], ['count_float']),
+        helper.make_node('Cast', ['count_float'], ['count'],
+                         to=TensorProto.INT32),
+        helper.make_node('Range', ['start', 'count', 'delta'], ['y']),
+    ]
+
+    return (nodes, [x], [out], [zero, one, limit, start, delta])
+
+
+@onnx_test()
 def range_test():
 
     start_val = np.array([10])
@@ -19053,6 +19082,64 @@ def skip_layer_normalization_invalid_input_test():
                                  domain="com.microsoft")
 
     return ([node], [x, skip, gamma], [y])
+
+
+@onnx_test()
+def slice_gather_end_test():
+    # The end is read with a run-time index from a tensor holding one repeated value, like the
+    # per-image box count in the TensorFlow object detection postprocessing
+    data = helper.make_tensor_value_info('data', TensorProto.FLOAT, [8, 4])
+    index = helper.make_tensor_value_info('index', TensorProto.INT64, [])
+    out = helper.make_tensor_value_info('y', TensorProto.FLOAT, [5, 4])
+
+    counts = helper.make_tensor('counts', TensorProto.INT64, [2], [5, 5])
+    starts = helper.make_tensor('starts', TensorProto.INT64, [1], [0])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
+
+    nodes = [
+        helper.make_node('Gather', ['counts', 'index'], ['count'], axis=0),
+        helper.make_node('Unsqueeze', ['count', 'axes'], ['ends']),
+        helper.make_node('Slice', ['data', 'starts', 'ends', 'axes'], ['y']),
+    ]
+
+    return (nodes, [data, index], [out], [counts, starts, axes])
+
+
+@onnx_test()
+def slice_gather_end_loop_test():
+    # counts is in the outer scope and the Loop body reads the end from it with the iteration number
+    body = helper.make_graph([
+        helper.make_node('Identity', ['keep_going_inp'], ['keep_going']),
+        helper.make_node('Gather', ['counts', 'iteration_num'], ['count'],
+                         axis=0),
+        helper.make_node('Unsqueeze', ['count', 'axes'], ['ends']),
+        helper.make_node('Slice', ['data', 'starts', 'ends', 'axes'],
+                         ['rows']),
+    ], 'body', [
+        helper.make_tensor_value_info('iteration_num', TensorProto.INT64, []),
+        helper.make_tensor_value_info('keep_going_inp', TensorProto.BOOL, []),
+    ], [
+        helper.make_tensor_value_info('keep_going', TensorProto.BOOL, []),
+        helper.make_tensor_value_info('rows', TensorProto.FLOAT, [5, 4]),
+    ])
+
+    node = helper.make_node('Loop', ['max_trip_count', 'keep_going_cond'],
+                            ['y'],
+                            body=body)
+
+    data = helper.make_tensor_value_info('data', TensorProto.FLOAT, [8, 4])
+    out = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 5, 4])
+
+    max_trip_count = helper.make_tensor('max_trip_count', TensorProto.INT64,
+                                        [], [2])
+    keep_going_cond = helper.make_tensor('keep_going_cond', TensorProto.BOOL,
+                                         [], [True])
+    counts = helper.make_tensor('counts', TensorProto.INT64, [2], [5, 5])
+    starts = helper.make_tensor('starts', TensorProto.INT64, [1], [0])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
+
+    return ([node], [data], [out],
+            [max_trip_count, keep_going_cond, counts, starts, axes])
 
 
 @onnx_test()

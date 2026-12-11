@@ -412,7 +412,6 @@ struct cpu_apply
         extend_dnnl_op("softmax", "dnnl::softmax");
 
         extend_op("im2col", "cpu::im2col", false);
-        extend_op("pad", "cpu::pad", false);
         extend_op("rnn_var_sl_last_output", "cpu::rnn_var_sl_last_output", false);
     }
 
@@ -448,6 +447,10 @@ struct cpu_apply
                 apply_convolution_backwards(it);
             }
 #endif
+            else if(it->name() == "pad")
+            {
+                apply_pad(it);
+            }
             else if(it->name() == "reshape")
             {
                 if(it->inputs().size() == 2)
@@ -494,6 +497,16 @@ struct cpu_apply
             return replace_dnnl(ins, make_op("dnnl::pooling", op.to_value()));
         return ins;
     }
+
+    // cpu::pad reads the pads from its attribute, so a pad with a pads input is not lowered
+    instruction_ref apply_pad(instruction_ref ins) const
+    {
+        if(ins->inputs().size() != 1)
+            return ins;
+        return modl->replace_instruction(
+            ins, make_op("cpu::pad", ins->get_operator().to_value()), ins->inputs());
+    }
+
     /*
     Lowers reshape copy operator to reshape lazy by inserting contiguous operators around it.
     Contiguous ops will later by removed by eliminate_contiguous pass.

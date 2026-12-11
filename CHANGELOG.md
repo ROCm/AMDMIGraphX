@@ -19,6 +19,10 @@ Full documentation for MIGraphX is available at
 
 * Changed `gather` symbolic evaluation to give the repeated value of data holding one value for every element without needing the indices, so a slice by a count read with a run-time index (as in the TensorFlow object detection postprocessing) stays static (#5513).
 
+### Changed
+
+* Added support for ONNX `If` branches that return outputs of different shapes with symbolic shapes, such as a decoder with and without a KV cache; the output takes the shape of the branch taken at run time (#5560).
+
 ### Resolved issues
 
 * Fixed a parse failure in `HardSigmoid` and `HardSwish` when an input has a dynamic shape (#5701).

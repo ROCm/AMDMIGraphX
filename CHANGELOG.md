@@ -94,6 +94,10 @@ Full documentation for MIGraphX is available at
 
 * Optimized GPU kernels that use `uninitialized_buffer` for LDS by aligning it to at least 16 bytes by default, as clang does for plain arrays, so wide elements move with one LDS access; this recovers the ~20% FP32 `topk` slowdown introduced in #5324 (#5608).
 
+### Optimized
+
+* Cached the interval of a symbolic expression (`sym::expr::eval_interval`) in the expression and made `dynamic_dimension ==` return as soon as two symbolic dimensions have the same expression. Programs with many symbolic shapes no longer re-derive the same intervals for every shape comparison and buffer size. Compiling the UL SSDMobileNetV2 (data-dependent `NonMaxSuppression` and `TopK`, with the open data-dependent PRs applied) went from 1695 s to 84 s.
+
 ## MIGraphX 2.19 for ROCm 10.2.0
 
 ### Added

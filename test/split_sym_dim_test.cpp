@@ -5419,6 +5419,67 @@ TEST_CASE(split_sym_dim_dyn_concat_count_root)
     }
 }
 
+// The branches of an if: each applies `op` to x of the main module and returns it
+template <class F>
+migraphx::program make_if_over_x(const se& n, F branch)
+{
+    migraphx::program p;
+    auto& m        = *p.get_main_module();
+    auto cond      = m.add_parameter("cond", migraphx::shape{migraphx::shape::bool_type, {1}});
+    auto x         = m.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}}});
+    auto* then_mod = branch(p, "then", "relu", x);
+    auto* else_mod = branch(p, "else", "neg", x);
+    auto result    = m.add_instruction(migraphx::make_op("if"), {cond}, {then_mod, else_mod});
+    m.add_return({m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), result)});
+    return p;
+}
+
+TEST_CASE(split_sym_dim_specializes_if_branches)
+{
+    // The branches read x of the main module; its symbol is the root of their blocks
+    auto n = var("n", {1, 8}, {2});
+    auto p = make_if_over_x(n, [](auto& prog, const auto& name, const auto& op, auto x) {
+        auto* sm = prog.create_module(name);
+        sm->add_return({sm->add_instruction(migraphx::make_op(op), x)});
+        return sm;
+    });
+    run_pass(p);
+
+    auto expected = make_if_over_x(n, [&](auto& prog, const auto& name, const auto& op, auto x) {
+        std::vector<clone_spec> clones = {{1, 1}, {2, 2}, {3, 8}};
+        std::vector<migraphx::module_ref> modules;
+        std::transform(
+            clones.begin(), clones.end(), std::back_inserter(modules), [&](const auto& clone) {
+                auto* sm = prog.create_module(std::string{name} + ":split_sym_dim_0_" +
+                                              std::to_string(modules.size()));
+                auto clone_x =
+                    clone.min == clone.max
+                        ? sm->add_parameter(
+                              "x", migraphx::shape{migraphx::shape::float_type, {clone.min}})
+                        : sm->add_parameter(
+                              "x",
+                              migraphx::shape{migraphx::shape::float_type,
+                                              {dd{var("n", {clone.min, clone.max})}}});
+                auto padded =
+                    sm->add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_x);
+                sm->add_return({sm->add_instruction(migraphx::make_op(op), padded)});
+                return sm;
+            });
+        auto* sm    = prog.create_module(name);
+        auto select = sm->add_instruction(
+            migraphx::make_op("select_module",
+                              {{"output_dyn_shapes",
+                                migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                                    migraphx::shape{migraphx::shape::float_type, {dd{n}}}}})}}),
+            {x},
+            modules);
+        sm->add_return(
+            {sm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select)});
+        return sm;
+    });
+    EXPECT(matches_expected(p, expected));
+}
+
 TEST_CASE(split_sym_dim_keeps_unsupported_dependency_outside_clone)
 {
     auto n = var("n", {1, 8}, {2});

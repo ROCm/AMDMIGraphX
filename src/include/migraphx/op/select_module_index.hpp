@@ -25,6 +25,7 @@
 #define MIGRAPHX_GUARD_OPERATORS_SELECT_MODULE_INDEX_HPP
 
 #include <migraphx/check_shapes.hpp>
+#include <migraphx/context.hpp>
 #include <migraphx/module.hpp>
 #include <migraphx/stringutils.hpp>
 
@@ -53,6 +54,17 @@ struct select_module_index
 {
     std::vector<std::size_t> index_map;
     bool exact_inputs = true;
+
+    // Parameter names and output shapes of each submodule, in submodule order. Set by
+    // finalize, once the submodules no longer change, so that compute does not rebuild
+    // them on every run (it runs once per layer per step). Not reflected.
+    struct submodule_params
+    {
+        std::vector<std::string> inputs;
+        std::vector<std::string> outputs;
+        std::vector<shape> output_shapes;
+    };
+    std::vector<submodule_params> params;
 
     template <class Self, class F>
     static auto reflect(Self& self, F f)
@@ -193,6 +205,31 @@ struct select_module_index
         return std::distance(map.begin(), it);
     }
 
+    submodule_params make_params(module_ref mod) const
+    {
+        submodule_params result;
+        result.inputs       = get_input_parameter_names(mod);
+        result.outputs      = get_output_parameter_names(mod);
+        auto param_shapes   = mod->get_parameter_shapes();
+        std::transform(result.outputs.begin(),
+                       result.outputs.end(),
+                       std::back_inserter(result.output_shapes),
+                       [&](const auto& name) { return param_shapes.at(name); });
+        return result;
+    }
+
+    void finalize(context&,
+                  const shape&,
+                  const std::vector<shape>&,
+                  const std::vector<module_ref>& submodule_list)
+    {
+        params.clear();
+        std::transform(submodule_list.begin(),
+                       submodule_list.end(),
+                       std::back_inserter(params),
+                       [&](module_ref mod) { return make_params(mod); });
+    }
+
     argument compute(const shape&,
                      const std::vector<argument>& args,
                      const std::vector<module_ref>& submodule_list,
@@ -207,37 +244,48 @@ struct select_module_index
         const auto idx           = find_submodule_index(index, index_map, submodule_list.size());
         module_ref module_to_run = submodule_list[idx];
 
-        std::unordered_map<std::string, argument> p_map;
+        // Before finalize (eg evaluated during compilation) the submodules can still
+        // change, so their parameters are read from them each time
+        submodule_params unfinalized;
+        const submodule_params* found = nullptr;
+        if(params.size() == submodule_list.size())
+        {
+            found = &params[idx];
+        }
+        else
+        {
+            unfinalized = make_params(module_to_run);
+            found       = &unfinalized;
+        }
+        const auto& mod_params = *found;
 
-        auto in_param_names = get_input_parameter_names(module_to_run);
+        std::unordered_map<std::string, argument> p_map;
+        p_map.reserve(mod_params.inputs.size() + mod_params.outputs.size());
+
         // args[0] is the index, a trailing output buffer is only present once
         // lowering appends one, so do not require it here
-        assert(in_param_names.size() + 1 <= args.size());
-        std::transform(in_param_names.begin(),
-                       in_param_names.end(),
+        assert(mod_params.inputs.size() + 1 <= args.size());
+        std::transform(mod_params.inputs.begin(),
+                       mod_params.inputs.end(),
                        args.begin() + 1,
                        std::inserter(p_map, p_map.end()),
                        [&](auto&& name, auto&& a) { return std::make_pair(name, a); });
 
-        auto out_param_names    = get_output_parameter_names(module_to_run);
-        auto param_shapes       = module_to_run->get_parameter_shapes();
         auto output_sub_objects = args.back().get_sub_objects();
-        assert(out_param_names.size() == output_sub_objects.size());
-        std::transform(out_param_names.begin(),
-                       out_param_names.end(),
-                       output_sub_objects.begin(),
-                       std::inserter(p_map, p_map.end()),
-                       [&](auto&& name, auto&& a) {
-                           const auto& ps = param_shapes.at(name);
-                           if(a.get_shape() != ps)
-                           {
-                               MIGRAPHX_THROW("SELECT_MODULE_INDEX: output buffer " +
-                                              to_string(a.get_shape()) +
-                                              " does not match output parameter " + name + " " +
-                                              to_string(ps) + ".");
-                           }
-                           return std::make_pair(name, a);
-                       });
+        assert(mod_params.outputs.size() == output_sub_objects.size());
+        for(std::size_t i = 0; i < mod_params.outputs.size(); ++i)
+        {
+            const auto& name = mod_params.outputs[i];
+            const auto& ps   = mod_params.output_shapes[i];
+            const auto& a    = output_sub_objects[i];
+            if(a.get_shape() != ps)
+            {
+                MIGRAPHX_THROW("SELECT_MODULE_INDEX: output buffer " + to_string(a.get_shape()) +
+                               " does not match output parameter " + name + " " + to_string(ps) +
+                               ".");
+            }
+            p_map.emplace(name, a);
+        }
         auto results = run(module_to_run, p_map);
         return argument{results};
     }

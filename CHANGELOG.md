@@ -94,6 +94,10 @@ Full documentation for MIGraphX is available at
 
 * Optimized GPU kernels that use `uninitialized_buffer` for LDS by aligning it to at least 16 bytes by default, as clang does for plain arrays, so wide elements move with one LDS access; this recovers the ~20% FP32 `topk` slowdown introduced in #5324 (#5608).
 
+### Optimized
+
+* `rewrite_gelu` returns early when a module has neither a `tanh` nor an `erf` instruction, which every GELU pattern it matches needs. On models without GELU, such as Llama with SwiGLU, this removes a sweep that found nothing and took 4.4 s per compile on an 8B INT4 model.
+
 ## MIGraphX 2.19 for ROCm 10.2.0
 
 ### Added

@@ -751,6 +751,25 @@ bool winograd_f23_profitable_gfx1100(
     return not nhwc or (in_ch % 16 == 0 and spatial <= 32);
 }
 
+// Runs the heuristic of the device and the input type.
+bool winograd_f23_profitable_on(const std::string& gfx_name,
+                                shape::type_t type,
+                                std::size_t in_ch,
+                                std::size_t out_ch,
+                                std::size_t height,
+                                std::size_t width,
+                                bool nhwc)
+{
+    // The fp32 kernel is not selected on gfx1100.
+    if(gfx_name == "gfx1100" and type == shape::float_type)
+        return false;
+    if(gfx_name == "gfx1100")
+        return winograd_f23_profitable_gfx1100(in_ch, out_ch, height, width, nhwc);
+    if(type == shape::float_type)
+        return winograd_f23_fp32_profitable(in_ch, out_ch, height, width, nhwc);
+    return winograd_f23_profitable(in_ch, out_ch, height, width, nhwc);
+}
+
 auto conv_winograd_f23(const std::string& gfx_name)
 {
     return match::make_basic_pred_matcher([=](instruction_ref ins) {
@@ -800,15 +819,8 @@ auto conv_winograd_f23(const std::string& gfx_name)
         // fp16 uses the WMMA kernel's heuristic, fp32 the FMA/DPP kernel's.
         if(enabled(MIGRAPHX_ENABLE_WINOGRAD{}))
             return true;
-        // The fp32 kernel is not selected on gfx1100.
-        if(gfx_name == "gfx1100" and x_type == shape::float_type)
-            return false;
-        if(gfx_name == "gfx1100")
-            return winograd_f23_profitable_gfx1100(
-                w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc);
-        if(x_type == shape::float_type)
-            return winograd_f23_fp32_profitable(w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc);
-        return winograd_f23_profitable(w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc);
+        return winograd_f23_profitable_on(
+            gfx_name, x_type, w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc);
     });
 }
 

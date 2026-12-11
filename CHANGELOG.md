@@ -22,6 +22,7 @@ Full documentation for MIGraphX is available at
 * Changed `migraphx-driver verify --ref-use-double` (`ref_use_double` in the program verify options) to also compute `bf16` and the fp8 types in double on the ref target, not only `half` and `float`.
 * Changed symbolic evaluation of `add`, `sub`, `mul` and `div` to also compute int32 values, and of `convert` to also convert from `bool`, so sizes that tf2onnx computes in int32, such as the pad size after `NonMaxSuppression`, keep a symbolic or static dimension (#5511).
 * Changed ONNX `Range` parsing to give the output a bounded symbolic dimension when the range of a run-time limit (such as a count of selected elements) can be inferred, and to set `dynamic_range`'s `max_output` to that bound, instead of an unbounded length (#5667).
+* Changed `gather` symbolic evaluation to give the repeated value of data holding one value for every element without needing the indices, so a slice by a count read with a run-time index (as in the TensorFlow object detection postprocessing) stays static (#5513).
 
 ### Resolved issues
 

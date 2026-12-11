@@ -740,10 +740,7 @@ struct miopen_apply
                 // The data input stays on GPU since slice and broadcast_with_dims create an aliased
                 // view into it. Copy only the runtime metadata inputs.
                 for(std::size_t i = 1; i < inputs.size(); ++i)
-                {
-                    inputs[i] =
-                        mod->insert_instruction(ins, make_op("hip::copy_from_gpu"), inputs[i]);
-                }
+                    inputs[i] = insert_host_scalar(ins, inputs[i]);
                 return mod->replace_instruction(
                     ins, mod->insert_instruction(ins, ins->get_operator(), inputs));
             }

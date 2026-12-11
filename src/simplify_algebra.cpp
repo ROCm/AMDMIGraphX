@@ -721,6 +721,8 @@ struct find_dot_axis_linear_ops
         // A zero pad that only extends the tracked axis
         static bool is_axis_pad(instruction_ref ins, std::size_t axis)
         {
+            if(ins->inputs().size() != 1)
+                return false;
             auto v = ins->get_operator().to_value();
             if(v.at("mode").to<op::pad::pad_op_mode_t>() != op::pad::constant_pad or
                not float_equal(v.at("value").to<float>(), 0.0f))

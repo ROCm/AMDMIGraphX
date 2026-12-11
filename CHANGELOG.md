@@ -19,6 +19,10 @@ Full documentation for MIGraphX is available at
 
 * Changed `gather` symbolic evaluation to give the repeated value of data holding one value for every element without needing the indices, so a slice by a count read with a run-time index (as in the TensorFlow object detection postprocessing) stays static (#5513).
 
+### Changed
+
+* Added symbolic pads to the `pad` operator, with the run-time pads as an optional input, and parsing of ONNX `Pad` with `pads` that are not constant but resolve to symbolic expressions, such as the pads tf2onnx computes from a tensor's shape, along with symbolic evaluation of `transpose` and of `concat` on inputs of any rank. A pad that fills each axis up to its upper bound becomes `fixed_pad` (#5514).
+
 ### Resolved issues
 
 * Fixed a parse failure in `HardSigmoid` and `HardSwish` when an input has a dynamic shape (#5701).

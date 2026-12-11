@@ -26,17 +26,41 @@
 #include <migraphx/ranges.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/make_op.hpp>
+#include <cmath>
+#include <limits>
+#include <optional>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
 namespace onnx {
+
+// The largest length of a range that counts by one from start up to a limit within limit_bounds
+static std::optional<int64_t> bounded_length(const sym::scalar& start,
+                                             const std::optional<sym::interval>& limit_bounds)
+{
+    if(not limit_bounds.has_value())
+        return std::nullopt;
+    const double length = std::ceil(sym::to<double>(limit_bounds->max) - sym::to<double>(start));
+    // A longer bound is no tighter than the default max_output of dynamic_range
+    if(not std::isfinite(length) or length >= std::numeric_limits<int>::max())
+        return std::nullopt;
+    return std::llround(std::max(length, 0.0));
+}
+
+// The value of x when it is one fixed element
+static std::optional<sym::scalar> single_value(const sym_argument& x)
+{
+    if(x.empty() or x.get().size() != 1)
+        return std::nullopt;
+    return sym::fixed_value(x.get().front());
+}
 
 struct parse_range : op_parser<parse_range>
 {
     std::vector<op_desc> operators() const { return {{"Range"}}; }
 
     instruction_ref parse(const op_desc& /*opd*/,
-                          const onnx_parser& /*parser*/,
+                          onnx_parser& parser,
                           onnx_parser::node_info info,
                           std::vector<instruction_ref> args) const
     {
@@ -46,19 +70,15 @@ struct parse_range : op_parser<parse_range>
 
         if(start_arg.empty() or limit_arg.empty() or delta_arg.empty())
         {
-            const auto start = args[0]->sym_eval();
-            const auto limit = args[1]->sym_eval();
-            const auto delta = args[2]->sym_eval();
-            if(not start.empty() and not limit.empty() and not delta.empty())
+            const auto start       = args[0]->sym_eval();
+            const auto limit       = args[1]->sym_eval();
+            const auto delta_value = single_value(args[2]->sym_eval());
+            const bool unit_delta = delta_value.has_value() and sym::to<int64_t>(*delta_value) == 1;
+            if(unit_delta and not start.empty() and not limit.empty())
             {
                 const auto start_values = start.get();
                 const auto limit_values = limit.get();
-                const auto delta_values = delta.get();
-                const auto delta_value  = delta_values.size() == 1
-                                              ? sym::fixed_value(delta_values.front())
-                                              : std::nullopt;
-                if(start_values.size() == 1 and limit_values.size() == 1 and
-                   delta_value.has_value() and sym::to<int64_t>(*delta_value) == 1)
+                if(start_values.size() == 1 and limit_values.size() == 1)
                 {
                     const auto output_length = limit_values.front() - start_values.front();
                     const auto output_bounds = output_length.eval_interval();
@@ -68,6 +88,21 @@ struct parse_range : op_parser<parse_range>
                         return info.add_instruction(
                             make_op("dynamic_range", {{"output_dim", to_value(output_dim)}}), args);
                     }
+                }
+            }
+            const auto start_value = single_value(start);
+            // A limit only known at run time gives a length symbol from the bounds of the limit
+            if(unit_delta and limit.empty() and start_value.has_value())
+            {
+                const auto max_length = bounded_length(*start_value, args[1]->sym_eval_bounds());
+                if(max_length.has_value())
+                {
+                    const shape::dynamic_dimension output_dim{
+                        sym::var(parser.symbol_names.allocate(info.name), {0, *max_length})};
+                    return info.add_instruction(make_op("dynamic_range",
+                                                        {{"max_output", *max_length},
+                                                         {"output_dim", to_value(output_dim)}}),
+                                                args);
                 }
             }
             return info.add_instruction(make_op("dynamic_range"), args);

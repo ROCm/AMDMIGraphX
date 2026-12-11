@@ -346,8 +346,9 @@ static std::size_t hash_scalar(scalar s)
             // literal of the same value
             if constexpr(std::is_floating_point<t>{})
             {
-                const double int64_limit = std::ldexp(1.0, std::numeric_limits<int64_t>::digits);
-                if(std::isfinite(x) and std::abs(x) < int64_limit)
+                // A value that is not a number or is outside int64_t cannot be converted
+                const double limit = std::ldexp(1.0, std::numeric_limits<int64_t>::digits);
+                if(x >= -limit and x < limit)
                 {
                     int64_t i = x;
                     if(float_equal(x, i))

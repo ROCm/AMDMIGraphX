@@ -214,6 +214,28 @@ TEST_CASE(op_sym_gather)
     EXPECT(result == symbolic_tensor_value{s, lit(10)});
 }
 
+TEST_CASE(op_sym_gather_repeated_value_unknown_indices)
+{
+    const auto s = var("S", {1, 16});
+    EXPECT(symbolic_compute(migraphx::make_op("gather", {{"axis", 0}}),
+                            shape{shape::int64_type, {2}},
+                            {shape{shape::int64_type, {3}}, shape{shape::int64_type, {2}}},
+                            {symbolic_tensor_value{s, s, s}, std::nullopt}) ==
+           symbolic_tensor_value{s, s});
+    EXPECT(not symbolic_compute(migraphx::make_op("gather", {{"axis", 0}}),
+                                shape{shape::int64_type, {2}},
+                                {shape{shape::int64_type, {3}}, shape{shape::int64_type, {2}}},
+                                {symbolic_tensor_value{s, s, lit(2)}, std::nullopt})
+                   .has_value());
+    // An index known to be out of range is still rejected
+    EXPECT(not symbolic_compute(
+                   migraphx::make_op("gather", {{"axis", 0}}),
+                   shape{shape::int64_type, {2}},
+                   {shape{shape::int64_type, {3}}, shape{shape::int64_type, {2}}},
+                   {symbolic_tensor_value{s, s, s}, symbolic_tensor_value{lit(0), lit(7)}})
+                   .has_value());
+}
+
 TEST_CASE(op_sym_gather_rejects_wrong_output_size)
 {
     EXPECT(not symbolic_compute(migraphx::make_op("gather", {{"axis", 0}}),
@@ -430,6 +452,32 @@ TEST_CASE(op_sym_div)
 
     EXPECT(symbolic_compute(migraphx::make_op("div"), output, inputs, values) ==
            symbolic_tensor_value{s / lit(2), lit(2)});
+}
+
+TEST_CASE(op_sym_min)
+{
+    const auto s = var("S", {1, 16});
+    const shape output{shape::int64_type, {2}};
+    const std::vector<shape> inputs = {shape{shape::int64_type, {2}},
+                                       shape{shape::int64_type, {2}, {0}}};
+    const symbolic_inputs values    = {symbolic_tensor_value{s, lit(4)},
+                                       symbolic_tensor_value{lit(8)}};
+
+    EXPECT(symbolic_compute(migraphx::make_op("min"), output, inputs, values) ==
+           symbolic_tensor_value{migraphx::sym::min(s, lit(8)), lit(4)});
+}
+
+TEST_CASE(op_sym_max)
+{
+    const auto s = var("S", {1, 16});
+    const shape output{shape::int64_type, {2}};
+    const std::vector<shape> inputs = {shape{shape::int64_type, {2}},
+                                       shape{shape::int64_type, {2}, {0}}};
+    const symbolic_inputs values    = {symbolic_tensor_value{s, lit(4)},
+                                       symbolic_tensor_value{lit(8)}};
+
+    EXPECT(symbolic_compute(migraphx::make_op("max"), output, inputs, values) ==
+           symbolic_tensor_value{migraphx::sym::max(s, lit(8)), lit(8)});
 }
 
 TEST_CASE(op_sym_equal)

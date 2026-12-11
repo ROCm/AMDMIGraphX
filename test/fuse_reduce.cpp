@@ -2708,6 +2708,71 @@ TEST_CASE(unpack_int4_broadcast_reduce_pointwise)
     EXPECT(p1.sort() == p2.sort());
 }
 
+// The packed input is half as long on the packed axis, so it rebases onto the common dims with a
+// different length than the unpacked input. That is a valid rebase, so the unsqueeze and the
+// pointwise after the reduce must still fuse into it.
+TEST_CASE(unpack_int4_reduce_unsqueeze_pointwise)
+{
+    migraphx::shape ps{migraphx::shape::uint8_type, {2, 4}};
+    migraphx::shape xs{migraphx::shape::float_type, {2, 8}};
+    migraphx::shape ys{migraphx::shape::float_type, {2, 8, 1}};
+    migraphx::program p1;
+    {
+        auto* mm  = p1.get_main_module();
+        auto wp   = mm->add_parameter("wp", ps);
+        auto x    = mm->add_parameter("x", xs);
+        auto y    = mm->add_parameter("y", ys);
+        auto rsum = add_reduce(
+            p1,
+            "main:pointwise0:main:reduce_sum0:unpack_int4",
+            {wp, x},
+            {1},
+            [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto up =
+                    rm->add_instruction(migraphx::make_op("unpack_int4", {{"axis", 1}}), inputs[0]);
+                auto mul = add_pointwise(
+                    p1, rm, "main:pointwise0", {up, inputs[1]}, convert_mul_pointwise());
+                auto rs =
+                    rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), mul);
+                return rm->add_instruction(
+                    migraphx::make_op("multibroadcast", {{"out_lens", {2, 8}}}), rs);
+            });
+        auto unsqueeze = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), rsum);
+        auto add = add_pointwise(p1, "main:pointwise1", {unsqueeze, y}, single_pointwise("add"));
+        mm->add_return({add});
+    }
+    run_pass(p1);
+
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto wp  = mm->add_parameter("wp", ps);
+        auto x   = mm->add_parameter("x", xs);
+        auto y   = mm->add_parameter("y", ys);
+        auto wpu = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), wp);
+        auto xu  = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), x);
+        auto add = add_reduce(
+            p2,
+            "main:pointwise0:main:reduce_sum0:unpack_int4_reshape:main:pointwise1",
+            {wpu, xu, y},
+            {1, 2},
+            [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto up =
+                    rm->add_instruction(migraphx::make_op("unpack_int4", {{"axis", 1}}), inputs[0]);
+                auto mul = add_pointwise(
+                    p2, rm, "main:pointwise0", {up, inputs[1]}, convert_mul_pointwise());
+                auto rs =
+                    rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), mul);
+                auto bc = rm->add_instruction(
+                    migraphx::make_op("multibroadcast", {{"out_lens", {2, 8, 1}}}), rs);
+                return add_pointwise(
+                    p2, rm, "main:pointwise1", {bc, inputs[2]}, single_pointwise("add"));
+            });
+        mm->add_return({add});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
 // The gather of the rows selected by the indices moves into the reduce,
 // which reads the selected rows of the data in place
 TEST_CASE(gather_reduce)

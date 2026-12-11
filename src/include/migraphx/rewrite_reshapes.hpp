@@ -38,7 +38,6 @@
 #include <migraphx/algorithm.hpp>
 #include <migraphx/ranges.hpp>
 #include <algorithm>
-#include <functional>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -382,10 +381,10 @@ struct rewrite_reshapes
                    (expands_into_op(ins, input_ins, x_ins) and
                     collapses_into(ins, input_ins, x_ins))))
                 return false;
-            // A chain whose common dims drop an axis of an input of x cant be rebased onto it, and
-            // must not shadow a chain on another input of ins
+            // A chain that cant be rebased onto an input of x must not shadow a chain on another
+            // input of ins
             auto desc = rewrite_descriptor(x_ins, input_ins);
-            return desc.empty() or inputs_keep_lens(x_ins, desc);
+            return desc.empty() or inputs_rebase(x_ins, desc);
         }
 
         /// The descriptor of the chain from x_ins to input_ins, rebased onto the inputs of x when
@@ -399,37 +398,17 @@ struct rewrite_reshapes
             return desc;
         }
 
-        /// Whether the common dims of desc keep the non-unit axes of every input of x_ins, since
-        /// each of them is rebased onto the common dims
-        static bool inputs_keep_lens(instruction_ref x_ins, const shape_transform_descriptor& desc)
+        /// Whether every input of x_ins can be rebased onto the common dims of desc. generate only
+        /// asserts that the rebase succeeds, so a failed one leaves the input unchanged while the
+        /// axes map names axes it does not have.
+        static bool inputs_rebase(instruction_ref x_ins, const shape_transform_descriptor& desc)
         {
-            const auto axes_map = desc.common_axes_map_from_src();
+            const auto to_common = desc.to_common_from_src();
+            const auto src_rank  = desc.common_axes_map_from_src().size();
             return all_of(x_ins->inputs(), [&](instruction_ref input) {
                 const auto& lens = input->get_shape().lens();
-                return lens.size() == axes_map.size() and
-                       axes_keep_lens(lens, desc.common_dims(lens), axes_map);
+                return lens.size() == src_rank and not to_common.rebase(lens).empty();
             });
-        }
-
-        /// Whether each non-unit axis of dims is the product of the common dims its axes map entry
-        /// names. A unit axis may grow, since a broadcast expands it.
-        static bool axes_keep_lens(const std::vector<std::size_t>& dims,
-                                   const std::vector<std::size_t>& cdims,
-                                   const std::vector<std::vector<std::size_t>>& axes_map)
-        {
-            return std::equal(axes_map.begin(),
-                              axes_map.end(),
-                              dims.begin(),
-                              dims.end(),
-                              [&](const auto& axes, auto len) {
-                                  return len == 1 or transform_accumulate(axes.begin(),
-                                                                          axes.end(),
-                                                                          std::size_t{1},
-                                                                          std::multiplies<>{},
-                                                                          [&](auto axis) {
-                                                                              return cdims[axis];
-                                                                          }) == len;
-                              });
         }
 
         /// Whether the chain broadcasts a pointwise x into the op ins. When

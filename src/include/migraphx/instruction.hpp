@@ -31,6 +31,7 @@
 #include <migraphx/operation.hpp>
 #include <migraphx/erase.hpp>
 #include <migraphx/config.hpp>
+#include <optional>
 #include <set>
 #include <unordered_set>
 #include <string>
@@ -157,6 +158,7 @@ struct MIGRAPHX_EXPORT instruction
 
     argument eval(bool check_eval = true) const;
     sym_argument sym_eval() const;
+    std::optional<sym::interval> sym_eval_bounds() const;
 
     void finalize(context& ctx);
 

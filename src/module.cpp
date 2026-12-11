@@ -261,7 +261,7 @@ void module::assign(const module& m)
             auto s      = ins->get_shape();
             copy_ins    = impl->insert(impl->instructions.end(),
                                        {builtin::param{name, order}, std::move(s), {}});
-            impl->nparams++;
+            impl->nparams = std::max(impl->nparams, order + 1);
         }
         else if(ins->name() == "@outline")
         {
@@ -873,9 +873,14 @@ instruction_ref module::insert_literal(instruction_ref ins, literal l)
 
 instruction_ref module::insert_parameter(instruction_ref ins, std::string name, shape s)
 {
-    assert(get_parameter_shape(name) == shape{});
-    impl->insert(ins, {builtin::param{std::move(name), impl->nparams}, std::move(s), {}});
-    impl->nparams++;
+    return insert_parameter(ins, builtin::param{std::move(name), impl->nparams}, std::move(s));
+}
+
+instruction_ref module::insert_parameter(instruction_ref ins, builtin::param p, shape s)
+{
+    assert(get_parameter_shape(p.parameter) == shape{});
+    impl->nparams = std::max(impl->nparams, p.order + 1);
+    impl->insert(ins, {std::move(p), std::move(s), {}});
     return std::prev(ins);
 }
 
@@ -922,19 +927,9 @@ shape module::get_parameter_shape(std::string name) const
 std::vector<std::string> module::get_parameter_names() const
 {
     std::vector<std::string> result;
-    std::vector<builtin::param> params;
-    for(auto&& ins : impl->instructions)
-    {
-        if(ins.name() == "@param")
-        {
-            auto&& param = any_cast<builtin::param>(ins.get_operator());
-            params.push_back(param);
-        }
-    }
-    std::stable_sort(
-        params.begin(), params.end(), by(std::less<>{}, [](auto&& p) { return p.order; }));
-    std::transform(params.begin(), params.end(), std::back_inserter(result), [&](auto&& p) {
-        return p.parameter;
+    auto params = this->get_parameters();
+    std::transform(params.begin(), params.end(), std::back_inserter(result), [](auto ins) {
+        return any_cast<builtin::param>(ins->get_operator()).parameter;
     });
     return result;
 }
@@ -965,6 +960,9 @@ std::vector<instruction_ref> module::get_parameters() const
     std::copy_if(refs.begin(), refs.end(), std::back_inserter(result), [&](instruction_ref ins) {
         return ins->name() == "@param";
     });
+    std::stable_sort(result.begin(), result.end(), by(std::less<>{}, [](instruction_ref ins) {
+                         return any_cast<builtin::param>(ins->get_operator()).order;
+                     }));
     return result;
 }
 

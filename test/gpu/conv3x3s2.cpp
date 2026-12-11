@@ -98,8 +98,11 @@ static std::vector<float> run(migraphx::program p,
 {
     migraphx::compile_options options;
     options.offload_copy = true;
+    // On gfx12 gpu::direct_conv takes these convolutions ahead of conv3x3s2, so turn it off
+    // to test this kernel
     if(target == "gpu")
-        migraphx::set_backend_options(options, {{"convolution_layout", "channels_first"}});
+        migraphx::set_backend_options(
+            options, {{"convolution_layout", "channels_first"}, {"disable_direct_conv", true}});
     p.compile(migraphx::make_target(target), options);
     if(uses_kernel != nullptr)
         *uses_kernel = migraphx::contains(migraphx::to_string(p), "symbol_name=conv3x3s2");
@@ -159,7 +162,8 @@ static bool rewritten(migraphx::program p)
 {
     migraphx::gpu::context ctx;
     auto* mm = p.get_main_module();
-    migraphx::run_passes(*mm, {migraphx::gpu::prefuse_ops{.ctx = &ctx}});
+    migraphx::run_passes(*mm,
+                         {migraphx::gpu::prefuse_ops{.ctx = &ctx, .disable_direct_conv = true}});
     return std::any_of(
         mm->begin(), mm->end(), [](const auto& ins) { return ins.name() == "gpu::conv3x3s2"; });
 }

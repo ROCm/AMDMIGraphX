@@ -90,12 +90,7 @@ TEST_CASE(nms_pad_int32_test)
     auto concat_starts =
         mm->add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
     auto ret = mm->add_instruction(
-        migraphx::make_op(
-            "dyn_slice",
-            {{"axes", {0}},
-             {"starts", {0}},
-             {"ends",
-              migraphx::value::array{migraphx::to_value(var("main_Concat_23", {10, 10}))}}}),
+        migraphx::make_op("dyn_slice", {{"axes", {0}}, {"starts", {0}}, {"ends", {10}}}),
         buffer,
         concat_starts,
         total);

@@ -362,6 +362,10 @@ static migraphx::shape nhwc(migraphx::shape::type_t t, const std::vector<std::si
 // instructions and fp16 has WMMA
 static migraphx::gpu::device_description gfx1201() { return {.arch = "gfx1201", .num_cu = 32}; }
 
+// 16 wave32 workgroup processors, which are 32 compute units, with the matrix instructions of
+// gfx1201 but no buffer loads in the format the kernel builds
+static migraphx::gpu::device_description gfx1151() { return {.arch = "gfx1151", .num_cu = 16}; }
+
 // 304 compute units with MFMA for fp32 and fp16
 static migraphx::gpu::device_description gfx942() { return {.arch = "gfx942", .num_cu = 304}; }
 
@@ -688,8 +692,8 @@ TEST_CASE(direct_conv_heuristic_lane_copies)
         gfx1201(), nhwc(f32, {1, 10, 128, 128}), nhwc(f32, {3, 10, 5, 5}), {{"padding", {2, 2}}}));
     EXPECT(not offloads_direct_conv(
         gfx1201(), nhwc(f32, {1, 10, 96, 96}), nhwc(f32, {3, 10, 5, 5}), {{"padding", {2, 2}}}));
-    // 47 input channels have no lane copies
-    EXPECT(not offloads_direct_conv(
+    // 47 input channels have no lane copies, and need the 256 positions per compute unit of 2
+    EXPECT(offloads_direct_conv(
         gfx1201(), nhwc(f32, {1, 47, 128, 128}), nhwc(f32, {3, 47, 5, 5}), {{"padding", {2, 2}}}));
     EXPECT(not offloads_direct_conv(
         gfx1201(), nhwc(f32, {1, 48, 128, 128}), nhwc(f32, {12, 48, 3, 3}), {{"padding", {1, 1}}}));
@@ -697,8 +701,10 @@ TEST_CASE(direct_conv_heuristic_lane_copies)
                                     nhwc(f32, {1, 48, 128, 128}),
                                     nhwc(f32, {3, 48, 5, 5}),
                                     {{"padding", {4, 4}}, {"dilation", {2, 2}}}));
+    // With WMMA up to 4 output channels over at least 12 input channels need 2048 positions
+    // per compute unit over the lane copies
     auto f16 = migraphx::shape::half_type;
-    EXPECT(not offloads_direct_conv(
+    EXPECT(offloads_direct_conv(
         gfx1201(), nhwc(f16, {1, 48, 128, 128}), nhwc(f16, {3, 48, 5, 5}), {{"padding", {2, 2}}}));
     // Channels-first fp16 over fewer than 16 input channels keeps the staged kernel's
     // positions: 2048 per compute unit over the 4 lane copies of 12 input channels
@@ -706,6 +712,73 @@ TEST_CASE(direct_conv_heuristic_lane_copies)
         gfx1201(), {f16, {1, 12, 192, 192}}, {f16, {3, 12, 5, 5}}, {{"padding", {2, 2}}}));
     EXPECT(not offloads_direct_conv(
         gfx1201(), {f16, {1, 12, 128, 128}}, {f16, {3, 12, 5, 5}}, {{"padding", {2, 2}}}));
+}
+
+// Without lane copies, fp32 unit-stride filters of at least 16 taps (25 channels-first) need
+// 256 output positions per compute unit, and strided or dilated ones 1000
+TEST_CASE(direct_conv_heuristic_no_lane_copies)
+{
+    auto f32 = migraphx::shape::float_type;
+    EXPECT(offloads_direct_conv(
+        gfx1201(), nhwc(f32, {1, 47, 128, 128}), nhwc(f32, {16, 47, 5, 5}), {{"padding", {2, 2}}}));
+    EXPECT(offloads_direct_conv(
+        gfx1201(), nhwc(f32, {1, 63, 128, 128}), nhwc(f32, {3, 63, 7, 7}), {{"padding", {3, 3}}}));
+    EXPECT(offloads_direct_conv(
+        gfx1201(), nhwc(f32, {1, 3, 128, 128}), nhwc(f32, {8, 3, 7, 7}), {{"padding", {3, 3}}}));
+    EXPECT(offloads_direct_conv(
+        gfx1151(), {f32, {1, 47, 92, 92}}, {f32, {3, 47, 5, 5}}, {{"padding", {2, 2}}}));
+    // gfx1201 stages 3 input channels channels-first too
+    EXPECT(offloads_direct_conv(
+        gfx1201(), {f32, {1, 3, 128, 128}}, {f32, {8, 3, 7, 7}}, {{"padding", {3, 3}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), {f32, {1, 3, 64, 64}}, {f32, {8, 3, 7, 7}}, {{"padding", {3, 3}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), nhwc(f32, {1, 47, 64, 64}), nhwc(f32, {3, 47, 5, 5}), {{"padding", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(gfx1201(),
+                                    nhwc(f32, {1, 23, 256, 256}),
+                                    nhwc(f32, {8, 23, 4, 4}),
+                                    {{"padding", {1, 1}}, {"stride", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(gfx1201(),
+                                    nhwc(f32, {1, 47, 128, 128}),
+                                    nhwc(f32, {3, 47, 5, 5}),
+                                    {{"padding", {4, 4}}, {"dilation", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), nhwc(f32, {1, 47, 128, 128}), nhwc(f32, {3, 47, 3, 3}), {{"padding", {1, 1}}}));
+    // With WMMA they keep 1000
+    auto f16 = migraphx::shape::half_type;
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), nhwc(f16, {1, 47, 128, 128}), nhwc(f16, {3, 47, 5, 5}), {{"padding", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1151(), {f16, {1, 47, 92, 92}}, {f16, {3, 47, 5, 5}}, {{"padding", {2, 2}}}));
+}
+
+// With WMMA, channels-last filters of at least 25 taps with up to 4 output channels over at
+// least 12 input channels need 2048 output positions per compute unit over the lane copies
+TEST_CASE(direct_conv_heuristic_wmma_channels_last_lane_copies)
+{
+    auto f16 = migraphx::shape::half_type;
+    EXPECT(offloads_direct_conv(
+        gfx1201(), nhwc(f16, {1, 64, 128, 128}), nhwc(f16, {3, 64, 7, 7}), {{"padding", {3, 3}}}));
+    EXPECT(offloads_direct_conv(gfx1201(),
+                                nhwc(f16, {1, 128, 128, 128}),
+                                nhwc(f16, {4, 128, 5, 5}),
+                                {{"padding", {2, 2}}}));
+    EXPECT(offloads_direct_conv(
+        gfx1201(), nhwc(f16, {1, 12, 192, 192}), nhwc(f16, {3, 12, 5, 5}), {{"padding", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), nhwc(f16, {1, 12, 128, 128}), nhwc(f16, {3, 12, 5, 5}), {{"padding", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), nhwc(f16, {1, 48, 96, 96}), nhwc(f16, {3, 48, 5, 5}), {{"padding", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), nhwc(f16, {1, 8, 128, 128}), nhwc(f16, {3, 8, 5, 5}), {{"padding", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), nhwc(f16, {1, 64, 128, 128}), nhwc(f16, {6, 64, 7, 7}), {{"padding", {3, 3}}}));
+    EXPECT(not offloads_direct_conv(gfx1201(),
+                                    nhwc(f16, {1, 48, 128, 128}),
+                                    nhwc(f16, {3, 48, 5, 5}),
+                                    {{"padding", {4, 4}}, {"dilation", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1201(), nhwc(f16, {1, 48, 128, 128}), nhwc(f16, {3, 48, 3, 3}), {{"padding", {1, 1}}}));
 }
 
 // Without a matrix instruction the kernel takes channels-first convolutions it reads from
@@ -906,10 +979,6 @@ TEST_CASE(direct_conv_heuristic_mfma_default_lowering)
                                     {{"padding", {2, 2}}, {"stride", {2, 2}}}));
 }
 
-// 16 wave32 workgroup processors, which are 32 compute units, with the matrix instructions of
-// gfx1201 but no buffer loads in the format the kernel builds
-static migraphx::gpu::device_description gfx1151() { return {.arch = "gfx1151", .num_cu = 16}; }
-
 // gfx11 follows the rules of gfx12 for the convolutions the kernel stages, and leaves the
 // ones gfx12 only takes by reading the input from global memory
 TEST_CASE(direct_conv_heuristic_gfx11)
@@ -936,8 +1005,10 @@ TEST_CASE(direct_conv_heuristic_gfx11)
         gfx1151(), {f16, {1, 48, 92, 92}}, {f16, {3, 48, 5, 5}}, {{"padding", {2, 2}}}));
     EXPECT(offloads_direct_conv(
         gfx1151(), nhwc(f16, {1, 64, 180, 180}), nhwc(f16, {3, 64, 7, 7}), {{"padding", {3, 3}}}));
-    EXPECT(not offloads_direct_conv(
+    EXPECT(offloads_direct_conv(
         gfx1151(), nhwc(f16, {1, 64, 92, 92}), nhwc(f16, {3, 64, 7, 7}), {{"padding", {3, 3}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1151(), nhwc(f16, {1, 64, 44, 44}), nhwc(f16, {3, 64, 7, 7}), {{"padding", {3, 3}}}));
     EXPECT(not offloads_direct_conv(
         gfx1151(), {f16, {1, 48, 92, 92}}, {f16, {12, 48, 3, 3}}, {{"padding", {1, 1}}}));
 }

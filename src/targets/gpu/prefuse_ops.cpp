@@ -421,10 +421,10 @@ std::size_t direct_conv_lane_copies(std::size_t in_channels)
     return it == copies.end() ? 1 : *it;
 }
 
-// Output positions per compute unit the kernel needs to fill the device: 1000 on its own,
-// or split_positions shared among its lane copies. Measured on gfx1201 as whole programs of
-// the conv with a bias + relu between two depthwise convs; dilated filters are not measured
-// with copies.
+// Output positions per compute unit the kernel needs to fill the device with its lane
+// copies: split_positions shared among them, and at most the 1000 it needs without copies.
+// Measured on gfx1201 as whole programs of the conv with a bias + relu between two depthwise
+// convs; dilated filters are not measured with copies.
 std::size_t direct_conv_min_positions(const direct_conv_traits& p, std::size_t split_positions)
 {
     if(p.lane_copies == 1 or p.dilated)
@@ -446,14 +446,22 @@ std::size_t direct_conv_min_positions(const direct_conv_traits& p, std::size_t s
 //     positions per compute unit over the copies: 8 copies at 64x64 48->3 5x5 1.4-2.1x,
 //     64->3 7x7 1.6-2.9x, 64->16 5x5 1.1-1.3x, 512->8 5x5 2.3-2.5x, 24->8 4x4 stride 2
 //     1.13x; 4 copies at 96x96 12->3 5x5 1.2-1.4x; 2 copies at 128x128 10->3 5x5 1.4-1.5x.
-//     Without copies 47->3 5x5 loses at 64x64 (0.86-0.95x). 3x3 filters only tie there
-//     (48->12 1.05-1.12x, 48->3 0.97-1.07x against the winograd kernel).
+//     3x3 filters only tie there (48->12 1.05-1.12x, 48->3 0.97-1.07x against the winograd
+//     kernel).
+//   - Without copies unit strides win from 256 positions per compute unit (gfx1201
+//     channels-last at 128x128: 47->3 5x5 1.42x, 47->16 5x5 1.37x, 63->3 7x7 2.1x, 9->3 5x5
+//     1.34x, 3->8 7x7 1.29x, 3->16 5x5 1.05x, channels-first 3->8 7x7 1.16x, 47->16 7x7
+//     1.69x; gfx1151 47->3 5x5 1.31-1.55x) and lose under it (gfx1201 47->3 5x5 at 64x64
+//     0.86-0.95x). Strides tie there (23->8 4x4 stride 2 0.98x) and dilated filters are not
+//     measured, so they keep 1000.
 bool direct_conv_beats_fma(const direct_conv_traits& p)
 {
     if(p.out_channels > 16 or p.in_channels * p.taps < 64)
         return false;
     const bool large_filter = p.taps >= (p.nhwc ? 16 : 25);
-    if(p.positions_per_cu < (large_filter ? direct_conv_min_positions(p, 512) : 1000))
+    const bool no_copies              = p.lane_copies == 1 and p.unit_stride and not p.dilated;
+    const std::size_t large_positions = no_copies ? 256 : direct_conv_min_positions(p, 512);
+    if(p.positions_per_cu < (large_filter ? large_positions : 1000))
         return false;
     if(p.nhwc)
         return p.unit_stride or large_filter;
@@ -524,8 +532,11 @@ bool direct_input_beats_wmma(const direct_conv_traits& p)
 // 1.0-1.5x), and 3x3 filters (64->3 0.7x) and strides (48->3 5x5 stride 2 0.6x) lose.
 // With lane copies channels-first filters with up to 4 output channels win from 2048
 // positions per compute unit over the copies (8 copies at 128x128 48->3 5x5 1.34x, 64->3
-// 7x7 1.74x, 48->4 5x5 1.28x; 4 copies at 192x192 12->3 5x5 1.24x). Channels-last gains
-// little there (1.04-1.18x) and 64->6 7x7 loses (0.91x), so they keep 1000.
+// 7x7 1.74x, 48->4 5x5 1.28x; 4 copies at 192x192 12->3 5x5 1.24x). Channels-last wins
+// less there, over at least 12 input channels (gfx1201 48->3 5x5 1.10x, 64->3 7x7 1.18x,
+// 256->3 5x5 1.15x, 16->3 5x5 1.04x, 12->3 5x5 1.09x; gfx1151 48->3 5x5 1.31x, 64->3 7x7
+// 1.38x): 8 tie (8->3 5x5 1.02x) and 6 output channels lose (64->6 7x7 0.92x), so those
+// keep 1000. Without copies both layouts lose there (47->3 5x5 at 128x128 0.79-0.88x).
 // Channels-first undilated filters over at least 16 input channels win there with up to 8
 // output channels (gfx1151, 8 copies from 264 positions per compute unit: 48->8 5x5
 // 1.39-1.44x, 64->6 7x7 1.48-1.84x), as they do where the kernel reads the input from
@@ -534,8 +545,10 @@ bool direct_conv_beats_wmma(const direct_conv_traits& p)
 {
     if(not p.unit_stride or p.taps < 25)
         return false;
-    const bool up_to_8 = p.out_channels <= 8 and p.in_channels >= 16 and not p.dilated;
-    if(not p.nhwc and (p.out_channels <= 4 or up_to_8))
+    const bool up_to_4 = p.out_channels <= 4 and (not p.nhwc or p.in_channels >= 12);
+    const bool up_to_8 =
+        p.out_channels <= 8 and p.in_channels >= 16 and not p.dilated and not p.nhwc;
+    if(up_to_4 or up_to_8)
         return p.positions_per_cu >= direct_conv_min_positions(p, 2048);
     return p.positions_per_cu >= 1000 and p.out_channels <= (p.taps >= 49 ? 6 : 4);
 }
@@ -633,7 +646,7 @@ bool output_collapses(instruction_ref ins)
 // channels-last on gfx1151 and gfx950, which each follow the device with the same matrix
 // instructions; the 160KB of shared memory on gfx950 changes nothing. Of 136 tuned
 // convolutions with few output channels, each with a bias + relu between two depthwise
-// convs, gfx1151 takes 48 wins of 1.03-4.0x and one tie; fp32 channels-first 48->8 5x5
+// convs, gfx1151 takes 53 wins of 1.03-4.0x and one tie; fp32 channels-first 48->8 5x5
 // loses just under the positions it needs (0.58x at 60 per compute unit). Speedups are kernel
 // times with the conv between a conv producer and a bias + relu epilogue unless marked
 // alone, which can overstate the kernel (gfx942 fp16 16->1 3x3 2.2x alone, 1.2x in the

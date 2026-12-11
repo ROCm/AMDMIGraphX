@@ -526,11 +526,16 @@ bool direct_input_beats_wmma(const direct_conv_traits& p)
 // positions per compute unit over the copies (8 copies at 128x128 48->3 5x5 1.34x, 64->3
 // 7x7 1.74x, 48->4 5x5 1.28x; 4 copies at 192x192 12->3 5x5 1.24x). Channels-last gains
 // little there (1.04-1.18x) and 64->6 7x7 loses (0.91x), so they keep 1000.
+// Channels-first undilated filters over at least 16 input channels win there with up to 8
+// output channels (gfx1151, 8 copies from 264 positions per compute unit: 48->8 5x5
+// 1.39-1.44x, 64->6 7x7 1.48-1.84x), as they do where the kernel reads the input from
+// global memory; 16 output channels lose (64->16 5x5 0.87-0.96x).
 bool direct_conv_beats_wmma(const direct_conv_traits& p)
 {
     if(not p.unit_stride or p.taps < 25)
         return false;
-    if(p.out_channels <= 4 and not p.nhwc)
+    const bool up_to_8 = p.out_channels <= 8 and p.in_channels >= 16 and not p.dilated;
+    if(not p.nhwc and (p.out_channels <= 4 or up_to_8))
         return p.positions_per_cu >= direct_conv_min_positions(p, 2048);
     return p.positions_per_cu >= 1000 and p.out_channels <= (p.taps >= 49 ? 6 : 4);
 }
@@ -553,14 +558,29 @@ bool direct_conv_beats_wmma(const direct_conv_traits& p)
 //     64->8 3x3 dilation 2 1.7x). Channels-first fp16 3x3 filters lose (64->3 0.56x alone)
 //     and channels-last fp32 dilation is mixed (64->3 3x3 0.92x, 64->8 0.8x).
 //   - Strides lose (fp32 48->3 5x5 stride 2 0.6-0.8x).
+//   - With 8 lane copies channels-first needs fewer positions per compute unit (gfx942,
+//     conv with a bias + relu between two depthwise convs). fp32 with up to 3 output
+//     channels, or 6 for 7x7, wins from 64: 48->3 5x5 1.22x, 64->3 7x7 2.0x, 64->6 7x7 1.59x,
+//     48->3 3x3 1.36x, 48->3 3x3 dilation 2 1.75x, and at 257 1.33-2.1x. fp16 wins from 257
+//     (48->3 5x5 1.33x, 64->3 7x7 1.82x, 64->6 7x7 1.45x, 48->8 5x5 1.16x, 48->3 3x3
+//     dilation 2 1.19x) and is mixed at 64 (48->8 5x5 0.83x). Without copies 47->3 5x5
+//     loses at 64 (fp32 0.65x, fp16 0.52x) and ties at 257 (1.01x, 0.98x); 2 and 4 copies
+//     and fp32 under 48 input channels are not measured there. Channels-last gains nothing
+//     under 200 (fp32 1.01-1.20x).
 bool direct_conv_beats_mfma(const direct_conv_traits& p)
 {
-    if(not p.unit_stride or p.out_channels > 8 or p.positions_per_cu < 200)
+    if(not p.unit_stride or p.out_channels > 8)
+        return false;
+    const bool all_copies  = p.lane_copies == 8;
+    const bool few_outputs = p.out_channels <= 3 or (p.taps >= 49 and p.out_channels <= 6);
+    if(all_copies and few_outputs and p.in_channels >= 48 and not p.nhwc and not p.half)
+        return p.positions_per_cu >= 64;
+    if(p.positions_per_cu < 200)
         return false;
     if(p.half)
     {
         if(not p.nhwc)
-            return p.positions_per_cu >= 400 and (p.taps >= 25 or p.dilated);
+            return p.positions_per_cu >= (all_copies ? 200 : 400) and (p.taps >= 25 or p.dilated);
         return p.positions_per_cu >= 800 and p.out_channels <= 3 and
                (p.in_channels <= 16 or (p.taps >= 25 and p.out_channels * p.in_channels <= 64));
     }
@@ -606,12 +626,15 @@ bool output_collapses(instruction_ref ins)
 // input channels across blocks, so it also needs enough output positions to fill the
 // compute units: alone its speedup levels off around 500 to 1000 positions per compute unit
 // on gfx1201, gfx950 and gfx942. Within a block it splits them across copies of the lanes,
-// which lowers the positions it needs on gfx11 and gfx12; the MFMA devices are not measured
-// with copies. Where it reads the input from global memory (direct_conv_reads_input) it
-// stages less or nothing and has its own, wider rules.
+// which lowers the positions it needs on gfx11 and gfx12, and with 8 copies channels-first
+// on the MFMA devices. Where it reads the input from global memory
+// (direct_conv_reads_input) it stages less or nothing and has its own, wider rules.
 // Derived from tools/bench_conv.py --direct compare on gfx1201 and gfx942 and checked for
 // channels-last on gfx1151 and gfx950, which each follow the device with the same matrix
-// instructions; the 160KB of shared memory on gfx950 changes nothing. Speedups are kernel
+// instructions; the 160KB of shared memory on gfx950 changes nothing. Of 136 tuned
+// convolutions with few output channels, each with a bias + relu between two depthwise
+// convs, gfx1151 takes 48 wins of 1.03-4.0x and one tie; fp32 channels-first 48->8 5x5
+// loses just under the positions it needs (0.58x at 60 per compute unit). Speedups are kernel
 // times with the conv between a conv producer and a bias + relu epilogue unless marked
 // alone, which can overstate the kernel (gfx942 fp16 16->1 3x3 2.2x alone, 1.2x in the
 // pipeline).
@@ -1334,14 +1357,14 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
             mpm.get_module(),
             find_channelwise_convolution{
                 .max_lds_bytes = ctx->get_current_device().get_max_shared_memory_per_block()});
-    // The direct kernel's heuristics are measured on gfx12 and gfx94x; other devices run it
-    // only when forced on. A forced kernel takes every convolution it supports ahead of
+    // The direct kernel's heuristics are measured on gfx11, gfx12 and gfx94x; other devices run
+    // it only when forced on. A forced kernel takes every convolution it supports ahead of
     // winograd. Otherwise only the convolutions it reads from global memory go ahead of
     // winograd, which it beats there; winograd then keeps the 3x3 convolutions its heuristic
     // picks, which the staged kernel only ties.
-    const bool direct_conv_enabled = ctx != nullptr and not disable_direct_conv and
-                                     (enable_direct_conv or starts_with(device_name, "gfx12") or
-                                      starts_with(device_name, "gfx94"));
+    const bool direct_conv_enabled =
+        ctx != nullptr and not disable_direct_conv and
+        (enable_direct_conv or is_navi or starts_with(device_name, "gfx94"));
     if(direct_conv_enabled)
         find_direct_convolutions(mpm,
                                  *ctx,

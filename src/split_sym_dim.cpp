@@ -718,6 +718,14 @@ struct root_collection
                        root_spec{root, std::move(name), interval, {}, std::move(specializations)});
     }
 
+    // Returns false when a dimension cannot be collected
+    bool append_all(const std::vector<shape::dynamic_dimension>& dimensions)
+    {
+        for(const auto& dimension : dimensions)
+            append_direct(dimension);
+        return valid();
+    }
+
     bool valid() const { return specs.has_value(); }
 
     bool contains_roots_for(const shape::dynamic_dimension& dimension) const
@@ -746,9 +754,7 @@ std::optional<std::vector<root_spec>> collect_roots(const module& m,
             return std::nullopt;
         if(not s.symbolic())
             continue;
-        for(const auto& dimension : s.dyn_dims())
-            collected.append_direct(dimension);
-        if(not collected.valid())
+        if(not collected.append_all(s.dyn_dims()))
             return std::nullopt;
     }
     std::vector<instruction_ref> outer_values;
@@ -758,9 +764,7 @@ std::optional<std::vector<root_spec>> collect_roots(const module& m,
         // its dims as a parameter does
         if(not m.has_instruction(source))
         {
-            for(const auto& dimension : source->get_shape().dyn_dims())
-                collected.append_direct(dimension);
-            if(not collected.valid())
+            if(not collected.append_all(source->get_shape().dyn_dims()))
                 return std::nullopt;
             outer_values.push_back(source);
             continue;

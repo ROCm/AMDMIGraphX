@@ -342,8 +342,6 @@ static std::size_t hash_scalar(scalar s)
     return visit(
         [](auto x) -> std::size_t {
             using t = std::decay_t<decltype(x)>;
-            // A whole number within int64 hashes as that integer, so it matches the integer
-            // literal of the same value
             if constexpr(std::is_floating_point<t>{})
             {
                 // A value that is not a number or is outside int64_t cannot be converted

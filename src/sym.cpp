@@ -1499,9 +1499,9 @@ expr resolve_max(const expr& a, const expr& b)
     return max(a, b);
 }
 
-static interval boolean_interval(bool can_be_false, bool can_be_true)
+static interval boolean_interval(bool always_true, bool can_be_true)
 {
-    return {int64_t{can_be_true and not can_be_false ? 1 : 0}, int64_t{can_be_true ? 1 : 0}};
+    return {int64_t{always_true and can_be_true ? 1 : 0}, int64_t{can_be_true ? 1 : 0}};
 }
 
 expr less_than(expr a, expr b)
@@ -1511,8 +1511,8 @@ expr less_than(expr a, expr b)
     return call(
         "less_than",
         [](auto x, auto y) -> int64_t { return x < y ? 1 : 0; },
-        [](interval x, interval y) { return boolean_interval(not(x < y), not(x >= y)); })(
-        std::move(a), std::move(b));
+        [](interval x, interval y) { return boolean_interval(x < y, not(x >= y)); })(std::move(a),
+                                                                                     std::move(b));
 }
 
 expr equal_to(expr a, expr b)
@@ -1524,7 +1524,7 @@ expr equal_to(expr a, expr b)
         [](auto x, auto y) -> int64_t { return std::equal_to<>{}(x, y) ? 1 : 0; },
         [](interval x, interval y) {
             const bool same_value = scalar_equal(x.min, x.max) and x == y;
-            return boolean_interval(not same_value, not(x < y or y < x));
+            return boolean_interval(same_value, not(x < y or y < x));
         })(std::move(a), std::move(b));
 }
 

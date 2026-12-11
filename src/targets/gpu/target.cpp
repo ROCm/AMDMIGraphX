@@ -98,6 +98,7 @@
 #include <migraphx/gpu/lowering.hpp>
 #include <migraphx/gpu/schedule_model.hpp>
 #include <migraphx/gpu/sync_device.hpp>
+#include <migraphx/gpu/hoist_load_scalar.hpp>
 #include <migraphx/gpu/target.hpp>
 #include <migraphx/gpu/write_literals.hpp>
 #include <migraphx/gpu/fuse_mlss.hpp>
@@ -110,6 +111,9 @@ inline namespace MIGRAPHX_INLINE_NS {
 namespace gpu {
 
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_DISABLE_SCHEDULE_PASS)
+MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_DISABLE_KV_FLASH_DECODING)
+MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_KV_FLASH_DECODING_MIN_PAST)
+MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_KV_FLASH_DECODING_MIN_KV_WIDTH)
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_GPU_OPTIONS)
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_ENABLE_REWRITE_DOT)
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_REWRITE_LRN)
@@ -403,27 +407,59 @@ struct pipeline_factory
         };
     }
 
+    // Past length from which kv-cache attention runs split (flash decoding), picked per
+    // run by select_module_index. Caches no longer than this are never split. Measured on
+    // Llama-2-7b (MI300X, caches 1024 to 32768, splits 4 to 32): split decoding was faster
+    // at every cache and split from past length 1024 up (1.3% to 3.3% per token), and up
+    // to 1.4% slower at past lengths of 256 and below.
+    static constexpr std::size_t default_kv_flash_decoding_min_past = 1024;
+
+    static std::size_t kv_flash_decoding_min_past()
+    {
+        if(enabled(MIGRAPHX_DISABLE_KV_FLASH_DECODING{}))
+            return 0;
+        return value_of(MIGRAPHX_KV_FLASH_DECODING_MIN_PAST{}, default_kv_flash_decoding_min_past);
+    }
+
+    // Smallest kv heads x head size that is split by default. Measured on MI300X with
+    // the select at past length 1024: models at 1024 and above (Llama-2-7b at 4096;
+    // Llama-3.1-8B, Qwen3-8B, Llama-3-8B at 1024) gained from past length 1024 and paid
+    // at most 0.4 ms per step for the select. Llama-3.2-1B (512) and
+    // DeepSeek-R1-Distill-Qwen-1.5B (256) lost 6-18% at past length 1024-3072 and, over
+    // a whole generation, came out ahead only past about 5.5k tokens.
+    static constexpr std::size_t default_kv_flash_decoding_min_kv_width = 1024;
+
+    static std::size_t kv_flash_decoding_min_kv_width()
+    {
+        return value_of(MIGRAPHX_KV_FLASH_DECODING_MIN_KV_WIDTH{},
+                        default_kv_flash_decoding_min_kv_width);
+    }
+
     // Requesting "attention" (env var or mlir_use_specific_ops) fuses every attention block,
     // bypassing the profitability gate; otherwise the gate picks fused or separate per block.
     // fp8 dots are never fused into attention because rocMLIR does not support fp8 attention.
     fuse_attention make_fuse_attention() const
     {
         if(mlir_attention_requested(backend_opts.mlir_use_specific_ops))
-            return {.attn_enabled           = true,
-                    .attn_max_head_dim      = std::numeric_limits<std::size_t>::max(),
-                    .attn_min_q_rows        = 1,
-                    .unsupported_types      = fp8_types{}.get(),
-                    .flash_decoding_enabled = mlir_flash_decoding_enabled()};
+            return {.attn_enabled               = true,
+                    .attn_max_head_dim          = std::numeric_limits<std::size_t>::max(),
+                    .attn_min_q_rows            = 1,
+                    .unsupported_types          = fp8_types{}.get(),
+                    .flash_decoding_enabled     = mlir_flash_decoding_enabled(),
+                    .kv_flash_decoding_min_past     = kv_flash_decoding_min_past(),
+                .kv_flash_decoding_min_kv_width = kv_flash_decoding_min_kv_width()};
         const auto& ctx = *get_context();
         return {.attn_enabled = mlir_attention_enabled(backend_opts.mlir_use_specific_ops),
                 .attn_max_head_dim =
                     option_or(backend_opts.attn_max_head_dim, default_attn_max_head_dim(ctx)),
                 .attn_min_q_rows =
                     option_or(backend_opts.attn_min_q_rows, default_attn_min_q_rows(ctx)),
-                .attn_wide_head_kv_len  = option_or(backend_opts.attn_wide_head_kv_len,
-                                                    default_attn_wide_head_kv_len(ctx)),
-                .unsupported_types      = fp8_types{}.get(),
-                .flash_decoding_enabled = mlir_flash_decoding_enabled()};
+                .attn_wide_head_kv_len      = option_or(backend_opts.attn_wide_head_kv_len,
+                                                        default_attn_wide_head_kv_len(ctx)),
+                .unsupported_types          = fp8_types{}.get(),
+                .flash_decoding_enabled     = mlir_flash_decoding_enabled(),
+                .kv_flash_decoding_min_past     = kv_flash_decoding_min_past(),
+                .kv_flash_decoding_min_kv_width = kv_flash_decoding_min_kv_width()};
     }
 
     std::vector<pass> fusion_pipeline() const
@@ -500,6 +536,7 @@ struct pipeline_factory
             dead_code_elimination{},
             schedule{gpu::schedule_model{get_context()->get_current_device().nstreams()},
                      not enabled(MIGRAPHX_DISABLE_SCHEDULE_PASS{})},
+            hoist_load_scalar{},
             memory_coloring{gpu_allocation_model{}},
             sync_device{},
             preallocate_param{"scratch", gpu_allocation_model{}},

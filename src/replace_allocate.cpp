@@ -176,6 +176,20 @@ optional<shape> compute_alias_view(const std::vector<operation>& ops, const shap
     return result;
 }
 
+// Same type, lens and strides, ignoring the strides of dimensions of length 1
+bool same_layout(const shape& a, const shape& b)
+{
+    if(a.type() != b.type() or a.lens() != b.lens())
+        return false;
+    const auto& lens = a.lens();
+    for(std::size_t i = 0; i < lens.size(); ++i)
+    {
+        if(lens[i] != 1 and a.strides()[i] != b.strides()[i])
+            return false;
+    }
+    return true;
+}
+
 // Compute the transformations that produce `alloc_shape` from `out_shape`, which is the inverse of
 // `ops`.
 optional<std::vector<operation>> invert_alias_transforms(const shape& alloc_shape,
@@ -193,8 +207,11 @@ optional<std::vector<operation>> invert_alias_transforms(const shape& alloc_shap
         return make_op("reshape_lazy", op.to_value());
     });
     // The transformations are only the inverse when they produce the same shape the operator
-    // writes to, otherwise the buffer would be written to in a different order
-    if(compute_alias_view(result, out_shape) != alloc_shape)
+    // writes to, otherwise the buffer would be written to in a different order. The stride of a
+    // dimension of length 1 is never used to address an element, so it may differ (eg after a
+    // transpose that only moves unit dimensions).
+    auto view = compute_alias_view(result, out_shape);
+    if(not view.has_value() or not same_layout(*view, alloc_shape))
         return nullopt;
     return result;
 }

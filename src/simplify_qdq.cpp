@@ -779,6 +779,31 @@ bool is_any_input_int4(instruction_ref a)
     });
 }
 
+// The instructions whose values the module returns, directly or through ops that only move data
+std::unordered_set<instruction_ref> find_output_values(const module& m)
+{
+    static const std::unordered_set<std::string> data_ops = {"transpose",
+                                                             "reshape",
+                                                             "reshape_lazy",
+                                                             "squeeze",
+                                                             "unsqueeze",
+                                                             "flatten",
+                                                             "contiguous",
+                                                             "slice",
+                                                             "concat"};
+    std::unordered_set<instruction_ref> result;
+    std::vector<instruction_ref> stack = m.get_returns();
+    while(not stack.empty())
+    {
+        auto ins = stack.back();
+        stack.pop_back();
+        if(not result.insert(ins).second or not contains(data_ops, ins->name()))
+            continue;
+        stack.insert(stack.end(), ins->inputs().begin(), ins->inputs().end());
+    }
+    return result;
+}
+
 /** Used to remove fake quantization pairs quantizelinear -> dequantizelinear.
  *
  * Extended to remove the fake quantization pattern for MXFP4:
@@ -800,6 +825,10 @@ bool is_any_input_int4(instruction_ref a)
  */
 struct remove_qdq_pairs
 {
+    // Pairs ending in one of these dequantizelinear are kept, so the values the module returns
+    // are rounded and saturated as the model specifies
+    std::unordered_set<instruction_ref> keep = {};
+
     struct qdq_replacement
     {
         instruction_ref input;
@@ -883,6 +912,8 @@ struct remove_qdq_pairs
     {
         auto dq_ins = r.result;
         auto q_ins  = r.instructions["q_ins"];
+        if(contains(keep, dq_ins))
+            return;
         if(not is_same_scale_zero(dq_ins, q_ins))
         {
             return;
@@ -1050,7 +1081,7 @@ void simplify_qdq::apply(module& m) const
             match::find_matches(m, match_find_mx_quantizable_ops{});
             migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         }
-        match::find_matches(m, remove_qdq_pairs{});
+        match::find_matches(m, remove_qdq_pairs{.keep = find_output_values(m)});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_qlinear_reused{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});

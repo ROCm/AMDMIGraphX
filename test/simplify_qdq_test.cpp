@@ -280,6 +280,84 @@ TEST_CASE(remove_qdq_slice_input)
     EXPECT(m1 == m2);
 }
 
+TEST_CASE(remove_qdq_keep_output)
+{
+    migraphx::shape s{migraphx::shape::float_type, {4, 4}};
+
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto scale = m1.add_literal(0.5f);
+        auto zp    = m1.add_literal(std::int8_t{1});
+        auto q     = add_quantize_op(m1, "quantizelinear", x, scale, zp);
+        auto dq    = add_quantize_op(m1, "dequantizelinear", q, scale, zp);
+        m1.add_return({dq});
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(remove_qdq_keep_output_through_transpose)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 4}};
+
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto scale = m1.add_literal(0.5f);
+        auto zp    = m1.add_literal(std::int8_t{1});
+        auto q     = add_quantize_op(m1, "quantizelinear", x, scale, zp);
+        auto dq    = add_quantize_op(m1, "dequantizelinear", q, scale, zp);
+        auto t = m1.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), dq);
+        m1.add_return({t});
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// Removing the pair before a returned value would return x unrounded and unclipped
+TEST_CASE(remove_qdq_output_correctness)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 8}};
+
+    auto create_program = [&] {
+        migraphx::program p;
+        auto* mm   = p.get_main_module();
+        auto x     = mm->add_parameter("x", s);
+        auto scale = mm->add_literal(0.5f);
+        auto zp    = mm->add_literal(std::int8_t{1});
+        auto q     = add_quantize_op(*mm, "quantizelinear", x, scale, zp);
+        auto dq    = add_quantize_op(*mm, "dequantizelinear", q, scale, zp);
+        auto t = mm->add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), dq);
+        mm->add_return({t});
+        return p;
+    };
+
+    auto p1 = create_program();
+    run_pass(*p1.get_main_module());
+    auto p2 = create_program();
+
+    // Runs past both ends of the quantized range [-64.5, 63]
+    std::vector<float> v(s.elements());
+    std::iota(v.begin(), v.end(), 0);
+    std::transform(v.begin(), v.end(), v.begin(), [](float x) { return 13.3f * x - 100.1f; });
+    auto x = migraphx::argument(s, v.data());
+    p1.compile(migraphx::target(migraphx::make_target("ref")));
+    p2.compile(migraphx::target(migraphx::make_target("ref")));
+
+    auto result1 = p1.eval({{"x", x}}).back();
+    std::vector<float> rv1;
+    result1.visit([&](auto output) { rv1.assign(output.begin(), output.end()); });
+    auto result2 = p2.eval({{"x", x}}).back();
+    std::vector<float> rv2;
+    result2.visit([&](auto output) { rv2.assign(output.begin(), output.end()); });
+    EXPECT(rv1 == rv2);
+}
+
 TEST_CASE(qdq_different_scales)
 {
     migraphx::shape sh1{migraphx::shape::float_type, {100, 100}};

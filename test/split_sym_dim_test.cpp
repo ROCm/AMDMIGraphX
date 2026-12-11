@@ -5280,6 +5280,66 @@ TEST_CASE(split_sym_dim_dyn_concat_count_root)
     }
 }
 
+TEST_CASE(split_sym_dim_static_code_after_block)
+{
+    // The code after the block has fixed shapes: a weight broadcast to literal symbolic dims and
+    // transposed, and a parameter of fixed symbolic shape. It is re-emitted in static form, and
+    // the parameter, which cannot be, is copied to a static shape.
+    auto n = var("n", {1, 2}, {1, 2});
+    migraphx::shape fixed_shape{migraphx::shape::float_type, {dd{lit(1)}, dd{lit(4)}}};
+    auto weight_dims = std::vector<dd>{dd{lit(4)}, dd{lit(4)}};
+    migraphx::program p;
+    auto& m = *p.get_main_module();
+    auto x =
+        m.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}});
+    auto b = m.add_parameter("b", fixed_shape);
+    auto w = m.add_literal(
+        migraphx::generate_literal(migraphx::shape{migraphx::shape::float_type, {4, 4}}, 1));
+    auto reduced = m.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), x);
+    auto wb      = m.add_instruction(
+        migraphx::make_op("multibroadcast", {{"out_dyn_dims", migraphx::to_value(weight_dims)}}),
+        w);
+    auto wt   = m.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), wb);
+    auto proj = m.add_instruction(migraphx::make_op("dot"), reduced, wt);
+    m.add_return({m.add_instruction(migraphx::make_op("add"), proj, b)});
+
+    run_pass(p);
+
+    migraphx::program expected;
+    std::vector<clone_spec> clones = {{1, 1}, {2, 2}};
+    auto modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+        auto clone_x =
+            sm.add_parameter("x",
+                             migraphx::shape{migraphx::shape::float_type,
+                                             {dd{var("n", {clone.min, clone.max})}, dd{lit(4)}}});
+        clone_x = sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_x);
+        sm.add_return(
+            {sm.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), clone_x)});
+    });
+    auto& em     = *expected.get_main_module();
+    auto expected_x =
+        em.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}});
+    auto expected_b = em.add_parameter("b", fixed_shape);
+    auto expected_w = em.add_literal(
+        migraphx::generate_literal(migraphx::shape{migraphx::shape::float_type, {4, 4}}, 1));
+    auto select = em.add_instruction(
+        migraphx::make_op("select_module",
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                                migraphx::shape{migraphx::shape::float_type, {1, 4}}}})}}),
+        {expected_x},
+        modules);
+    auto out = em.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
+    auto ewb =
+        em.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {4, 4}}}), expected_w);
+    auto ewt   = em.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), ewb);
+    auto eproj = em.add_instruction(migraphx::make_op("dot"), out, ewt);
+    auto eb    = em.add_instruction(migraphx::make_op("fixed_pad"), expected_b);
+    em.add_return({em.add_instruction(migraphx::make_op("add"), eproj, eb)});
+
+    EXPECT(matches_expected(p, expected));
+}
+
 TEST_CASE(split_sym_dim_keeps_unsupported_dependency_outside_clone)
 {
     auto n = var("n", {1, 8}, {2});

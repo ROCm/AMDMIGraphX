@@ -86,7 +86,6 @@ MIGRAPHX_GLOBAL void nms_filter_kernel(${params})
                                auto max_p,
                                auto iou_p,
                                auto thr_p,
-                               auto mask,
                                auto output,
                                auto counts) {
         nonmaxsuppression_filter<${num_batches},
@@ -99,7 +98,6 @@ MIGRAPHX_GLOBAL void nms_filter_kernel(${params})
             max_p,
             iou_p,
             thr_p,
-            mask,
             output,
             counts);
     });
@@ -178,9 +176,9 @@ struct nms_sort_compiler : compiler<nms_sort_compiler>
     }
 };
 
-// `inputs` is the precompile_op input list: [sorted, max, iou, thr, mask, tuple_alloc].
+// `inputs` is the precompile_op input list: [sorted, max, iou, thr, tuple_alloc].
 // Where `tuple_alloc` is a tuple allocation holding (raw_output, bc_counts).
-// After flattening the tuple, the kernel sees 7 arguments.
+// After flattening the tuples, the kernel sees 8 arguments.
 struct nms_filter_compiler : compiler<nms_filter_compiler>
 {
     std::vector<std::string> names() const { return {"gpu::nms_filter"}; }
@@ -191,11 +189,13 @@ struct nms_filter_compiler : compiler<nms_filter_compiler>
         const auto num_classes              = v.at("num_classes").to<std::size_t>();
         const auto num_boxes                = v.at("num_boxes").to<std::size_t>();
         const std::size_t aligned_num_boxes = bit_ceil(num_boxes);
-        constexpr std::size_t mask_bits     = sizeof(std::uint32_t) * 8;
-        const auto col_blocks =
-            num_boxes / mask_bits + static_cast<std::size_t>(num_boxes % mask_bits != 0);
-        // TODO: tune for max block size?
-        const auto block_size = compute_block_size(ctx, num_boxes * col_blocks, 256);
+        // More threads in a block resolve its boxes faster, until the blocks of all the classes
+        // need more threads than the device runs at a time
+        const auto& device           = ctx.get_current_device();
+        const std::size_t max_global = device.get_cu_count() * device.get_max_workitems_per_cu();
+        std::size_t block_size       = 1024;
+        while(block_size > 256 and num_batches * num_classes * block_size > max_global)
+            block_size /= 2;
 
         hip_compile_options options;
         options.inputs         = flatten_tuple_shapes(inputs);

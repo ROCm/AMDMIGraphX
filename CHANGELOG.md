@@ -14,6 +14,10 @@ Full documentation for MIGraphX is available at
 
 * Changed ONNX `Range` parsing to give the output a bounded symbolic dimension when the range of a run-time limit (such as a count of selected elements) can be inferred, and to set `dynamic_range`'s `max_output` to that bound, instead of an unbounded length (#5667).
 
+### Changed
+
+* Changed `gather` symbolic evaluation to give the repeated value of data holding one value for every element without needing the indices, so a slice by a count read with a run-time index (as in the TensorFlow object detection postprocessing) stays static (#5513).
+
 ### Resolved issues
 
 * Fixed wrong results from a quantized `concat` that is requantized, the ONNX `QLinearConcat` pattern: `simplify_qdq` removed the quantize/dequantize pair on each branch, so the branches lost their rounding. It now folds the branch scales into the output scale, as it does for `add`, and keeps each branch's rounding (#5400)

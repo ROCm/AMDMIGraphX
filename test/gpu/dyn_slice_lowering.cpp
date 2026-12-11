@@ -104,6 +104,40 @@ TEST_CASE(dyn_slice_lowering_dyn_slice_op)
     EXPECT(m1 == m2);
 }
 
+// Slices that read the same bounds share one host copy of each
+TEST_CASE(dyn_slice_lowering_shared_metadata)
+{
+    migraphx::shape data_s{migraphx::shape::float_type, {2, 2, 4}};
+    migraphx::shape idx_s{migraphx::shape::int64_type, {1}};
+    auto op = migraphx::make_op("dyn_slice", {{"axes", {2}}, {"starts", {0}}, {"ends", {2}}});
+
+    migraphx::module m1;
+    {
+        auto data0  = m1.add_parameter("data0", data_s);
+        auto data1  = m1.add_parameter("data1", data_s);
+        auto starts = m1.add_parameter("starts", idx_s);
+        auto ends   = m1.add_parameter("ends", idx_s);
+        auto sl0    = m1.add_instruction(op, data0, starts, ends);
+        auto sl1    = m1.add_instruction(op, data1, starts, ends);
+        m1.add_return({sl0, sl1});
+    }
+    run_lowering(m1);
+
+    migraphx::module m2;
+    {
+        auto data0       = m2.add_parameter("data0", data_s);
+        auto data1       = m2.add_parameter("data1", data_s);
+        auto starts      = m2.add_parameter("starts", idx_s);
+        auto ends        = m2.add_parameter("ends", idx_s);
+        auto copy_starts = m2.add_instruction(migraphx::make_op("hip::copy_from_gpu"), starts);
+        auto copy_ends   = m2.add_instruction(migraphx::make_op("hip::copy_from_gpu"), ends);
+        auto sl0         = m2.add_instruction(op, data0, copy_starts, copy_ends);
+        auto sl1         = m2.add_instruction(op, data1, copy_starts, copy_ends);
+        m2.add_return({sl0, sl1});
+    }
+    EXPECT(m1 == m2);
+}
+
 TEST_CASE(dyn_slice_lowering_mixed_host_and_device_metadata)
 {
     using dd  = migraphx::shape::dynamic_dimension;

@@ -94,6 +94,10 @@ Full documentation for MIGraphX is available at
 
 * Optimized GPU kernels that use `uninitialized_buffer` for LDS by aligning it to at least 16 bytes by default, as clang does for plain arrays, so wide elements move with one LDS access; this recovers the ~20% FP32 `topk` slowdown introduced in #5324 (#5608).
 
+### Optimized
+
+* `split_sym_dim` moves ops that compute each row on their own, such as `convert`, a `slice` of another axis, `squeeze` and `unsqueeze`, ahead of the slice to the run-time count of a `NonMaxSuppression`, `NonZero`, `TopK` or `dyn_concat` result, so they run on the padded buffer and are not cloned for each count range.
+
 ## MIGraphX 2.19 for ROCm 10.2.0
 
 ### Added

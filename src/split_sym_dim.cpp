@@ -383,16 +383,158 @@ struct dependency_cache
     const std::set<std::size_t>& at(instruction_ref source) const { return values.at(source); }
 };
 
+// A dyn_slice whose bounds are all literals, as the static slice it is
+std::optional<operation> fixed_slice(instruction_ref ins)
+{
+    if(ins->name() != "dyn_slice")
+        return std::nullopt;
+    const auto v = ins->get_operator().to_value();
+    auto starts  = sym::fixed_values<int64_t>(from_value<std::vector<sym::expr>>(v.at("starts")));
+    auto ends    = sym::fixed_values<int64_t>(from_value<std::vector<sym::expr>>(v.at("ends")));
+    if(not starts.has_value() or not ends.has_value())
+        return std::nullopt;
+    return make_op("slice", {{"axes", v.at("axes")}, {"starts", *starts}, {"ends", *ends}});
+}
+
+// Where `axis` of the input goes, if `ins` computes each index along it from that index alone
+std::optional<int64_t> row_independent_axis(instruction_ref ins, int64_t axis)
+{
+    if(ins->inputs().size() != 1)
+        return std::nullopt;
+    const auto& name = ins->name();
+    if(contains({"convert", "contiguous", "identity"}, name) or
+       ins->get_operator().attributes().contains("pointwise"))
+        return axis;
+    const auto v      = ins->get_operator().to_value();
+    const auto in_dim = static_cast<int64_t>(ins->inputs().front()->get_shape().ndim());
+    auto normalized   = [](auto a, auto n) { return a < 0 ? a + n : a; };
+    if(name == "slice")
+    {
+        auto axes = v.at("axes").to_vector<int64_t>();
+        if(any_of(axes, [&](auto a) { return normalized(a, in_dim) == axis; }))
+            return std::nullopt;
+        return axis;
+    }
+    if(name == "squeeze")
+    {
+        auto axes = v.at("axes").to_vector<int64_t>();
+        std::transform(
+            axes.begin(), axes.end(), axes.begin(), [&](auto a) { return normalized(a, in_dim); });
+        if(axes.empty() or contains(axes, axis))
+            return std::nullopt;
+        return axis - std::count_if(axes.begin(), axes.end(), [&](auto a) { return a < axis; });
+    }
+    if(name == "unsqueeze")
+    {
+        const auto out_dim = static_cast<int64_t>(ins->get_shape().ndim());
+        auto axes          = v.at("axes").to_vector<int64_t>();
+        std::transform(
+            axes.begin(), axes.end(), axes.begin(), [&](auto a) { return normalized(a, out_dim); });
+        int64_t input_axis = 0;
+        for(int64_t out = 0; out < out_dim; ++out)
+        {
+            if(contains(axes, out))
+                continue;
+            if(input_axis++ == axis)
+                return out;
+        }
+    }
+    return std::nullopt;
+}
+
+// The padded buffer of a data-dependent op, read through ops that keep each row independent
+bool is_data_dependent_buffer(instruction_ref buffer)
+{
+    while(buffer->name() != "get_tuple_elem")
+    {
+        if(buffer->inputs().size() != 1 or
+           not(contains({"convert", "contiguous", "identity", "slice", "squeeze", "unsqueeze"},
+                        buffer->name()) or
+               buffer->get_operator().attributes().contains("pointwise")))
+            return false;
+        buffer = buffer->inputs().front();
+    }
+    if(buffer->inputs().size() != 1)
+        return false;
+    return contains({"nonzero", "nonmaxsuppression", "topk", "dyn_concat"},
+                    buffer->inputs().front()->name());
+}
+
 bool is_data_dependent_output_slice(instruction_ref slice)
 {
     const auto& inputs = slice->inputs();
     if(inputs.empty())
         return false;
-    auto buffer = inputs.front();
-    if(buffer->name() != "get_tuple_elem" or buffer->inputs().size() != 1)
-        return false;
-    return contains({"nonzero", "nonmaxsuppression", "topk", "dyn_concat"},
-                    buffer->inputs().front()->name());
+    return is_data_dependent_buffer(inputs.front());
+}
+
+// Rows past the count are padding, so ops that compute each row alone can run before the slice
+void sink_data_dependent_slices(module& m)
+{
+    // A slice to a size that a parameter gives does not stop at the count of valid rows
+    std::unordered_set<sym::expr> parameter_roots;
+    for(const auto& name : m.get_parameter_names())
+    {
+        const auto& s = m.get_parameter(name)->get_shape();
+        if(not s.symbolic())
+            continue;
+        for(const auto& d : s.dyn_dims())
+        {
+            if(d.is_symbolic() and d.sym_expr.name() == "variable")
+                parameter_roots.insert(sym::as_symbol(d.sym_expr));
+        }
+    }
+    bool changed = true;
+    while(changed)
+    {
+        changed = false;
+        for(auto ins : iterator_for(m))
+        {
+            if(ins->name() != "dyn_slice" or not is_data_dependent_output_slice(ins))
+                continue;
+            auto v    = ins->get_operator().to_value();
+            auto axes = v.at("axes").to_vector<int64_t>();
+            if(axes.size() != 1)
+                continue;
+            const auto ndim = static_cast<int64_t>(ins->get_shape().ndim());
+            const auto axis = axes.front() < 0 ? axes.front() + ndim : axes.front();
+            const auto& d   = ins->get_shape().dyn_dims().at(axis);
+            if(not d.is_symbolic() or (d.sym_expr.name() == "variable" and
+                                       contains(parameter_roots, sym::as_symbol(d.sym_expr))))
+                continue;
+            auto users = ins->outputs();
+            for(auto user : users)
+            {
+                if(user->inputs().front() != ins)
+                    continue;
+                // A static slice of another axis then sinks like any slice
+                auto fixed = fixed_slice(user);
+                if(fixed.has_value())
+                {
+                    auto fixed_axes = fixed->to_value().at("axes").to_vector<int64_t>();
+                    if(none_of(fixed_axes, [&](auto a) { return a == axis or a + ndim == axis; }))
+                    {
+                        m.replace_instruction(user, *fixed, ins);
+                        changed = true;
+                    }
+                    continue;
+                }
+                auto user_axis = row_independent_axis(user, axis);
+                if(not user_axis.has_value())
+                    continue;
+                auto padded =
+                    m.insert_instruction(user, user->get_operator(), ins->inputs().front());
+                auto inputs      = ins->inputs();
+                inputs.front()   = padded;
+                auto op_value    = v;
+                op_value["axes"] = to_value(std::vector<int64_t>{*user_axis});
+                m.replace_instruction(user, make_op("dyn_slice", op_value), inputs);
+                changed = true;
+            }
+            if(changed)
+                break;
+        }
+    }
 }
 
 struct root_source_info
@@ -435,7 +577,11 @@ root_source_info find_root_sources(const module& m)
         if(ins->name() != "dyn_slice" or not is_data_dependent_output_slice(ins))
             continue;
         auto roots = result.add(ins);
-        if(roots.empty())
+        // Sinking can leave several slices on the root that the first of them introduces
+        if(roots.empty() and none_of(ins->get_shape().dyn_dims(), [&](const auto& d) {
+               return d.is_symbolic() and d.sym_expr.name() == "variable" and
+                      contains(result.data_roots, sym::as_symbol(d.sym_expr));
+           }))
             continue;
         result.data_sources.insert(ins);
         result.data_roots.insert(roots.begin(), roots.end());
@@ -2978,6 +3124,8 @@ void split_sym_dim::apply(module_pass_manager& mpm) const
 {
     module& m = mpm.get_module();
 
+    sink_data_dependent_slices(m);
+    run_passes(m, {dead_code_elimination{}});
     auto root_info = find_root_sources(m);
     if(root_info.symbols.empty())
         return;

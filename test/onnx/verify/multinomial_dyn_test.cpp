@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -29,6 +29,7 @@
 TEST_CASE(multinomial_dyn_test)
 {
     migraphx::onnx_options options;
+    options.use_symbolic_shapes   = false;
     options.default_dyn_dim_value = {1, 4};
     auto p                        = read_onnx("multinomial_dyn_test.onnx", options);
     const size_t batch_size(2);

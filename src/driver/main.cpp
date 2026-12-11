@@ -217,7 +217,7 @@ struct loader
     // Load the kernels of a compiled MIGraphX file; false opens files compiled for another GPU
     bool finalize               = true;
     bool use_debug_symbols      = false;
-    bool use_symbolic           = false;
+    bool use_symbolic           = true;
     std::string output_type;
     std::string output;
     std::string default_dyn_dim;
@@ -267,13 +267,14 @@ struct loader
                "Parse ONNX node names into MIGX instructions and propagate them as debug symbols."),
            ap.set_value(true));
         ap(use_symbolic,
-           {"--enable-symbolic"},
-           ap.help("Build input shapes with symbolic dimensions. Named dim_params (--dim-param) "
-                   "and unnamed dynamic dims (--default-dyn-dim) become symbolic dimensions. "
+           {"--disable-symbolic"},
+           ap.help("Build input shapes with range-only dynamic dimensions instead of symbolic "
+                   "dimensions. By default, named dim_params (--dim-param) and unnamed dynamic "
+                   "dims (--default-dyn-dim) become symbolic dimensions. "
                    "--dyn-input-dim entries that carry a \"name\" field are symbolic regardless "
                    "of this flag. "
-                   "Example: --enable-symbolic --default-dyn-dim \"{min:1, max:1024}\""),
-           ap.set_value(true));
+                   "Example: --disable-symbolic --default-dyn-dim \"{min:1, max:1024}\""),
+           ap.set_value(false));
         ap(trim, {"--trim", "-t"}, ap.help("Trim instructions from the end"));
         ap(trim_size, {"--trim-size", "-s"}, ap.help("Number of instructions in the trim model"));
         ap(param_dims,
@@ -289,13 +290,13 @@ struct loader
            ap.nargs(2));
         ap(dim_params,
            {"--dim-param"},
-           ap.help(
-               "Bind a named ONNX dim_param to a dimension (fixed or dynamic). "
-               "Fixed:   \"@dim_param_name\" \"x\". "
-               "Dynamic: \"@dim_param_name\" \"{min:x, max:y, optimals:[o1,o2]}\". "
-               "With --enable-symbolic the dim_param becomes a symbolic dimension over this range. "
-               "Example: --enable-symbolic --dim-param \"@seq\" "
-               "\"{min:1, max:128, optimals:[64, 128]}\""),
+           ap.help("Bind a named ONNX dim_param to a dimension (fixed or dynamic). "
+                   "Fixed:   \"@dim_param_name\" \"x\". "
+                   "Dynamic: \"@dim_param_name\" \"{min:x, max:y, optimals:[o1,o2]}\". "
+                   "The dim_param becomes a symbolic dimension over this range unless "
+                   "--disable-symbolic is set. "
+                   "Example: --dim-param \"@seq\" "
+                   "\"{min:1, max:128, optimals:[64, 128]}\""),
            ap.append(),
            ap.nargs(2));
         ap(dyn_param_dims,
@@ -305,7 +306,7 @@ struct loader
                "(format: \"@name\" \"[{min:x, max:y, optimals:[o1,o2,...]}, dim2, dim3, ...]\"). "
                "A single integer makes that dimension fixed. "
                "Add a \"name\" key to make a dimension symbolic; this is symbolic "
-               "regardless of --enable-symbolic. "
+               "regardless of --disable-symbolic. "
                "Example: --dyn-input-dim \"@x\" \"[{name:batch, min:1, max:64}, 3, 224, 224]\""),
            ap.append(),
            ap.nargs(2));
@@ -313,9 +314,9 @@ struct loader
            {"--default-dyn-dim"},
            ap.help("Default dynamic dimension for dynamic input dims "
                    "(format: \"{min:x, max:y, optimals:[o1,o2]}\"). "
-                   "With --enable-symbolic these become symbolic dimensions (named after the ONNX "
-                   "dim_param, or <input>_d<axis> when unnamed). "
-                   "Example: --enable-symbolic --default-dyn-dim \"{min:1, max:1024}\""));
+                   "These become symbolic dimensions (named after the ONNX dim_param, or "
+                   "<input>_d<axis> when unnamed) unless --disable-symbolic is set. "
+                   "Example: --default-dyn-dim \"{min:1, max:1024}\""));
         ap(output_names,
            {"--output-names"},
            ap.help("Names of node output (format: \"name_1 name_2 name_n\")"),

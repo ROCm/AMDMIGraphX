@@ -61,6 +61,7 @@ TEST_CASE(variable_batch_user_input_test2)
     mm->add_return({r});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes   = false;
     options.default_dyn_dim_value = {2, 5};
 
     auto prog = read_onnx("variable_batch_test.onnx", options);
@@ -78,6 +79,7 @@ TEST_CASE(variable_batch_user_input_test3)
     mm->add_return({r});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes     = false;
     options.map_dyn_input_dims["0"] = {{2, 5}, {3, 3}, {16, 16}, {16, 16}};
 
     auto prog = read_onnx("variable_batch_test.onnx", options);
@@ -129,11 +131,11 @@ TEST_CASE(variable_batch_symbolic_test)
     auto* mm = p.get_main_module();
     // The unnamed batch dim has no map_dyn_input_dims override, so parse_param_shape synthesizes
     // a symbol from the input name and axis; the fixed dims become literals. The input is named
-    // "0", and a symbol name has to be an identifier, so it is sanitized to "_0_d0".
+    // "0", and a symbol name has to start with a letter, so it is sanitized to "s0_d0".
     auto l0 = mm->add_parameter(
         "0",
         migraphx::shape{migraphx::shape::float_type,
-                        sym_dims({var("_0_d0", {1, 4}), lit(3), lit(16), lit(16)})});
+                        sym_dims({var("s0_d0", {1, 4}), lit(3), lit(16), lit(16)})});
     auto r = mm->add_instruction(migraphx::make_op("identity"), l0);
     mm->add_return({r});
 

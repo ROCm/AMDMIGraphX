@@ -41,6 +41,7 @@ TEST_CASE(gemm_dyn_outer_test)
     mm->add_return({dot});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes   = false;
     options.default_dyn_dim_value = {5, 10, {7}};
     auto prog                     = read_onnx("gemm_dyn_outer_test.onnx", options);
     EXPECT(p == prog);

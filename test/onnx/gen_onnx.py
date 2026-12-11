@@ -16255,6 +16255,33 @@ def resize_downsample_f_dyn_test():
 
 
 @onnx_test()
+def resize_upsample_concat_dyn_test():
+    scales = np.array([1.0, 1.0, 2.0, 2.0], dtype=np.float32)
+    scale_tensor = helper.make_tensor(name='scales',
+                                      data_type=TensorProto.FLOAT,
+                                      dims=scales.shape,
+                                      vals=scales.flatten().astype(np.float32))
+
+    X = helper.make_tensor_value_info('X', TensorProto.FLOAT, [None, 4, 8, 8])
+    Y = helper.make_tensor_value_info('Y', TensorProto.FLOAT,
+                                      [None, 4, 16, 16])
+    Z = helper.make_tensor_value_info('Z', TensorProto.FLOAT, [])
+
+    resize = onnx.helper.make_node('Resize',
+                                   inputs=['X', '', 'scales'],
+                                   outputs=['R'],
+                                   coordinate_transformation_mode='asymmetric',
+                                   mode='nearest',
+                                   nearest_mode='floor')
+    concat = onnx.helper.make_node('Concat',
+                                   inputs=['R', 'Y'],
+                                   outputs=['Z'],
+                                   axis=1)
+
+    return ([resize, concat], [X, Y], [Z], [scale_tensor])
+
+
+@onnx_test()
 def resize_downsample_f_dyn2_test():
     # output shape is an input
     sizes = np.array([2, 1, 3, 5], dtype=np.int64)

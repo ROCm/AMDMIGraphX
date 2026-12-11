@@ -32,6 +32,8 @@
 #include <migraphx/literal.hpp>
 #include <migraphx/par_for.hpp>
 #include <migraphx/config.hpp>
+#include <migraphx/dyn_output.hpp>
+#include <migraphx/float_equal.hpp>
 #include <cmath>
 #include <utility>
 
@@ -339,6 +341,31 @@ struct resize
         return acc;
     }
 
+    static shape compute_dyn_scales_shape(const shape& input_s, const std::vector<float>& scales)
+    {
+        auto is_integer = [](float s) { return s >= 1 and float_equal(s, std::floor(s)); };
+        auto dds        = input_s.dyn_dims();
+        // A shape cannot mix symbolic and range dimensions
+        if(not std::equal(dds.begin(), dds.end(), scales.begin(), [&](const auto& dd, float s) {
+               return dd.is_fixed() or is_integer(s);
+           }))
+            dds = input_s.to_dynamic().dyn_dims();
+        std::transform(dds.begin(),
+                       dds.end(),
+                       scales.begin(),
+                       dds.begin(),
+                       [&](const auto& dd, float s) -> shape::dynamic_dimension {
+                           if(is_integer(s))
+                               return dd * static_cast<std::size_t>(s);
+                           auto in = dd.get_interval();
+                           if(dd.is_symbolic())
+                               return sym::lit(static_cast<std::size_t>(in.min * s));
+                           return {static_cast<std::size_t>(in.min * s),
+                                   static_cast<std::size_t>(in.max * s)};
+                       });
+        return {input_s.type(), dds};
+    }
+
     public:
     template <class Self, class F>
     static auto reflect(Self& self, F f)
@@ -362,13 +389,8 @@ struct resize
         // Inputs are X, sizes or scale, ROI and axes not supported.
         if(inputs.size() == 1)
         {
-            if(inputs.front().dynamic())
-            {
-                // Not supported at this point--needs different validity checking
-                MIGRAPHX_THROW("RESIZE: Single dynamic input not supported");
-            }
             const auto& input_s = inputs.front();
-            // No size/scale input.  Size/scale must be an attribute and so output will be static.
+            // No size/scale input.  Size/scale must be an attribute.
             if((sizes.empty()) == (scales.empty()))
                 MIGRAPHX_THROW(
                     "RESIZE: One and only one of sizes or scales attributes must be given");
@@ -376,12 +398,16 @@ struct resize
             {
                 if(sizes.size() != input_s.ndim())
                     MIGRAPHX_THROW("RESIZE: sizes attribute's size must match rank of input X");
+                if(input_s.dynamic())
+                    return {input_s.type(), sizes};
                 return input_s.with_lens(sizes);
             }
             else
             {
                 if(scales.size() != input_s.ndim())
                     MIGRAPHX_THROW("RESIZE: scales attribute's size must match rank of input X");
+                if(input_s.dynamic())
+                    return compute_dyn_scales_shape(input_s, scales);
                 std::vector<size_t> lens;
                 std::transform(scales.begin(),
                                scales.end(),
@@ -429,8 +455,9 @@ struct resize
         }
     }
 
-    argument compute(shape output_shape, std::vector<argument> args) const
+    argument compute(const dyn_output& dyn_out, std::vector<argument> args) const
     {
+        shape output_shape = dyn_out.computed_shape;
         auto in_lens = args[0].get_shape().lens();
 
         // Scales are either given, or calculated from output shape
@@ -439,7 +466,6 @@ struct resize
         if(args.size() == 1)
         {
             // single input argument; sizes or scales is constant.
-            // In practice, the input is never a dynamic shape.
             if(scales.empty())
             {
                 std::transform(output_shape.lens().begin(),

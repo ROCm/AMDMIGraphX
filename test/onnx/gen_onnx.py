@@ -15514,6 +15514,194 @@ def randomuniformlike_type_error_test():
     return ([node], [input], [output])
 
 
+def range_bounded_limit_graph(limit_nodes,
+                              start_type=TensorProto.INT64,
+                              start_value=0,
+                              inputs=None,
+                              inits=None,
+                              delta_value=1,
+                              limit_name='limit'):
+    # count is the number of elements of x above 0.5, at most 8; limit_nodes compute the limit,
+    # which is the input of Range named limit_name
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
+    out = helper.make_tensor_value_info('y', start_type, ['M'])
+
+    half = helper.make_tensor('half', TensorProto.FLOAT, [], [0.5])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
+    start = helper.make_tensor('start', start_type, [], [start_value])
+    delta = helper.make_tensor('delta', start_type, [], [delta_value])
+
+    nodes = [
+        helper.make_node('Greater', ['x', 'half'], ['above']),
+        helper.make_node('Cast', ['above'], ['above_int'],
+                         to=TensorProto.INT64),
+        helper.make_node('ReduceSum', ['above_int', 'axes'], ['count'],
+                         keepdims=0),
+    ] + limit_nodes + [
+        helper.make_node('Range', ['start', limit_name, 'delta'], ['y'])
+    ]
+
+    return (nodes, [x] + (inputs or []), [out],
+            [half, axes, start, delta] + (inits or []))
+
+
+@onnx_test()
+def range_bounded_limit_test():
+    # The limit is the count, only known at run time but at most 8
+    return range_bounded_limit_graph([], limit_name='count')
+
+
+@onnx_test()
+def range_bounded_limit_start_above_test():
+    # The start is above every value the limit can take, so the range is empty
+    return range_bounded_limit_graph(
+        [helper.make_node('Identity', ['count'], ['limit'])], start_value=10)
+
+
+@onnx_test()
+def range_bounded_limit_start_far_above_test():
+    # The limit minus a start of 1e30 is below the smallest int64, so the range is empty
+    return range_bounded_limit_graph(
+        [helper.make_node('Cast', ['count'], ['limit'], to=TensorProto.FLOAT)],
+        start_type=TensorProto.FLOAT,
+        start_value=1e30)
+
+
+@onnx_test()
+def range_bounded_limit_negative_start_test():
+    # A start of -3 gives 3 more elements than the limit's bound
+    return range_bounded_limit_graph(
+        [helper.make_node('Identity', ['count'], ['limit'])], start_value=-3)
+
+
+@onnx_test()
+def range_bounded_limit_delta_test():
+    # A delta other than 1
+    return range_bounded_limit_graph(
+        [helper.make_node('Identity', ['count'], ['limit'])], delta_value=2)
+
+
+@onnx_test()
+def range_bounded_limit_unbounded_test():
+    # The limit adds an input without a known range
+    p = helper.make_tensor_value_info('p', TensorProto.INT64, [])
+    return range_bounded_limit_graph(
+        [helper.make_node('Add', ['count', 'p'], ['limit'])], inputs=[p])
+
+
+@onnx_test()
+def range_bounded_limit_sentinel_test():
+    # The limit is count, or INT64_MAX as a no-limit value, cast to int32
+    four = helper.make_tensor('four', TensorProto.INT64, [], [4])
+    big = helper.make_tensor('big', TensorProto.INT64, [],
+                             [9223372036854775807])
+    return range_bounded_limit_graph([
+        helper.make_node('Less', ['count', 'four'], ['cond']),
+        helper.make_node('Where', ['cond', 'count', 'big'], ['wide']),
+        helper.make_node('Cast', ['wide'], ['limit'], to=TensorProto.INT32),
+    ],
+                                     start_type=TensorProto.INT32,
+                                     inits=[four, big])
+
+
+@onnx_test()
+def range_bounded_limit_wrap_test():
+    # count - 1 is -1 when nothing is selected, which a uint8 wraps to 255
+    one = helper.make_tensor('one', TensorProto.INT64, [], [1])
+    return range_bounded_limit_graph([
+        helper.make_node('Sub', ['count', 'one'], ['less_one']),
+        helper.make_node('Cast', ['less_one'], ['narrow'],
+                         to=TensorProto.UINT8),
+        helper.make_node('Cast', ['narrow'], ['limit'], to=TensorProto.INT64),
+    ],
+                                     inits=[one])
+
+
+@onnx_test()
+def range_bounded_limit_fraction_test():
+    # A start of -0.5 gives one more element than the limit's bound
+    return range_bounded_limit_graph(
+        [helper.make_node('Cast', ['count'], ['limit'], to=TensorProto.FLOAT)],
+        start_type=TensorProto.FLOAT,
+        start_value=-0.5)
+
+
+@onnx_test()
+def range_bounded_limit_large_test():
+    # The limit is at most 8 * 2^31, which is more than the largest length
+    big = helper.make_tensor('big', TensorProto.INT64, [], [2147483648])
+    return range_bounded_limit_graph(
+        [helper.make_node('Mul', ['count', 'big'], ['limit'])], inits=[big])
+
+
+@onnx_test()
+def range_bounded_limit_arith_test():
+    # The limit is computed from a count of the elements of x above 0.5, at most 8, through the ops
+    # whose value ranges are inferred: max(min((count + 1) * 2 - 1, 20), 3) is at most 17, and a
+    # where with 5, a cast to float and back keep that bound
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
+    out = helper.make_tensor_value_info('y', TensorProto.INT64, ['M'])
+
+    half = helper.make_tensor('half', TensorProto.FLOAT, [], [0.5])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
+    start = helper.make_tensor('start', TensorProto.INT64, [], [0])
+    one = helper.make_tensor('one', TensorProto.INT64, [], [1])
+    two = helper.make_tensor('two', TensorProto.INT64, [], [2])
+    three = helper.make_tensor('three', TensorProto.INT64, [], [3])
+    five = helper.make_tensor('five', TensorProto.INT64, [], [5])
+    twenty = helper.make_tensor('twenty', TensorProto.INT64, [], [20])
+
+    nodes = [
+        helper.make_node('Greater', ['x', 'half'], ['above']),
+        helper.make_node('Cast', ['above'], ['above_int'],
+                         to=TensorProto.INT64),
+        helper.make_node('ReduceSum', ['above_int', 'axes'], ['count'],
+                         keepdims=0),
+        helper.make_node('Add', ['count', 'one'], ['a']),
+        helper.make_node('Mul', ['a', 'two'], ['b']),
+        helper.make_node('Sub', ['b', 'one'], ['c']),
+        helper.make_node('Min', ['c', 'twenty'], ['d']),
+        helper.make_node('Max', ['d', 'three'], ['e']),
+        helper.make_node('Less', ['e', 'twenty'], ['cond']),
+        helper.make_node('Where', ['cond', 'e', 'five'], ['f']),
+        helper.make_node('Cast', ['f'], ['f_float'], to=TensorProto.FLOAT),
+        helper.make_node('Cast', ['f_float'], ['limit'], to=TensorProto.INT64),
+        helper.make_node('Range', ['start', 'limit', 'one'], ['y']),
+    ]
+
+    return (nodes, [x], [out],
+            [half, axes, start, one, two, three, five, twenty])
+
+
+@onnx_test()
+def range_float_min_test():
+    # Range over min(5, len(x)), computed in float the way tf2onnx exports a TensorFlow minimum
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, ['N'])
+    out = helper.make_tensor_value_info('y', TensorProto.INT32, ['M'])
+
+    zero = helper.make_tensor('zero', TensorProto.INT64, [1], [0])
+    one = helper.make_tensor('one', TensorProto.INT64, [1], [1])
+    limit = helper.make_tensor('limit', TensorProto.FLOAT, [], [5.0])
+    start = helper.make_tensor('start', TensorProto.INT32, [], [0])
+    delta = helper.make_tensor('delta', TensorProto.INT32, [], [1])
+
+    nodes = [
+        helper.make_node('Shape', ['x'], ['x_shape']),
+        helper.make_node('Cast', ['x_shape'], ['x_shape_int32'],
+                         to=TensorProto.INT32),
+        helper.make_node('Slice', ['x_shape_int32', 'zero', 'one'], ['n']),
+        helper.make_node('Squeeze', ['n', 'zero'], ['n_scalar']),
+        helper.make_node('Cast', ['n_scalar'], ['n_float'],
+                         to=TensorProto.FLOAT),
+        helper.make_node('Min', ['limit', 'n_float'], ['count_float']),
+        helper.make_node('Cast', ['count_float'], ['count'],
+                         to=TensorProto.INT32),
+        helper.make_node('Range', ['start', 'count', 'delta'], ['y']),
+    ]
+
+    return (nodes, [x], [out], [zero, one, limit, start, delta])
+
+
 @onnx_test()
 def range_test():
 
@@ -18925,6 +19113,64 @@ def skip_layer_normalization_invalid_input_test():
                                  domain="com.microsoft")
 
     return ([node], [x, skip, gamma], [y])
+
+
+@onnx_test()
+def slice_gather_end_test():
+    # The end is read with a run-time index from a tensor holding one repeated value, like the
+    # per-image box count in the TensorFlow object detection postprocessing
+    data = helper.make_tensor_value_info('data', TensorProto.FLOAT, [8, 4])
+    index = helper.make_tensor_value_info('index', TensorProto.INT64, [])
+    out = helper.make_tensor_value_info('y', TensorProto.FLOAT, [5, 4])
+
+    counts = helper.make_tensor('counts', TensorProto.INT64, [2], [5, 5])
+    starts = helper.make_tensor('starts', TensorProto.INT64, [1], [0])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
+
+    nodes = [
+        helper.make_node('Gather', ['counts', 'index'], ['count'], axis=0),
+        helper.make_node('Unsqueeze', ['count', 'axes'], ['ends']),
+        helper.make_node('Slice', ['data', 'starts', 'ends', 'axes'], ['y']),
+    ]
+
+    return (nodes, [data, index], [out], [counts, starts, axes])
+
+
+@onnx_test()
+def slice_gather_end_loop_test():
+    # counts is in the outer scope and the Loop body reads the end from it with the iteration number
+    body = helper.make_graph([
+        helper.make_node('Identity', ['keep_going_inp'], ['keep_going']),
+        helper.make_node('Gather', ['counts', 'iteration_num'], ['count'],
+                         axis=0),
+        helper.make_node('Unsqueeze', ['count', 'axes'], ['ends']),
+        helper.make_node('Slice', ['data', 'starts', 'ends', 'axes'],
+                         ['rows']),
+    ], 'body', [
+        helper.make_tensor_value_info('iteration_num', TensorProto.INT64, []),
+        helper.make_tensor_value_info('keep_going_inp', TensorProto.BOOL, []),
+    ], [
+        helper.make_tensor_value_info('keep_going', TensorProto.BOOL, []),
+        helper.make_tensor_value_info('rows', TensorProto.FLOAT, [5, 4]),
+    ])
+
+    node = helper.make_node('Loop', ['max_trip_count', 'keep_going_cond'],
+                            ['y'],
+                            body=body)
+
+    data = helper.make_tensor_value_info('data', TensorProto.FLOAT, [8, 4])
+    out = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 5, 4])
+
+    max_trip_count = helper.make_tensor('max_trip_count', TensorProto.INT64,
+                                        [], [2])
+    keep_going_cond = helper.make_tensor('keep_going_cond', TensorProto.BOOL,
+                                         [], [True])
+    counts = helper.make_tensor('counts', TensorProto.INT64, [2], [5, 5])
+    starts = helper.make_tensor('starts', TensorProto.INT64, [1], [0])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
+
+    return ([node], [data], [out],
+            [max_trip_count, keep_going_cond, counts, starts, axes])
 
 
 @onnx_test()

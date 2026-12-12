@@ -22,6 +22,7 @@
  * THE SOFTWARE.
  */
 #include <migraphx/instruction.hpp>
+#include <migraphx/algorithm.hpp>
 #include <migraphx/builtin.hpp>
 #include <migraphx/erase.hpp>
 #include <migraphx/functional.hpp>
@@ -30,13 +31,20 @@
 #include <migraphx/output_iterator.hpp>
 #include <migraphx/iterator.hpp>
 #include <migraphx/logger.hpp>
+#include <migraphx/make_op.hpp>
 #include <migraphx/scope_guard.hpp>
 #include <migraphx/stringutils.hpp>
 #include <migraphx/iterator_for.hpp>
 #include <migraphx/pmr/unordered_map.hpp>
 #include <array>
 #include <bitset>
+#include <cmath>
+#include <functional>
+#include <limits>
+#include <numeric>
+#include <optional>
 #include <queue>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 
@@ -463,8 +471,10 @@ static sym_argument lift_sym_argument(const argument& value)
 
 // Symbolic analog of eval(). Computes each element as an expression over the shape's symbols, so
 // values depending on a symbolic dimension remain computable. Returns empty unless every element
-// resolves.
-sym_argument instruction::sym_eval() const
+// resolves. An instruction that cannot be computed symbolically takes its value from `fallback`,
+// which is called with this evaluation, the instruction and the values of its inputs.
+template <class F>
+static sym_argument sym_eval_impl(const instruction& start, F fallback)
 {
 #if MIGRAPHX_HAS_PMR
     std::array<char, 1024> storage;
@@ -496,13 +506,281 @@ sym_argument instruction::sym_eval() const
                                                : std::move(input_value);
                 });
                 result = ins.normalized_operator().symbolic_compute(output_shape, args);
+                if(not result.valid())
+                    result = fallback(self, ins, args);
             }
             if(not result.empty() and (result.get_shape() != output_shape or not result.valid()))
                 result = {};
         }
         cache.emplace(&ins, result);
         return result;
-    })(*this);
+    })(start);
+}
+
+sym_argument instruction::sym_eval() const { return sym_eval_impl(*this, always(sym_argument{})); }
+
+namespace {
+// Gives each value only known at run time a new bounded symbol. Nothing binds these
+// symbols at run time, so only the interval of a result may be used.
+struct bounded_unknowns
+{
+    std::size_t count = 0;
+    // The cached results of element()
+    std::unordered_map<const instruction*, sym_argument> elements;
+
+    // The smallest interval that holds both x and y
+    static sym::interval merge_bounds(const sym::interval& x, const sym::interval& y)
+    {
+        return {sym::scalar_min(x.min, y.min), sym::scalar_max(x.max, y.max)};
+    }
+
+    // The smallest interval that holds every element of x
+    static sym::interval merge_bounds(const sym_argument& x)
+    {
+        assert(x.valid() and x.get_shape().elements() > 0);
+        const auto values = x.get();
+        return transform_accumulate(
+            std::next(values.begin()),
+            values.end(),
+            values.front().eval_interval_default(),
+            MIGRAPHX_LIFT(merge_bounds),
+            [](const auto& value) { return value.eval_interval_default(); });
+    }
+
+    // Whether type t holds every whole number of an interval exactly
+    static bool holds_whole_numbers(shape::type_t t, const sym::interval& i)
+    {
+        bool result = false;
+        shape::visit(t, [&](auto as) {
+            using type = decltype(as());
+            sym::interval limits;
+            if constexpr(std::is_floating_point<type>{})
+            {
+                const double limit = std::ldexp(1.0, std::numeric_limits<type>::digits);
+                limits             = {-limit, limit};
+            }
+            else if constexpr(std::is_integral<type>{})
+            {
+                limits = {as.min(), as.max()};
+            }
+            else
+            {
+                return;
+            }
+            result = limits.contains(i.min) and limits.contains(i.max);
+        });
+        return result;
+    }
+
+    // The bound with any fraction removed by `round`
+    template <class F>
+    static sym::scalar whole_bound(const sym::scalar& bound, F round)
+    {
+        return sym::scalar_invoke(
+            [&](auto x) -> sym::scalar {
+                if constexpr(std::is_integral<decltype(x)>{})
+                    return x;
+                else
+                    return round(x);
+            },
+            bound);
+    }
+
+    // A symbol is a whole number, so a bound with a fraction is rounded outwards. A bound
+    // that is not a number gives no symbol.
+    sym::expr unknown(const sym::interval& i)
+    {
+        const sym::interval bounds{whole_bound(i.min, MIGRAPHX_LIFT(std::floor)),
+                                   whole_bound(i.max, MIGRAPHX_LIFT(std::ceil))};
+        if(not bounds.valid())
+            return {};
+        return sym::var("sym_eval_unknown_" + std::to_string(count++), bounds);
+    }
+
+    template <class F>
+    sym_argument make(const shape& s, F f)
+    {
+        sym_argument result{s};
+        transform(range(s.elements()), result.get().begin(), f);
+        return result;
+    }
+
+    // A value where each element is within the bounds of the elements of x
+    sym_argument make_bounded_by(const shape& s, const sym_argument& x)
+    {
+        if(x.empty() or x.get_shape().elements() == 0)
+            return {};
+        const auto bounds = merge_bounds(x);
+        return make(s, [&](auto) { return unknown(bounds); });
+    }
+
+    // Whether the instruction only gives 0 or 1
+    static bool is_boolean_valued(const instruction& ins)
+    {
+        return contains(
+                   {"equal", "less", "greater", "not", "logical_and", "logical_or", "logical_xor"},
+                   ins.name()) or
+               (ins.name() == "convert" and ins.get_shape().type() == shape::bool_type);
+    }
+
+    // Whether each element of the instruction is an element of its first input
+    static bool selects_elements(const instruction& ins)
+    {
+        return contains({"identity",
+                         "contiguous",
+                         "squeeze",
+                         "unsqueeze",
+                         "reshape",
+                         "reshape_lazy",
+                         "flatten",
+                         "transpose",
+                         "slice",
+                         "broadcast",
+                         "multibroadcast",
+                         "gather"},
+                        ins.name());
+    }
+
+    // The value of a pointwise instruction that its operator does not compute, as shape s
+    sym_argument
+    pointwise(const instruction& ins, const shape& s, const std::vector<sym_argument>& args)
+    {
+        auto name = ins.name();
+        if(is_boolean_valued(ins))
+            return make(s, [&](auto) { return unknown({0, 1}); });
+        // Either branch can be selected
+        if(name == "where" and not args[1].empty() and not args[2].empty())
+        {
+            const auto x = args[1].get();
+            const auto y = args[2].get();
+            return make(s, [&](auto i) {
+                return unknown(
+                    merge_bounds(x[i].eval_interval_default(), y[i].eval_interval_default()));
+            });
+        }
+        // Keeps the bounds when both types hold every whole number in them
+        if(name == "convert" and not args.front().empty())
+        {
+            const auto x    = args.front().get();
+            const auto from = args.front().get_shape().type();
+            return make(s, [&](auto i) {
+                const auto bounds = x[i].eval_interval_default();
+                if(not holds_whole_numbers(from, bounds) or
+                   not holds_whole_numbers(s.type(), bounds))
+                    return sym::expr{};
+                return unknown(bounds);
+            });
+        }
+        return {};
+    }
+
+    // One element of an instruction, which stands for any of its elements, so that an instruction
+    // with a dynamic shape has a value. It is empty when the element cannot be resolved. An
+    // instruction with a static shape takes its value from eval.
+    template <class Eval>
+    sym_argument element(Eval eval, const instruction& start)
+    {
+        return fix<sym_argument>([&](auto self, const instruction& ins) -> sym_argument {
+            auto found = elements.find(&ins);
+            if(found != elements.end())
+                return found->second;
+
+            const shape s{ins.get_shape().type()};
+            const auto& inputs = ins.inputs();
+            sym_argument result;
+            if(not ins.get_shape().dynamic())
+            {
+                result = make_bounded_by(s, eval(ins));
+            }
+            else if(is_boolean_valued(ins))
+            {
+                // Needs no inputs
+                result = pointwise(ins, s, {});
+            }
+            else if(ins.get_operator().attributes().get("pointwise", false))
+            {
+                std::vector<sym_argument> args;
+                transform(
+                    inputs, std::back_inserter(args), [&](auto input) { return self(*input); });
+                result = ins.normalized_operator().symbolic_compute(s, args);
+                if(not result.valid())
+                    result = pointwise(ins, s, args);
+            }
+            else if(ins.name() == "reduce_sum" and inputs.size() == 1)
+            {
+                const auto x = self(*inputs.front());
+                if(not x.empty())
+                {
+                    const auto& dims = inputs.front()->get_shape().dyn_dims();
+                    assert(dims.size() == ins.get_shape().dyn_dims().size());
+                    // The number of elements in a sum, from the dimensions that the sum reduces
+                    const auto n =
+                        std::inner_product(dims.begin(),
+                                           dims.end(),
+                                           ins.get_shape().dyn_dims().begin(),
+                                           sym::interval{1, 1},
+                                           std::multiplies<>{},
+                                           [](const auto& input_dim, const auto& output_dim) {
+                                               const auto i = input_dim.get_interval();
+                                               return input_dim == output_dim
+                                                          ? sym::interval{1, 1}
+                                                          : sym::interval{i.min, i.max};
+                                           });
+                    result = make(s, [&](auto) {
+                        return unknown(x.get().front().eval_interval_default() * n);
+                    });
+                }
+            }
+            else if(selects_elements(ins))
+            {
+                result = make_bounded_by(s, self(*inputs.front()));
+            }
+            if(not result.valid())
+                result = {{}, s};
+            elements.emplace(&ins, result);
+            return result;
+        })(start);
+    }
+
+    // Called for an instruction sym_eval cannot resolve, with that sym_eval and the values of the
+    // inputs
+    template <class Self>
+    sym_argument
+    operator()(Self self, const instruction& ins, const std::vector<sym_argument>& args)
+    {
+        const auto& s = ins.get_shape();
+        if(selects_elements(ins))
+        {
+            const auto& input = *ins.inputs().front();
+            // sym_eval has no value for a dynamic input
+            return make_bounded_by(
+                s, input.get_shape().dynamic() ? element(self, input) : args.front());
+        }
+        // One unknown for each sum, since a sum of many unknowns is slow to simplify
+        if(ins.name() == "reduce_sum" and args.size() == 1 and not args.front().empty())
+        {
+            const auto x = args.front().get();
+            // Maps each input element to its sum
+            const auto sum_index =
+                make_op("multibroadcast", {{"out_lens", x.get_shape().lens()}}).compute_shape({s});
+            std::vector<sym::interval> sums(s.elements(), sym::interval{0, 0});
+            for(auto i : range(x.size()))
+                sums[sum_index.index(i)] += x[i].eval_interval_default();
+            return make(s, [&](auto i) { return unknown(sums[i]); });
+        }
+        return pointwise(ins, s, args);
+    }
+};
+} // namespace
+
+// The range of the values sym_eval() would give, where a value only known at run time counts as
+// any value in its range. Returns nullopt when the values cannot be resolved.
+std::optional<sym::interval> instruction::sym_eval_bounds() const
+{
+    const auto values = sym_eval_impl(*this, bounded_unknowns{});
+    if(values.empty() or values.get_shape().elements() == 0)
+        return std::nullopt;
+    return bounded_unknowns::merge_bounds(values);
 }
 
 void instruction::finalize(context& ctx)

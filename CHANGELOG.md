@@ -28,6 +28,7 @@ Full documentation for MIGraphX is available at
 * Fixed the ONNX parser decoding `FLOAT8E4M3FNUZ` tensors stored in `int32_data` as numeric values instead of as 8-bit patterns.
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
 * Fixed ref `convert` to bool narrowing the value like `int8` instead of testing for nonzero (so `0.5` became false and `256` became 127), which also affected casts to bool folded as constants on every target (#5530).
+* Fixed a `Loop` body that returns a `fixed_pad` result: on the GPU it aborted when compiling or left a scan output unwritten, and on the CPU target a later instruction could overwrite it, since `fixed_pad` returned its input when there was nothing to pad (#5538).
 
 ### Optimized
 

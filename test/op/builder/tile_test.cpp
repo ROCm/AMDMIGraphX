@@ -74,20 +74,12 @@ TEST_CASE(tile_symbolic_op_builder_test)
     auto input =
         mm.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(2)}}});
     auto unsq = mm.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), input);
-    auto bcast_lens =
-        mm.add_instruction(migraphx::make_op("eval_expr_from_shape",
-                                             {{"expressions", migraphx::to_value(bcast_exprs)}}),
-                           input);
-    auto bcast_alloc = mm.add_instruction(
-        migraphx::make_op(
-            "allocate",
-            {{"shape",
-              migraphx::to_value(migraphx::shape{migraphx::shape::float_type, bcast_dims})}}),
-        bcast_lens);
-    auto mbcast = mm.add_instruction(
-        migraphx::make_op("multibroadcast", {{"out_dyn_dims", migraphx::to_value(bcast_dims)}}),
-        unsq,
-        bcast_alloc);
+    auto dims = mm.add_literal(migraphx::literal{{migraphx::shape::int64_type, {3}}, {3, 1, 1}});
+    auto bcast =
+        mm.add_instruction(migraphx::make_op("broadcast_with_dims",
+                                             {{"out_dyn_dims", migraphx::to_value(bcast_dims)}}),
+                           unsq,
+                           dims);
     auto tile_lens =
         mm.add_instruction(migraphx::make_op("eval_expr_from_shape",
                                              {{"expressions", migraphx::to_value(tile_exprs)}}),
@@ -98,7 +90,7 @@ TEST_CASE(tile_symbolic_op_builder_test)
             {{"shape",
               migraphx::to_value(migraphx::shape{migraphx::shape::float_type, tile_dims})}}),
         tile_lens);
-    mm.add_instruction(migraphx::make_op("reshape"), mbcast, tile_alloc);
+    mm.add_instruction(migraphx::make_op("reshape"), bcast, tile_alloc);
 
     EXPECT(mm == make_op_module("tile", {{"repeats", {3, 1}}}, mm.get_parameters()));
 }

@@ -29,7 +29,7 @@ TEST_CASE(tile_dyn_input_test)
     using migraphx::sym::lit;
     using migraphx::sym::var;
 
-    // The first dim of x is a symbol, so each axis is tiled with lens computed at runtime
+    // The first dim of x is a symbol, so each axis is tiled on its own
     auto n = var("x_d0", {1, 4});
     const migraphx::shape bcast0{migraphx::shape::float_type,
                                  sym_dims({lit(2), n, lit(1), lit(2)})};
@@ -47,65 +47,53 @@ TEST_CASE(tile_dyn_input_test)
     auto x = mm->add_parameter(
         "x", migraphx::shape{migraphx::shape::float_type, sym_dims({n, lit(1), lit(2)})});
 
-    auto unsq0       = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), x);
-    auto bcast0_lens = mm->add_instruction(
-        migraphx::make_op("eval_expr_from_shape",
-                          {{"expressions", migraphx::to_value(bcast0.sym_dims())}}),
-        x);
-    auto bcast0_alloc = mm->add_instruction(
-        migraphx::make_op("allocate", {{"shape", migraphx::to_value(bcast0)}}), bcast0_lens);
-    auto mbcast0 = mm->add_instruction(
-        migraphx::make_op("multibroadcast",
+    auto unsq0 = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), x);
+    auto dims0 =
+        mm->add_literal(migraphx::literal{{migraphx::shape::int64_type, {4}}, {2, 1, 1, 1}});
+    auto bcast0_ins = mm->add_instruction(
+        migraphx::make_op("broadcast_with_dims",
                           {{"out_dyn_dims", migraphx::to_value(bcast0.dyn_dims())}}),
         unsq0,
-        bcast0_alloc);
+        dims0);
     auto tile0_lens = mm->add_instruction(
         migraphx::make_op("eval_expr_from_shape",
                           {{"expressions", migraphx::to_value(tile0.sym_dims())}}),
         x);
     auto tile0_alloc = mm->add_instruction(
         migraphx::make_op("allocate", {{"shape", migraphx::to_value(tile0)}}), tile0_lens);
-    auto reshape0 = mm->add_instruction(migraphx::make_op("reshape"), mbcast0, tile0_alloc);
+    auto reshape0 = mm->add_instruction(migraphx::make_op("reshape"), bcast0_ins, tile0_alloc);
 
     auto unsq1 = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), reshape0);
-    auto bcast1_lens = mm->add_instruction(
-        migraphx::make_op("eval_expr_from_shape",
-                          {{"expressions", migraphx::to_value(bcast1.sym_dims())}}),
-        x);
-    auto bcast1_alloc = mm->add_instruction(
-        migraphx::make_op("allocate", {{"shape", migraphx::to_value(bcast1)}}), bcast1_lens);
-    auto mbcast1 = mm->add_instruction(
-        migraphx::make_op("multibroadcast",
+    auto dims1 =
+        mm->add_literal(migraphx::literal{{migraphx::shape::int64_type, {4}}, {1, 3, 1, 1}});
+    auto bcast1_ins = mm->add_instruction(
+        migraphx::make_op("broadcast_with_dims",
                           {{"out_dyn_dims", migraphx::to_value(bcast1.dyn_dims())}}),
         unsq1,
-        bcast1_alloc);
+        dims1);
     auto tile1_lens = mm->add_instruction(
         migraphx::make_op("eval_expr_from_shape",
                           {{"expressions", migraphx::to_value(tile1.sym_dims())}}),
         x);
     auto tile1_alloc = mm->add_instruction(
         migraphx::make_op("allocate", {{"shape", migraphx::to_value(tile1)}}), tile1_lens);
-    auto reshape1 = mm->add_instruction(migraphx::make_op("reshape"), mbcast1, tile1_alloc);
+    auto reshape1 = mm->add_instruction(migraphx::make_op("reshape"), bcast1_ins, tile1_alloc);
 
     auto unsq2 = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), reshape1);
-    auto bcast2_lens = mm->add_instruction(
-        migraphx::make_op("eval_expr_from_shape",
-                          {{"expressions", migraphx::to_value(bcast2.sym_dims())}}),
-        x);
-    auto bcast2_alloc = mm->add_instruction(
-        migraphx::make_op("allocate", {{"shape", migraphx::to_value(bcast2)}}), bcast2_lens);
-    auto mbcast2 = mm->add_instruction(
-        migraphx::make_op("multibroadcast",
+    auto dims2 =
+        mm->add_literal(migraphx::literal{{migraphx::shape::int64_type, {4}}, {1, 1, 2, 1}});
+    auto bcast2_ins = mm->add_instruction(
+        migraphx::make_op("broadcast_with_dims",
                           {{"out_dyn_dims", migraphx::to_value(bcast2.dyn_dims())}}),
         unsq2,
-        bcast2_alloc);
+        dims2);
     auto tile2_lens = mm->add_instruction(
         migraphx::make_op("eval_expr_from_shape",
                           {{"expressions", migraphx::to_value(tile2.sym_dims())}}),
         x);
     auto tile2_alloc = mm->add_instruction(
         migraphx::make_op("allocate", {{"shape", migraphx::to_value(tile2)}}), tile2_lens);
-    auto reshape2 = mm->add_instruction(migraphx::make_op("reshape"), mbcast2, tile2_alloc);
+    auto reshape2 = mm->add_instruction(migraphx::make_op("reshape"), bcast2_ins, tile2_alloc);
     mm->add_return({reshape2});
 
     migraphx::onnx_options options;

@@ -26,6 +26,7 @@
 #include <migraphx/make_op.hpp>
 #include <migraphx/op/builder/insert.hpp>
 #include <migraphx/instruction.hpp>
+#include <migraphx/literal.hpp>
 #include <migraphx/ranges.hpp>
 #include <migraphx/runtime_shape.hpp>
 #include <migraphx/symbolic_shape_helpers.hpp>
@@ -46,7 +47,7 @@ struct tile : op_builder<tile>
         return pack(f(self.repeats, "repeats"));
     }
 
-    // Tiles one axis of a symbolic input, with the dims computed at runtime:
+    // Tiles one axis of a symbolic input:
     // {.., l, ..} -> {.., 1, l, ..} -> {.., r, l, ..} -> {.., r * l, ..}
     instruction_ref tile_symbolic_axis(module& m,
                                        instruction_ref input,
@@ -58,20 +59,20 @@ struct tile : op_builder<tile>
         auto bcast_dims          = tile_dims;
         bcast_dims.insert(bcast_dims.begin() + axis, shape::dynamic_dimension{sym::lit(repeat)});
         tile_dims[axis] = tile_dims[axis] * repeat;
+        // The unsqueezed input broadcasts with {1, .., r, .., 1} to bcast_dims
+        std::vector<std::int64_t> bcast_lens(bcast_dims.size(), 1);
+        bcast_lens[axis] = repeats[axis];
 
         auto unsq = m.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {axis}}}), input);
-        auto bcast_alloc =
-            try_add_runtime_allocation(m, input->get_shape().type(), bcast_dims, sources);
-        if(bcast_alloc.has_value())
-        {
-            auto mbcast = m.add_instruction(
-                migraphx::make_op("multibroadcast", {{"out_dyn_dims", to_value(bcast_dims)}}),
-                unsq,
-                *bcast_alloc);
-            auto result = try_add_runtime_reshape(m, mbcast, tile_dims, sources);
-            if(result.has_value())
-                return *result;
-        }
+        auto dims =
+            m.add_literal(literal{shape{shape::int64_type, {bcast_lens.size()}}, bcast_lens});
+        auto bcast = m.add_instruction(
+            migraphx::make_op("broadcast_with_dims", {{"out_dyn_dims", to_value(bcast_dims)}}),
+            unsq,
+            dims);
+        auto result = try_add_runtime_reshape(m, bcast, tile_dims, sources);
+        if(result.has_value())
+            return *result;
         MIGRAPHX_THROW("tile op-builder: no instruction gives the variables of the input "
                        "dimensions");
     }

@@ -25,14 +25,15 @@
 #include "auto_print.hpp"
 #include "verify_program.hpp"
 #include "test.hpp"
-#include <migraphx/eliminate_convert.hpp>
-#include <migraphx/eliminate_data_type.hpp>
+#include <migraphx/dead_code_elimination.hpp>
 #include <migraphx/env.hpp>
+#include <migraphx/fp_to_double.hpp>
 #include <migraphx/register_target.hpp>
 #include <migraphx/ranges.hpp>
 #include <migraphx/generate.hpp>
 #include <migraphx/load_save.hpp>
 #include <migraphx/pass_manager.hpp>
+#include <migraphx/simplify_qdq.hpp>
 #include <migraphx/tmp_dir.hpp>
 #include <migraphx/verify_args.hpp>
 
@@ -188,16 +189,14 @@ static migraphx::parameter_map copy_params(const migraphx::parameter_map& m)
     return result;
 }
 
-// Compute the floating-point instructions in double, the way the cpu target computes them in
-// float. eliminate_convert removes the converts between two instructions, so only the outputs are
-// converted back to their own types.
+// Compute the half and float instructions in double, with the passes that program verify runs
+// on its ref program. The outputs are converted back to their own types.
 static migraphx::program compute_in_double(migraphx::program p)
 {
-    std::set<migraphx::shape::type_t> float_types = {
-        migraphx::shape::half_type, migraphx::shape::bf16_type, migraphx::shape::float_type};
     migraphx::run_passes(p,
-                         {migraphx::eliminate_data_type{float_types, migraphx::shape::double_type},
-                          migraphx::eliminate_convert{}});
+                         {migraphx::fp_to_double{},
+                          migraphx::simplify_qdq{.remove_qdq_only = true},
+                          migraphx::dead_code_elimination{}});
     return p;
 }
 

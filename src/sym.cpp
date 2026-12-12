@@ -1498,6 +1498,35 @@ expr resolve_max(const expr& a, const expr& b)
     return max(a, b);
 }
 
+static interval boolean_interval(bool always_true, bool can_be_true)
+{
+    return {int64_t{always_true and can_be_true ? 1 : 0}, int64_t{can_be_true ? 1 : 0}};
+}
+
+expr less_than(expr a, expr b)
+{
+    if(auto result = strict_less(a, b))
+        return lit(*result ? 1 : 0);
+    return call(
+        "less_than",
+        [](auto x, auto y) -> int64_t { return x < y ? 1 : 0; },
+        [](interval x, interval y) { return boolean_interval(x < y, not(x >= y)); })(std::move(a),
+                                                                                     std::move(b));
+}
+
+expr equal_to(expr a, expr b)
+{
+    if(auto result = provable_equal(a, b))
+        return lit(*result ? 1 : 0);
+    return call(
+        "equal_to",
+        [](auto x, auto y) -> int64_t { return std::equal_to<>{}(x, y) ? 1 : 0; },
+        [](interval x, interval y) {
+            const bool same_value = scalar_equal(x.min, x.max) and x == y;
+            return boolean_interval(same_value, not(x < y or y < x));
+        })(std::move(a), std::move(b));
+}
+
 bool operator==(const expr& a, const expr& b)
 {
     if(a.pimpl == b.pimpl)
@@ -2477,6 +2506,8 @@ static expr call_function(const std::string& name, const std::vector<expr>& args
             MIGRAPHX_CALL_FUNC(abs),
             MIGRAPHX_CALL_FUNC(floor),
             MIGRAPHX_CALL_FUNC(ceil),
+            MIGRAPHX_CALL_FUNC(less_than),
+            MIGRAPHX_CALL_FUNC(equal_to),
         };
 #undef MIGRAPHX_CALL_FUNC
     auto it = functions.find(name);

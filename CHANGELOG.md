@@ -14,6 +14,7 @@ Full documentation for MIGraphX is available at
 
 * Changed ONNX `Range` parsing to give the output a bounded symbolic dimension when the range of a run-time limit (such as a count of selected elements) can be inferred, and to set `dynamic_range`'s `max_output` to that bound, instead of an unbounded length (#5667).
 * Changed symbolic evaluation of `convert` to also cover `float` and `double` for whole-number values, and extended it to `float` and `double` results of the binary operators (`add`, `sub`, `mul`, `div`, `min`, `max`), so a size computed as `int(min(limit, float(n)))`, as tf2onnx exports a TensorFlow `minimum`, keeps a symbolic value (#5515).
+* Changed ONNX `Slice` parsing of a symbolic input to resolve a bound that compares the axis length, as in the clip of TensorFlow `pad_or_clip`, to an expression of the length (for example `min(N, 100)`) instead of a new symbol. Symbolic evaluation of `greater`, `less`, `equal` and `not` now gives a `less_than` or `equal_to` expression when the outcome depends on the symbols (#5520).
 
 ### Changed
 

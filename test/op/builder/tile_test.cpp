@@ -59,6 +59,120 @@ TEST_CASE(tile_op_builder_test)
     EXPECT(mm == make_op_module("tile", {{"repeats", {3, 2}}}, mm.get_parameters()));
 }
 
+TEST_CASE(tile_symbolic_op_builder_test)
+{
+    using dd = migraphx::shape::dynamic_dimension;
+    using migraphx::sym::lit;
+    auto n                                             = migraphx::sym::var("n", {1, 4});
+    const std::vector<migraphx::sym::expr> bcast_exprs = {lit(3), n, lit(2)};
+    const std::vector<migraphx::sym::expr> tile_exprs  = {n * 3, lit(2)};
+    const std::vector<dd> bcast_dims{bcast_exprs.begin(), bcast_exprs.end()};
+    const std::vector<dd> tile_dims{tile_exprs.begin(), tile_exprs.end()};
+
+    // Only the first axis is tiled, the repeat of 1 adds nothing
+    migraphx::module mm;
+    auto input =
+        mm.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(2)}}});
+    auto unsq = mm.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), input);
+    auto bcast_lens =
+        mm.add_instruction(migraphx::make_op("eval_expr_from_shape",
+                                             {{"expressions", migraphx::to_value(bcast_exprs)}}),
+                           input);
+    auto bcast_alloc = mm.add_instruction(
+        migraphx::make_op(
+            "allocate",
+            {{"shape",
+              migraphx::to_value(migraphx::shape{migraphx::shape::float_type, bcast_dims})}}),
+        bcast_lens);
+    auto mbcast = mm.add_instruction(
+        migraphx::make_op("multibroadcast", {{"out_dyn_dims", migraphx::to_value(bcast_dims)}}),
+        unsq,
+        bcast_alloc);
+    auto tile_lens =
+        mm.add_instruction(migraphx::make_op("eval_expr_from_shape",
+                                             {{"expressions", migraphx::to_value(tile_exprs)}}),
+                           input);
+    auto tile_alloc = mm.add_instruction(
+        migraphx::make_op(
+            "allocate",
+            {{"shape",
+              migraphx::to_value(migraphx::shape{migraphx::shape::float_type, tile_dims})}}),
+        tile_lens);
+    mm.add_instruction(migraphx::make_op("reshape"), mbcast, tile_alloc);
+
+    EXPECT(mm == make_op_module("tile", {{"repeats", {3, 1}}}, mm.get_parameters()));
+}
+
+TEST_CASE(tile_symbolic_verify_op_builder_test)
+{
+    using dd = migraphx::shape::dynamic_dimension;
+    auto n   = migraphx::sym::var("n", {1, 4});
+
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter(
+        "x", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{migraphx::sym::lit(2)}}});
+    auto r = migraphx::op::builder::add("tile", *mm, {x}, {{"repeats", {2, 2}}}).at(0);
+    mm->add_return({r});
+    p.compile(migraphx::make_target("ref"));
+
+    migraphx::shape xs{migraphx::shape::float_type, {3, 2}};
+    std::vector<float> data = {1, 2, 3, 4, 5, 6};
+    auto result             = p.eval({{"x", migraphx::argument(xs, data.data())}}).back();
+
+    EXPECT(result.get_shape().lens() == std::vector<std::size_t>{6, 4});
+    EXPECT(result.to_vector<float>() == std::vector<float>{1, 2, 1, 2, 3, 4, 3, 4, 5, 6, 5, 6,
+                                                           1, 2, 1, 2, 3, 4, 3, 4, 5, 6, 5, 6});
+}
+
+// The input of the second tile has the dim 2 * n, which is not a variable
+TEST_CASE(tile_symbolic_twice_verify_op_builder_test)
+{
+    using dd = migraphx::shape::dynamic_dimension;
+    auto n   = migraphx::sym::var("n", {1, 4});
+
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter(
+        "x", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{migraphx::sym::lit(2)}}});
+    auto t = migraphx::op::builder::add("tile", *mm, {x}, {{"repeats", {2, 1}}}).at(0);
+    auto r = migraphx::op::builder::add("tile", *mm, {t}, {{"repeats", {3, 1}}}).at(0);
+    mm->add_return({r});
+    p.compile(migraphx::make_target("ref"));
+
+    migraphx::shape xs{migraphx::shape::float_type, {2, 2}};
+    std::vector<float> data = {1, 2, 3, 4};
+    auto result             = p.eval({{"x", migraphx::argument(xs, data.data())}}).back();
+
+    EXPECT(result.get_shape().lens() == std::vector<std::size_t>{12, 2});
+    EXPECT(result.to_vector<float>() == std::vector<float>{1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4,
+                                                           1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4});
+}
+
+TEST_CASE(tile_symbolic_no_source_op_builder_test)
+{
+    using dd = migraphx::shape::dynamic_dimension;
+    auto n   = migraphx::sym::var("n", {1, 4});
+
+    migraphx::module mm;
+    mm.add_parameter(
+        "x", migraphx::shape{migraphx::shape::float_type, {dd{n * 2}, dd{migraphx::sym::lit(2)}}});
+
+    EXPECT(test::throws<migraphx::exception>(
+        [&] { make_op_module("tile", {{"repeats", {3, 1}}}, mm.get_parameters()); },
+        "no instruction gives the variables of the input dimensions"));
+}
+
+TEST_CASE(tile_range_dynamic_op_builder_test)
+{
+    migraphx::module mm;
+    mm.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {{1, 4}, {2, 2}}});
+
+    EXPECT(test::throws<migraphx::exception>(
+        [&] { make_op_module("tile", {{"repeats", {3, 2}}}, mm.get_parameters()); },
+        "a dynamic input needs symbolic dimensions"));
+}
+
 TEST_CASE(tile_repeats_size_mismatch_op_builder_test)
 {
     migraphx::module mm;

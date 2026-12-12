@@ -26,6 +26,10 @@
 #include <migraphx/make_op.hpp>
 #include <migraphx/op/builder/insert.hpp>
 #include <migraphx/instruction.hpp>
+#include <migraphx/ranges.hpp>
+#include <migraphx/runtime_shape.hpp>
+#include <migraphx/symbolic_shape_helpers.hpp>
+#include <numeric>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -42,16 +46,73 @@ struct tile : op_builder<tile>
         return pack(f(self.repeats, "repeats"));
     }
 
+    // Tiles one axis of a symbolic input, with the dims computed at runtime:
+    // {.., l, ..} -> {.., 1, l, ..} -> {.., r, l, ..} -> {.., r * l, ..}
+    instruction_ref tile_symbolic_axis(module& m,
+                                       instruction_ref input,
+                                       std::size_t axis,
+                                       const std::vector<instruction_ref>& sources) const
+    {
+        const std::size_t repeat = repeats[axis];
+        auto tile_dims           = input->get_shape().dyn_dims();
+        auto bcast_dims          = tile_dims;
+        bcast_dims.insert(bcast_dims.begin() + axis, shape::dynamic_dimension{sym::lit(repeat)});
+        tile_dims[axis] = tile_dims[axis] * repeat;
+
+        auto unsq = m.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {axis}}}), input);
+        auto bcast_alloc =
+            try_add_runtime_allocation(m, input->get_shape().type(), bcast_dims, sources);
+        if(bcast_alloc.has_value())
+        {
+            auto mbcast = m.add_instruction(
+                migraphx::make_op("multibroadcast", {{"out_dyn_dims", to_value(bcast_dims)}}),
+                unsq,
+                *bcast_alloc);
+            auto result = try_add_runtime_reshape(m, mbcast, tile_dims, sources);
+            if(result.has_value())
+                return *result;
+        }
+        MIGRAPHX_THROW("tile op-builder: no instruction gives the variables of the input "
+                       "dimensions");
+    }
+
     std::vector<instruction_ref>
     insert(module& m, instruction_ref /*ins*/, const std::vector<instruction_ref>& args) const
     {
         const auto& input_shape = args[0]->get_shape();
-        const auto& input_lens  = input_shape.lens();
 
-        if(repeats.size() != input_lens.size())
+        if(repeats.size() != input_shape.ndim())
         {
             MIGRAPHX_THROW("tile op-builder: repeats size mismatch with input shape");
         }
+
+        if(input_shape.dynamic())
+        {
+            if(not input_shape.symbolic())
+                MIGRAPHX_THROW("tile op-builder: a dynamic input needs symbolic dimensions");
+            std::vector<sym::expr> tile_exprs(repeats.size());
+            std::transform(
+                repeats.begin(),
+                repeats.end(),
+                input_shape.dyn_dims().begin(),
+                tile_exprs.begin(),
+                [](std::size_t repeat, const auto& dim) { return (dim * repeat).sym_expr; });
+            auto sources = find_expression_sources(m, {args[0]}, tile_exprs);
+            if(not sources.has_value())
+                MIGRAPHX_THROW("tile op-builder: no instruction gives the variables of the input "
+                               "dimensions");
+            const auto& shape_sources = *sources;
+            // One axis at a time, so the broadcast has one dimension more than the input
+            auto axes = range(repeats.size());
+            return {std::accumulate(
+                axes.begin(), axes.end(), args[0], [&](instruction_ref result, auto axis) {
+                    if(repeats[axis] == 1)
+                        return result;
+                    return tile_symbolic_axis(m, result, axis, shape_sources);
+                })};
+        }
+
+        const auto& input_lens = input_shape.lens();
 
         /*
         input_lens:           {l0, l1, l2, ..., lN-1} - size: N

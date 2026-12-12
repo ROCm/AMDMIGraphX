@@ -27,6 +27,7 @@ Full documentation for MIGraphX is available at
 * Fixed wrong results from quantized average pooling, such as `QLinearGlobalAveragePool` or a QDQ `GlobalAveragePool`, after a uint8 quantize: `simplify_qdq` removed the quantize/dequantize pair in front of the pooling, so the pooling averaged values that were neither rounded nor clamped to the quantized range. When the zero point is 0 that clamp acts as a ReLU, so SqueezeNet INT8 gave too-low results on the GPU. `simplify_qdq` now folds the output scale into the pooling input, as it does for `add`, and keeps the rounding and clamping (AIMIGRAPHX-884).
 * Fixed the ONNX parser decoding `FLOAT8E4M3FNUZ` tensors stored in `int32_data` as numeric values instead of as 8-bit patterns.
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
+* Fixed fp16 attention blocks that `fuse_attention` leaves unfused, such as a decode step with a kv cache built by `Concat`, giving `NaN`: q.k^T was written as fp16 before the scale and could overflow. When MLIR takes the `dot`, the convert to float that a promoted softmax starts with is now fused into it, so it writes the float result (#5583).
 
 ### Optimized
 

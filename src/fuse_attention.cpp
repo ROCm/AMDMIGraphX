@@ -625,7 +625,7 @@ inline auto pointwise_inputs()
             if(not visited.insert(ins).second)
                 return;
             if(not ins->get_operator().attributes().contains("pointwise") and
-               ins->get_operator().name() != "reshape")
+               not contains({"reshape", "unsqueeze"}, ins->get_operator().name()))
             {
                 f(ins);
                 return;

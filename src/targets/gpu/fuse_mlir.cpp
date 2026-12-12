@@ -933,6 +933,16 @@ struct find_mlir_fused_geg_ops
             return false;
         }
 
+        // rocMLIR only builds a gemm-gemm tuning key for f32, f16 and bf16 inputs (i8 is accepted
+        // only for attention), so a quantized chain would fail to compile. Check the input type:
+        // quant_dot outputs int32.
+        if(not contains(
+               {shape::type_t::float_type, shape::type_t::half_type, shape::type_t::bf16_type},
+               ins->inputs().front()->get_shape().type()))
+        {
+            return false;
+        }
+
         // on navi, wmma doesn't support fp32, so skip fp32 GEMMs
         // one gemm being f32 is sufficient to turn off this fusion
         if((starts_with(gfx_name, "gfx11") or starts_with(gfx_name, "gfx12")) and

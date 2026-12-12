@@ -28,6 +28,7 @@ Full documentation for MIGraphX is available at
 * Fixed the ONNX parser decoding `FLOAT8E4M3FNUZ` tensors stored in `int32_data` as numeric values instead of as 8-bit patterns.
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
 * Fixed ref `convert` to bool narrowing the value like `int8` instead of testing for nonzero (so `0.5` became false and `256` became 127), which also affected casts to bool folded as constants on every target (#5530).
+* Fixed `migraphx-driver run` and `perf` aborting with "Tuple cannot be visited" on a program with a tuple output parameter, such as a GPU `NonZero` (#5533).
 
 ### Optimized
 

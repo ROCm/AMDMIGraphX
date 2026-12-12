@@ -213,6 +213,8 @@ struct MIGRAPHX_EXPORT module
 
     instruction_ref insert_parameter(instruction_ref ins, std::string name, shape s);
 
+    instruction_ref insert_parameter(instruction_ref ins, builtin::param p, shape s);
+
     std::vector<std::string> get_parameter_names() const;
 
     shape get_parameter_shape(std::string name) const;

@@ -8,19 +8,32 @@ Full documentation for MIGraphX is available at
 ### Added
 
 * Added ONNX parser support for the `FLOAT8E4M3FN` and `FLOAT8E5M2` tensor element types.
+* Added `instruction::sym_eval_bounds`, which gives the range of the values of an instruction even when they depend on values only known at run time, such as the count of a comparison mask. Added symbolic compute for `min` and `max` (#5667).
+
+### Changed
+
+* Changed ONNX `Range` parsing to give the output a bounded symbolic dimension when the range of a run-time limit (such as a count of selected elements) can be inferred, and to set `dynamic_range`'s `max_output` to that bound, instead of an unbounded length (#5667).
+* Changed symbolic evaluation of `convert` to also cover `float` and `double` for whole-number values, and extended it to `float` and `double` results of the binary operators (`add`, `sub`, `mul`, `div`, `min`, `max`), so a size computed as `int(min(limit, float(n)))`, as tf2onnx exports a TensorFlow `minimum`, keeps a symbolic value (#5515).
+
+### Changed
+
+* Changed `gather` symbolic evaluation to give the repeated value of data holding one value for every element without needing the indices, so a slice by a count read with a run-time index (as in the TensorFlow object detection postprocessing) stays static (#5513).
 
 ### Resolved issues
 
+* Fixed a parse failure in `HardSigmoid` and `HardSwish` when an input has a dynamic shape (#5701).
 * Fixed wrong results from a quantized `concat` that is requantized, the ONNX `QLinearConcat` pattern: `simplify_qdq` removed the quantize/dequantize pair on each branch, so the branches lost their rounding. It now folds the branch scales into the output scale, as it does for `add`, and keeps each branch's rounding (#5400)
 * Fixed a GPU performance regression on gfx9 (yolov10n fp16 36-66% slower on MI300X and MI350X) where depthwise convolutions in a channels-last model ran on rocMLIR, which is several times slower for them than in channels-first. The MIGraphX channelwise convolution kernel, which supports channels-last and until now was only used on gfx11 and gfx12, now also runs depthwise convolutions on gfx9 (ROCM-35296).
 * Fixed wrong results from quantized average pooling, such as `QLinearGlobalAveragePool` or a QDQ `GlobalAveragePool`, after a uint8 quantize: `simplify_qdq` removed the quantize/dequantize pair in front of the pooling, so the pooling averaged values that were neither rounded nor clamped to the quantized range. When the zero point is 0 that clamp acts as a ReLU, so SqueezeNet INT8 gave too-low results on the GPU. `simplify_qdq` now folds the output scale into the pooling input, as it does for `add`, and keeps the rounding and clamping (AIMIGRAPHX-884).
 * Fixed the ONNX parser decoding `FLOAT8E4M3FNUZ` tensors stored in `int32_data` as numeric values instead of as 8-bit patterns.
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
+* Fixed ref `convert` to bool narrowing the value like `int8` instead of testing for nonzero (so `0.5` became false and `256` became 127), which also affected casts to bool folded as constants on every target (#5530).
 * Fixed elementwise ops between two inputs whose dims are different symbols that are equal at run time, such as an attention mask and the key length: the broadcast only covers axes of length 1, and the symbols are unified across a parameter (#5554).
 
 ### Optimized
 
 * Improved convolution performance on large inputs by having the default `channels_auto` value of the `convolution_layout` backend option weigh each layout and contiguous copy by the bytes it moves instead of counting copies, so full-resolution activation copies no longer make it pick `channels_last` over a faster `channels_first` (#5503).
+* Changed GPU tuning to time candidates as HIP graphs when every candidate for a problem launches only kernels. This removes host launch gaps from the measurements of kernels that run for a few microseconds, so tuning picks faster solutions (#5485).
 
 ## MIGraphX 2.20 for ROCm 10.3.0
 
@@ -41,10 +54,12 @@ Full documentation for MIGraphX is available at
 ### Changed
 
 * Changed symbolic evaluation of `add`, `sub`, `mul` and `div` to also compute int32 values, and of `convert` to also convert from `bool`, so sizes that tf2onnx computes in int32, such as the pad size after `NonMaxSuppression`, keep a symbolic or static dimension (#5511).
+* Changed `module::get_parameters` to return the parameters in their parameter order, the same order as `get_parameter_names`, and saved programs to store that order as part of the `@param` operator.
 * Changed fp8 `dot` and `quant_dot` to always run through MLIR on GPUs with fp8 support, instead of being converted to float when hipBLASLt is unavailable or left to hipBLASLt for large GEMMs (#5502).
 
 ### Resolved issues
 
+* Fixed the benchmark MXR files that `MIGRAPHX_GPU_DUMP_BENCHMARK_MXR` dumps for split-K MLIR GEMM candidates failing to run with "Not computable: gpu::precompile_op", so split-K candidates were never timed and never chosen. Compiling the zero fill that a split-K kernel needs left the replaced `gpu::precompile_op` behind in the saved program. It is now removed before the program is saved.
 * Fixed the names of the main module output parameters for output index 10 and higher, which are zero padded (for example `main:#output_:00010`) since ROCm 7.14, so a lookup of `main:#output_10` with `offload_copy=false` failed. The names are again `main:#output_10` and so on, as in ROCm 7.2 (#5628).
 * Fixed MLIR kernels with a cluster size above one, which exhaustive tuning can pick, being launched without their cluster size, so they could compute wrong output. They are now launched with `hipDrvLaunchKernelEx` and their cluster size (#5613).
 * Fixed `dynamic_loader` treating a successful `dlopen` as a failed load when a library constructor leaves a stale `dlerror` message pending. This made loading `libmigraphx_gpu` fail, and the ONNX Runtime MIGraphX EP fall back to the CPU, with the ROCm runtimes where rocprofiler-register's failed `rocprofiler_configure` lookup is no longer followed by a successful `dlsym`.
@@ -54,7 +69,9 @@ Full documentation for MIGraphX is available at
 * Fixed GPU kernel compilation aborting on HIP toolchains whose clang emits the experimental `-Wlifetime-safety-experimental-field-origin-escape` warning, which is treated as an error under the `-Weverything -Werror` flags used for JIT kernel compilation and is a false positive on `tensor_view`'s non-owning pointer accessors (ROCM-34291).
 * Fixed parsing ONNX models where a node with a subgraph (for example `Loop`) is listed before the producer of a value its subgraph reads from the outer scope, which failed with "unavailable due to unordered nodes" (#5507).
 * Fixed GPU `broadcast_with_dims` (ONNX `Expand` to a run-time shape) reading its dims on the host from GPU memory without a copy or a stream sync, which could give the output a wrong shape when a kernel computes the dims (#5531).
+* Fixed the GPU target leaving a two-input `reshape` (reshape into an output buffer) in the program when the data cannot be viewed with the buffer's layout, which copied on the host with `std::copy` over GPU memory without a stream sync. It appeared in the symbolic (`--enable-symbolic`) LLM path between padded blocks, where it made Dolly-v2's attention read unfinished keys and queries and produce wrong, run-to-run different results on MI250. The data is now copied into the buffer by a device kernel (#5662).
 * Fixed `compute_broadcasted_lens` broadcasting a dimension of 1 to 1 instead of 0 when the other dimension is 0, which made `broadcast_with_dims` produce one element for an empty target dimension (#5529).
+* Fixed a GPU memory access fault when an ONNX `Flatten` has a symbolic input: the `flatten` operator is not rewritten to a `reshape` for a symbolic shape and copied its input into a host buffer, which the next GPU kernel then read. The ONNX parser now emits a `reshape` through a new `flatten` op builder (#5627).
 * Fixed `eliminate_concat` returning a strided view of the concat buffer as a program output when a concat input is also returned (for example a time cache kept as the last frames of a `concat`), which made integrations that allocate packed outputs, such as the ONNX Runtime MIGraphX EP, write past the end of the output buffer (#5484).
 * Fixed incorrect MaxPool results for negative inputs when `eliminate_pad` folds explicit zero padding (#5537).
 * Fixed `simplify_algebra` creating a cycle, and the compile crashing or running out of memory, when `find_splits` fused a group whose members read each other, as in the TensorFlow object detection box decoder (#5517).

@@ -4421,6 +4421,43 @@ TEST_CASE(qlinear_mismatch_type)
     throws_shape(migraphx::make_op("quantizelinear"), input, scales);
 }
 
+TEST_CASE(qlinear_broadcasted_input)
+{
+    migraphx::shape scales{migraphx::shape::float_type, {2, 4}, {0, 1}};
+    migraphx::shape input{migraphx::shape::float_type, {2, 4}, {0, 1}};
+    auto result = migraphx::make_op("quantizelinear").compute_shape({input, scales});
+    EXPECT(result.type() == migraphx::shape::uint8_type);
+    EXPECT(result.lens() == input.lens());
+    EXPECT(not result.broadcasted());
+}
+
+TEST_CASE(qlinear_dyn)
+{
+    migraphx::shape scales{migraphx::shape::float_type, {{1, 4}, {4, 4}}};
+    migraphx::shape input{migraphx::shape::float_type, {{1, 4}, {4, 4}}};
+    migraphx::shape result{migraphx::shape::uint8_type, {{1, 4}, {4, 4}}};
+    expect_shape(result, migraphx::make_op("quantizelinear"), input, scales);
+}
+
+TEST_CASE(qlinear_sym_zeros)
+{
+    auto n = var("n", {0, 1000});
+    std::vector<dd> dims{dd{n}, dd{lit(4)}};
+    migraphx::shape zeros{migraphx::shape::int8_type, dims};
+    migraphx::shape scales{migraphx::shape::float_type, dims};
+    migraphx::shape input{migraphx::shape::float_type, dims};
+    migraphx::shape result{migraphx::shape::int8_type, dims};
+    expect_shape(result, migraphx::make_op("quantizelinear"), input, scales, zeros);
+}
+
+TEST_CASE(qlinear_sym_transposed)
+{
+    auto n = var("n", {1, 8});
+    migraphx::shape input{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}, {lit(1), n}};
+    migraphx::shape result{migraphx::shape::uint8_type, {dd{n}, dd{lit(4)}}, {lit(1), n}};
+    expect_shape(result, migraphx::make_op("quantizelinear"), input, input);
+}
+
 TEST_CASE(dqlinear)
 {
     migraphx::shape scales{migraphx::shape::float_type, {2, 4}};

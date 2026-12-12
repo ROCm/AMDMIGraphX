@@ -104,7 +104,7 @@ std::string make_transformer_args(const Ts&... xs)
     return make_transformer_args({xs.str()...});
 }
 
-std::string
+MIGRAPHX_GPU_EXPORT std::string
 generate_pointwise(const module& pm, const std::string& name, bool always_return_tuple = false);
 
 MIGRAPHX_GPU_EXPORT std::string generate_reduce(const module& m, const std::string& name);

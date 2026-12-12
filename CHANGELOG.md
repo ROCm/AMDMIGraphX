@@ -89,6 +89,8 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX models whose sibling subgraphs (for example the bodies of two `Loop` nodes) use the same parameter names, which failed with "subgraph ... has parameter name ... existing in parent graph" (#5103).
 * Fixed parsing ONNX `Tile` with symbolic shapes when its repeats are computed from the `Shape` of a dynamic input and every repeat has a fixed value (#5575).
 * Fixed parsing ONNX `GatherElements` with indices that have a dynamic shape, which failed with "lens() called on a dynamic shape" (#5576).
+* Fixed the quantized MaskRCNN model failing on the GPU with dynamic QDQ shapes, wrong pointwise parameter order, and unsupported `multibroadcast` in pointwise kernels (#5669).
+* Fixed very slow hipRTC compilation with Clang 24 by suppressing the whole `-Wlifetime-safety-experimental` warning group (#5669).
 * Fixed out-of-process hiprtc compiles hanging on Windows: the `migraphx-hiprtc-driver` child could stay alive after writing its reply, because DLL detach deadlocked on compiler-library locks, so the parent never returned. The child now exits without running DLL detach.
 
 ### Optimized

@@ -102,7 +102,7 @@ struct param
     template <class Self, class F>
     static auto reflect(Self& self, F f)
     {
-        return pack(f(self.parameter, "parameter"));
+        return pack(f(self.parameter, "parameter"), f(self.order, "order"));
     }
 
     std::string name() const { return "@param"; }

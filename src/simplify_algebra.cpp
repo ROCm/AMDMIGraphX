@@ -3223,6 +3223,29 @@ struct find_div_const
     }
 };
 
+// op(squeeze(x), y), where the squeeze makes a scalar of a tensor of one element and the op gives
+// back the shape of x, is op(x, y)
+struct find_scalar_squeeze_op
+{
+    auto matcher() const
+    {
+        return match::pointwise(match::any_of[match::inputs()](
+            match::name("squeeze")(match::scalar_shape()).bind("squeeze")));
+    }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto ins     = r.result;
+        auto squeeze = r.instructions["squeeze"];
+        auto x       = squeeze->inputs().front();
+        if(x->get_shape() != ins->get_shape())
+            return;
+        auto inputs = ins->inputs();
+        std::replace(inputs.begin(), inputs.end(), squeeze, x);
+        m.replace_instruction(ins, ins->get_operator(), inputs, ins->module_inputs());
+    }
+};
+
 struct find_unit_ops
 {
     auto matcher() const
@@ -3242,6 +3265,10 @@ struct find_unit_ops
     {
         auto ins  = r.result;
         auto c_in = r.instructions["x"];
+        // A scalar has the lens of a one-element tensor, but ops such as unsqueeze treat it as
+        // rank 0
+        if(c_in->get_shape().scalar() != ins->get_shape().scalar())
+            return;
 
         m.replace_instruction(ins, c_in);
     }
@@ -3937,6 +3964,7 @@ void simplify_algebra::apply(module& m) const
                             find_dot_slice{},
                             find_dot_axis_linear_ops{},
                             find_mul_add{},
+                            find_scalar_squeeze_op{},
                             find_unit_ops{},
                             find_neg_unit_ops{},
                             eliminate_zero_point{},

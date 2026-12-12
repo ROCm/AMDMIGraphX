@@ -28,6 +28,7 @@ Full documentation for MIGraphX is available at
 * Fixed the ONNX parser decoding `FLOAT8E4M3FNUZ` tensors stored in `int32_data` as numeric values instead of as 8-bit patterns.
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
 * Fixed ref `convert` to bool narrowing the value like `int8` instead of testing for nonzero (so `0.5` became false and `256` became 127), which also affected casts to bool folded as constants on every target (#5530).
+* Fixed elementwise ops between two inputs whose dims are different symbols that are equal at run time, such as an attention mask and the key length: the broadcast only covers axes of length 1, and the symbols are unified across a parameter (#5554).
 
 ### Optimized
 

@@ -166,20 +166,16 @@ struct concat_compiler : compiler<concat_compiler>
         if(op.name() == "fused_concat")
         {
             std::unordered_map<std::string, std::string> mod_names_lookup;
-            transform(range(ins->module_inputs().size()),
-                      std::inserter(mod_names_lookup, mod_names_lookup.end()),
-                      [&](auto i) {
-                          return std::make_pair(ins->module_inputs()[i]->name(),
-                                                "pointwise" + std::to_string(i));
-                      });
-            v["preamble"] = transform_accumulate(
-                ins->module_inputs().begin(),
-                ins->module_inputs().end(),
-                std::string{},
-                std::plus<>{},
-                [&](module_ref mod) {
-                    return generate_pointwise(*mod, mod_names_lookup.at(mod->name())) + "\n";
-                });
+            std::string preamble;
+            for(auto i : range(ins->module_inputs().size()))
+            {
+                auto* mod = ins->module_inputs()[i];
+                auto [it, inserted] =
+                    mod_names_lookup.emplace(mod->name(), "pointwise" + std::to_string(i));
+                if(inserted)
+                    preamble += generate_pointwise(*mod, it->second) + "\n";
+            }
+            v["preamble"] = preamble;
             std::vector<std::string> mod_names;
             std::transform(ins->module_inputs().begin(),
                            ins->module_inputs().end() - 1,

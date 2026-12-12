@@ -28,6 +28,7 @@ Full documentation for MIGraphX is available at
 * Fixed the ONNX parser decoding `FLOAT8E4M3FNUZ` tensors stored in `int32_data` as numeric values instead of as 8-bit patterns.
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
 * Fixed ref `convert` to bool narrowing the value like `int8` instead of testing for nonzero (so `0.5` became false and `256` became 127), which also affected casts to bool folded as constants on every target (#5530).
+* Fixed `simplify_symbolic_dimensions` in a submodule, such as a branch of an `If`, leaving the values it reads from its parent module with the old symbols, which failed compile with `cannot be resolved from the input dimensions` (#5561).
 
 ### Optimized
 

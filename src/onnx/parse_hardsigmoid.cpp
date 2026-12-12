@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2022 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -55,24 +55,14 @@ struct parse_hardsigmoid : op_parser<parse_hardsigmoid>
                 beta = info.attributes.at("beta").f();
         }
 
-        auto input_lens = args[0]->get_shape().lens();
         auto input_type = args[0]->get_shape().type();
-        auto mb_alpha   = info.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_lens", input_lens}}),
-            info.add_literal(migraphx::literal{migraphx::shape{input_type}, {alpha}}));
-        auto mb_beta = info.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_lens", input_lens}}),
-            info.add_literal(migraphx::literal{migraphx::shape{input_type}, {beta}}));
-        auto mb_zero = info.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_lens", input_lens}}),
-            info.add_literal(migraphx::literal{migraphx::shape{input_type}, {0}}));
-        auto mb_one = info.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_lens", input_lens}}),
-            info.add_literal(migraphx::literal{migraphx::shape{input_type}, {1}}));
-
-        auto mul         = info.add_instruction(migraphx::make_op("mul"), mb_alpha, args[0]);
-        auto add         = info.add_instruction(migraphx::make_op("add"), mb_beta, mul);
-        auto hardsigmoid = info.add_instruction(migraphx::make_op("clip"), add, mb_zero, mb_one);
+        auto l_alpha    = info.add_literal(migraphx::literal{migraphx::shape{input_type}, {alpha}});
+        auto l_beta     = info.add_literal(migraphx::literal{migraphx::shape{input_type}, {beta}});
+        auto l_zero     = info.add_literal(migraphx::literal{migraphx::shape{input_type}, {0}});
+        auto l_one      = info.add_literal(migraphx::literal{migraphx::shape{input_type}, {1}});
+        auto mul        = info.add_common_op("mul", l_alpha, args[0]);
+        auto add        = info.add_common_op("add", l_beta, mul);
+        auto hardsigmoid = info.add_common_op("clip", add, l_zero, l_one);
         if(opd.onnx_name == "HardSwish")
             return info.add_instruction(migraphx::make_op("mul"), args[0], hardsigmoid);
 

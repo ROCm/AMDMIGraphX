@@ -16,6 +16,7 @@ Full documentation for MIGraphX is available at
 * Added `onnx_options::map_input_values` and the driver option `--input-value` to give an ONNX input values instead of making it a parameter, so an `If` on that input only parses the branch it takes, for example the merged decoder of a model with KV cache (#5548).
 * Added ONNX parser support for the `FLOAT8E4M3FN` and `FLOAT8E5M2` tensor element types.
 * Added `instruction::sym_eval_bounds`, which gives the range of the values of an instruction even when they depend on values only known at run time, such as the count of a comparison mask. Added symbolic compute for `min` and `max` (#5667).
+* Added a `read_only_binary_cache` backend option that names a binary cache, such as one shipped with an application, that is searched after the writable binary cache and never modified.
 
 ### Changed
 

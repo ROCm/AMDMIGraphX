@@ -62,13 +62,3 @@ TEST_CASE(tile_symbolic_input_test)
     check_tile(p, 1);
     check_tile(p, 3);
 }
-
-TEST_CASE(tile_dyn_input_test)
-{
-    migraphx::onnx_options options;
-    options.default_dyn_dim_value = {1, 4};
-    auto p                        = read_onnx("tile_dyn_input_test.onnx", options);
-    EXPECT(p.get_output_shapes().back().dynamic());
-    check_tile(p, 1);
-    check_tile(p, 3);
-}

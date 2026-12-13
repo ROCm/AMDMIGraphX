@@ -376,10 +376,11 @@ struct rewrite_reshapes
             // The chain either broadcasts the output of x back to the size of
             // its inputs, keeps the size of the output, or expands a pointwise
             // into ins through a merged axis. Anything else cant be rebased
-            if(not(broadcasts_to_inputs(input_ins, x_ins) or
-                   input_ins->get_shape().elements() == x_ins->get_shape().elements() or
-                   (expands_into_op(ins, input_ins, x_ins) and
-                    collapses_into(ins, input_ins, x_ins))))
+            const bool rebasable =
+                broadcasts_to_inputs(input_ins, x_ins) or
+                input_ins->get_shape().elements() == x_ins->get_shape().elements() or
+                (expands_into_op(ins, input_ins, x_ins) and collapses_into(ins, input_ins, x_ins));
+            if(not rebasable)
                 return false;
             // A chain that cant be rebased onto an input of x must not shadow a chain on another
             // input of ins

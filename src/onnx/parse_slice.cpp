@@ -121,6 +121,25 @@ static std::optional<sym::expr> resolve_bound(const sym::expr& bound,
     return *found;
 }
 
+// Each bound of `value` resolved on its axis, or nullopt when one of them does not resolve
+static std::optional<std::vector<sym::expr>>
+resolve_bounds(const sym_argument& value,
+               const std::vector<int64_t>& axes,
+               const std::vector<shape::dynamic_dimension>& dims)
+{
+    const auto values = value.get().to_vector();
+    std::vector<sym::expr> result;
+    for(std::size_t i = 0; i < axes.size(); ++i)
+    {
+        const auto axis  = axes[i];
+        const auto bound = resolve_bound(values[i], dims.at(axis < 0 ? axis + dims.size() : axis));
+        if(not bound.has_value())
+            return std::nullopt;
+        result.push_back(*bound);
+    }
+    return result;
+}
+
 struct parse_slice : op_parser<parse_slice>
 {
 
@@ -286,23 +305,9 @@ struct parse_slice : op_parser<parse_slice>
                all_of(*steps, [](auto step) { return step == 1; }))
             {
                 // A static input has fixed dims, which resolve_bound leaves to the fallback
-                const auto dims = args[0]->get_shape().to_symbolic().dyn_dims();
-                auto resolve    = [&](const sym_argument& value) {
-                    auto values = value.get().to_vector();
-                    std::vector<sym::expr> result;
-                    for(std::size_t i = 0; i < axes->size(); ++i)
-                    {
-                        auto axis = axes->at(i);
-                        auto bound =
-                            resolve_bound(values[i], dims.at(axis < 0 ? axis + dims.size() : axis));
-                        if(not bound.has_value())
-                            return std::optional<std::vector<sym::expr>>{};
-                        result.push_back(*bound);
-                    }
-                    return std::make_optional(result);
-                };
-                auto starts_values = resolve(starts);
-                auto ends_values   = resolve(ends);
+                const auto dims          = args[0]->get_shape().to_symbolic().dyn_dims();
+                const auto starts_values = resolve_bounds(starts, *axes, dims);
+                const auto ends_values   = resolve_bounds(ends, *axes, dims);
                 if(starts_values.has_value() and ends_values.has_value())
                     return info.add_instruction(make_op("dyn_slice",
                                                         {{"axes", *axes},

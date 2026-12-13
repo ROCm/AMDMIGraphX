@@ -28,6 +28,7 @@
 #include "test.hpp"
 #include <array>
 #include <limits>
+#include <unordered_map>
 #include <utility>
 
 using migraphx::shape;
@@ -541,6 +542,33 @@ TEST_CASE(op_sym_convert_comparison_to_bool)
                                 {shape{shape::int64_type, {1}}},
                                 {symbolic_tensor_value{s}})
                    .has_value());
+}
+
+TEST_CASE(op_sym_convert_comparison_keeps_operand_literals)
+{
+    const auto s = var("S", {1, 8});
+    // S / 2.0 > 1.0 holds at S = 3, and S / 2 > 1 does not
+    const auto c = migraphx::sym::less_than(lit(1.0), s / lit(2.0));
+    const std::unordered_map<migraphx::sym::expr, migraphx::sym::scalar> three = {{s, 3}};
+    const auto as_bool =
+        symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::bool_type}}),
+                         shape{shape::bool_type, {1}},
+                         {shape{shape::float_type, {1}}},
+                         {symbolic_tensor_value{c}});
+    EXPECT(as_bool.has_value());
+    if(not as_bool.has_value())
+        return;
+    EXPECT(migraphx::sym::to<int64_t>(as_bool->front().eval(three)) == 1);
+    // A literal outside the comparison is still converted
+    const auto as_int =
+        symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::int64_type}}),
+                         shape{shape::int64_type, {1}},
+                         {shape{shape::float_type, {1}}},
+                         {symbolic_tensor_value{c * lit(2.0)}});
+    EXPECT(as_int.has_value());
+    if(not as_int.has_value())
+        return;
+    EXPECT(migraphx::sym::to<int64_t>(as_int->front().eval(three)) == 2);
 }
 
 TEST_CASE(op_sym_equal_disjoint_compound_range)

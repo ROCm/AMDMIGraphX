@@ -102,6 +102,13 @@ struct convert : unary<convert>
         std::unordered_map<sym::expr, sym::expr> whole;
         bool inexact = false;
         fix([&](auto self, const sym::expr& e) -> void {
+            // A comparison is a whole number whatever its operands are, and it keeps their
+            // literals: S / 2.0 > 1.0 is not S / 2 > 1
+            if(e.name() == "less_than" or e.name() == "equal_to")
+            {
+                whole.emplace(e, e);
+                return;
+            }
             if(e.name() == "literal")
             {
                 const auto value = *sym::fixed_value(e);

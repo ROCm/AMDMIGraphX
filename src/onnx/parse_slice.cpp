@@ -131,8 +131,8 @@ resolve_bounds(const sym_argument& value,
     std::vector<sym::expr> result;
     for(std::size_t i = 0; i < axes.size(); ++i)
     {
-        const auto axis  = axes[i];
-        const auto bound = resolve_bound(values[i], dims.at(axis < 0 ? axis + dims.size() : axis));
+        const auto axis  = tune_axis(dims.size(), axes[i], "PARSE_SLICE");
+        const auto bound = resolve_bound(values[i], dims.at(axis));
         if(not bound.has_value())
             return std::nullopt;
         result.push_back(*bound);

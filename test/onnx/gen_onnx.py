@@ -19687,6 +19687,24 @@ def slice_symbolic_data_static_bounds_test():
 
 
 @onnx_test()
+def slice_symbolic_axis_error_test():
+    # The axis is past the last one of the symbolic input
+    data = helper.make_tensor_value_info('data', TensorProto.FLOAT,
+                                         ['batch_size', 4])
+    output = helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                           ['batch_size', 4])
+
+    starts = helper.make_tensor('starts', TensorProto.INT64, [1], [0])
+    ends = helper.make_tensor('ends', TensorProto.INT64, [1], [1])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [2])
+    node = helper.make_node('Slice',
+                            inputs=['data', 'starts', 'ends', 'axes'],
+                            outputs=['output'])
+
+    return ([node], [data], [output], [starts, ends, axes])
+
+
+@onnx_test()
 def slice_var_input_static0():
     data = helper.make_tensor_value_info('data', TensorProto.FLOAT, [3, 2])
     starts = helper.make_tensor_value_info('starts', TensorProto.INT32, [2])

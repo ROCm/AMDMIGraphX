@@ -31,6 +31,7 @@ Full documentation for MIGraphX is available at
 * Fixed a GPU `Loop` with more than 10 body outputs aborting with `stoi` while reading the output index from the padded parameter name (`#output_:00010`) (#5536).
 * Fixed ref `convert` to bool narrowing the value like `int8` instead of testing for nonzero (so `0.5` became false and `256` became 127), which also affected casts to bool folded as constants on every target (#5530).
 * Fixed the ONNX parser dropping constant `Resize` scales or sizes when the input has a dynamic shape, which gave each output dimension the range `{0, max}` and made a following `Concat` fail to compile with "all input dimensions should match in axis 0". A cubic `Resize` with a dynamic input on the GPU now also uses its `cubic_coeff_a` instead of -0.75 (#5664).
+* Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
 
 ### Optimized
 

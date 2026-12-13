@@ -50,10 +50,12 @@ struct unary_not : unary<unary_not>
             [](auto x) { return not x; },
             // A value of 0 or 1, as a comparison gives, negates to 1 - x
             [](sym::expr x) {
-                const auto bounds = x.eval_interval();
-                if(sym::to<double>(bounds.min) < 0 or sym::to<double>(bounds.max) > 1)
-                    return sym::expr{};
-                return 1 - x;
+                const auto bounds = x.eval_interval_default();
+                const sym::interval zero_to_one{0, 1};
+                if(bounds.valid() and zero_to_one.contains(bounds.min) and
+                   zero_to_one.contains(bounds.max))
+                    return 1 - x;
+                return sym::expr{};
             },
         };
     }

@@ -529,6 +529,32 @@ TEST_CASE(op_sym_not)
                    .has_value());
 }
 
+TEST_CASE(op_sym_bool_of_unconstrained_symbol)
+{
+    // A symbol without a constraint has no interval of its own: its comparison is still 0 or 1,
+    // and the symbol itself is not
+    const auto u = var("U");
+    const auto c = migraphx::sym::less_than(u, lit(8));
+    EXPECT(symbolic_compute(migraphx::make_op("not"),
+                            shape{shape::bool_type, {1}},
+                            {shape{shape::bool_type, {1}}},
+                            {symbolic_tensor_value{c}}) == symbolic_tensor_value{1 - c});
+    EXPECT(not symbolic_compute(migraphx::make_op("not"),
+                                shape{shape::bool_type, {1}},
+                                {shape{shape::bool_type, {1}}},
+                                {symbolic_tensor_value{u}})
+                   .has_value());
+    EXPECT(symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::bool_type}}),
+                            shape{shape::bool_type, {1}},
+                            {shape{shape::int64_type, {1}}},
+                            {symbolic_tensor_value{c}}) == symbolic_tensor_value{c});
+    EXPECT(not symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::bool_type}}),
+                                shape{shape::bool_type, {1}},
+                                {shape{shape::int64_type, {1}}},
+                                {symbolic_tensor_value{u}})
+                   .has_value());
+}
+
 TEST_CASE(op_sym_convert_comparison_to_bool)
 {
     const auto s = var("S", {1, 16});

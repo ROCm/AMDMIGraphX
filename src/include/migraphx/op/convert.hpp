@@ -150,10 +150,12 @@ struct convert : unary<convert>
             if(target != shape::bool_type)
                 return whole;
             // A whole number from 0 to 1, as a comparison gives, is the same as a bool
-            const auto bounds = whole.eval_interval();
-            if(sym::to<double>(bounds.min) < 0 or sym::to<double>(bounds.max) > 1)
-                return sym::expr{};
-            return whole;
+            const auto bounds = whole.eval_interval_default();
+            const sym::interval zero_to_one{0, 1};
+            if(bounds.valid() and zero_to_one.contains(bounds.min) and
+               zero_to_one.contains(bounds.max))
+                return whole;
+            return sym::expr{};
         };
     }
 

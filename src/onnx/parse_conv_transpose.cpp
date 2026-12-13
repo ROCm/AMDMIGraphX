@@ -56,8 +56,8 @@ static std::vector<int64_t> parse_output_padding(const onnx_parser::node_info& i
     return output_padding;
 }
 
-// When pads crop the high end, output_padding must come from the uncropped result, which only the
-// slice of the asymmetric padding path keeps. That path needs static shapes.
+// With pads, output_padding comes from the uncropped result, so it needs the slice with fixed
+// spatial dimensions
 static bool crop_output_padding(const std::vector<int64_t>& padding,
                                 const std::vector<int64_t>& output_padding,
                                 const shape& input_shape)
@@ -66,9 +66,11 @@ static bool crop_output_padding(const std::vector<int64_t>& padding,
     if(std::none_of(padding.begin(), padding.end(), nonzero) or
        std::none_of(output_padding.begin(), output_padding.end(), nonzero))
         return false;
-    if(input_shape.dynamic())
+    if(input_shape.dynamic() and std::any_of(input_shape.dyn_dims().begin() + 2,
+                                             input_shape.dyn_dims().end(),
+                                             [](const auto& dd) { return not dd.is_fixed(); }))
         MIGRAPHX_THROW("PARSE_CONV_TRANSPOSE: output_padding with padding not supported with "
-                       "dynamic shapes");
+                       "dynamic spatial dimensions");
     return true;
 }
 
@@ -206,9 +208,6 @@ struct parse_conv_transpose : op_parser<parse_conv_transpose>
             values["group"] = parser.parse_value(info.attributes.at("group")).at<int>();
         }
 
-        // output_padding extends the uncropped result at the high end. When pads crop that
-        // end, the extra positions hold computed values, so crop them with the slice below
-        // instead of appending zeros.
         auto output_padding = parse_output_padding(info, kdims);
         if(crop_output_padding(padding, output_padding, l0->get_shape()))
         {
@@ -235,7 +234,7 @@ struct parse_conv_transpose : op_parser<parse_conv_transpose>
 
         if(asym_padding)
         {
-            std::vector<int64_t> dims = to_int64_vector(conv->get_shape().lens());
+            std::vector<int64_t> dims = to_int64_vector(conv->get_shape().max_lens());
             std::vector<int64_t> curr_shape(dims.begin() + 2, dims.end());
             std::vector<int64_t> axes(kdims);
             std::iota(axes.begin(), axes.end(), 2); // ignore first 2 dims

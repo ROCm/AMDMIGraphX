@@ -24,10 +24,31 @@
 
 #include <onnx_test.hpp>
 
-TEST_CASE(conv_transpose_dyn_output_padding_pads_error)
+TEST_CASE(conv_transpose_dyn_output_padding_pads_test)
 {
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto l0 =
+        mm->add_parameter("x", {migraphx::shape::float_type, {{1, 4}, {1, 1}, {3, 3}, {3, 3}}});
+    auto l1 = mm->add_parameter("w", {migraphx::shape::float_type, {1, 2, 3, 3}});
+    auto l2 = mm->add_instruction(
+        migraphx::make_op("convolution_backwards", {{"padding", {0, 0}}, {"stride", {2, 2}}}),
+        l0,
+        l1);
+    auto ret = mm->add_instruction(
+        migraphx::make_op("slice", {{"axes", {2, 3}}, {"starts", {1, 1}}, {"ends", {7, 7}}}), l2);
+    mm->add_return({ret});
+
     migraphx::onnx_options options;
     options.default_dyn_dim_value = {1, 4};
+    auto prog = read_onnx("conv_transpose_dyn_output_padding_pads_test.onnx", options);
+    EXPECT(p == prog);
+}
+
+TEST_CASE(conv_transpose_dyn_output_padding_pads_spatial_error)
+{
+    migraphx::onnx_options options;
+    options.map_dyn_input_dims["x"] = {{1, 1}, {1, 1}, {3, 6}, {3, 6}};
     EXPECT(test::throws(
         [&] { read_onnx("conv_transpose_dyn_output_padding_pads_test.onnx", options); }));
 }

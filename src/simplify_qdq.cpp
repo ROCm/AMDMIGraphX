@@ -112,20 +112,18 @@ rebias_uint8_to_int8(module& m, instruction_ref pos, instruction_ref qdata, inst
     return subtract_128(m, pos, qdata);
 }
 
-// Removes mul(dq, 1), div(dq, 1), add(dq, 0) and sub(dq, 0) so the matchers below see the
-// dequantizelinear. simplify_algebra removes them too, but only after this pass, by which time
-// remove_qdq_pairs has dropped the rounding and saturation of the quantizelinear before the dq.
+// Remove mul/div by 1 and add/sub of 0 on a dq, which hide it from the matchers below.
+// Exact constants only, since the result is requantized.
 struct match_dq_unit_ops
 {
     auto matcher() const
     {
+        const match::value_tolerance exact{.atol = 0, .rtol = 0};
         auto dq    = match::name("dequantizelinear").bind("x");
-        auto mul_1 = match::name("mul")(match::either_arg(0, 1)(match::has_value(1.0f), dq));
-        auto div_1 = match::name("div")(match::args(dq, match::has_value(1.0f)));
-        auto add_0 = match::name("add")(
-            match::either_arg(0, 1)(match::has_value(0.0f, {.atol = 0, .rtol = 0}), dq));
-        auto sub_0 =
-            match::name("sub")(match::args(dq, match::has_value(0.0f, {.atol = 0, .rtol = 0})));
+        auto mul_1 = match::name("mul")(match::either_arg(0, 1)(match::has_value(1.0f, exact), dq));
+        auto div_1 = match::name("div")(match::args(dq, match::has_value(1.0f, exact)));
+        auto add_0 = match::name("add")(match::either_arg(0, 1)(match::has_value(0.0f, exact), dq));
+        auto sub_0 = match::name("sub")(match::args(dq, match::has_value(0.0f, exact)));
         return match::any_of(mul_1, div_1, add_0, sub_0);
     }
 

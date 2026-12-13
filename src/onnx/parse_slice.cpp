@@ -101,6 +101,9 @@ static std::optional<sym::expr> resolve_bound(const sym::expr& bound,
     std::vector<sym::expr> candidates = {
         sym::min(len, branches[0]), sym::min(len, branches[1]), branches[0], branches[1]};
     auto matches = [&](const sym::expr& candidate) {
+        // dyn_slice normalizes a bound only when its sign is known
+        if(not sym::strict_less(candidate, sym::lit(0)).has_value())
+            return false;
         const int64_t lo = bounds.min;
         const int64_t hi = bounds.max;
         for(auto n = lo; n <= hi; ++n)

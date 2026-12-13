@@ -19086,7 +19086,8 @@ def skip_layer_normalization_invalid_input_test():
 
 def slice_select_end_graph(cond_nodes, true_end, false_end, inputs=None):
     # x has a symbolic length N; the end of axis 0 is cond ? true_end : false_end computed with
-    # arithmetic, as tf2onnx exports a select, where cond_nodes compute the bool `cond`
+    # arithmetic, as tf2onnx exports a select, where cond_nodes compute the bool `cond`.
+    # false_end is a number, or the name of a scalar that cond_nodes compute
     x = helper.make_tensor_value_info('x', TensorProto.FLOAT, ['N', 4])
     out = helper.make_tensor_value_info('out', TensorProto.FLOAT, ['M', 4])
 
@@ -19094,7 +19095,11 @@ def slice_select_end_graph(cond_nodes, true_end, false_end, inputs=None):
     zerov = helper.make_tensor('zerov', TensorProto.INT64, [1], [0])
     axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
     t = helper.make_tensor('t', TensorProto.INT64, [], [true_end])
-    f = helper.make_tensor('f', TensorProto.INT64, [], [false_end])
+    initializers = [zero, zerov, axes, t]
+    if not isinstance(false_end, str):
+        initializers.append(
+            helper.make_tensor('f', TensorProto.INT64, [], [false_end]))
+        false_end = 'f'
 
     nodes = [
         helper.make_node('Shape', ['x'], ['shape']),
@@ -19104,13 +19109,13 @@ def slice_select_end_graph(cond_nodes, true_end, false_end, inputs=None):
         helper.make_node('Not', ['cond'], ['ncond']),
         helper.make_node('Cast', ['ncond'], ['ncondi'], to=TensorProto.INT64),
         helper.make_node('Mul', ['condi', 't'], ['a']),
-        helper.make_node('Mul', ['ncondi', 'f'], ['b']),
+        helper.make_node('Mul', ['ncondi', false_end], ['b']),
         helper.make_node('Add', ['a', 'b'], ['end']),
         helper.make_node('Unsqueeze', ['end', 'axes'], ['endv']),
         helper.make_node('Slice', ['x', 'zerov', 'endv', 'axes'], ['out']),
     ]
 
-    return (nodes, [x] + (inputs or []), [out], [zero, zerov, axes, t, f])
+    return (nodes, [x] + (inputs or []), [out], initializers)
 
 
 @onnx_test()
@@ -19120,6 +19125,18 @@ def slice_select_less_symbolic_test():
     graph = slice_select_end_graph(
         [helper.make_node('Less', ['n', 'fifty'], ['cond'])], 2147483647, 50)
     return (graph[0], graph[1], graph[2], graph[3] + [fifty])
+
+
+@onnx_test()
+def slice_select_unknown_sign_symbolic_test():
+    # The end is 0 when N is 5, and N - 5 otherwise: N - 5 gives the same extent for every N, but
+    # it counts from the end of the axis below 5 and from the start above
+    five = helper.make_tensor('five', TensorProto.INT64, [], [5])
+    graph = slice_select_end_graph([
+        helper.make_node('Equal', ['n', 'five'], ['cond']),
+        helper.make_node('Sub', ['n', 'five'], ['rest']),
+    ], 0, 'rest')
+    return (graph[0], graph[1], graph[2], graph[3] + [five])
 
 
 @onnx_test()

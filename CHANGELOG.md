@@ -30,6 +30,7 @@ Full documentation for MIGraphX is available at
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
 * Fixed a GPU `Loop` with more than 10 body outputs aborting with `stoi` while reading the output index from the padded parameter name (`#output_:00010`) (#5536).
 * Fixed ref `convert` to bool narrowing the value like `int8` instead of testing for nonzero (so `0.5` became false and `256` became 127), which also affected casts to bool folded as constants on every target (#5530).
+* Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
 * Fixed a `Loop` body that returns a `fixed_pad` result: on the GPU it aborted when compiling or left a scan output unwritten, and on the CPU target a later instruction could overwrite it, since `fixed_pad` returned its input when there was nothing to pad (#5538).
 
 ### Optimized

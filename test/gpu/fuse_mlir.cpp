@@ -2299,6 +2299,180 @@ TEST_CASE(dot_add_dot_abc_fp16)
     EXPECT(program_str.find("geg") != std::string::npos);
 }
 
+TEST_CASE(dot_add_dot_abc_bf16)
+// MLIR currently only supports (A*B)*C GEG patterns
+{
+    if(migraphx::enabled(MIGRAPHX_DISABLE_MLIR_GEG_FUSION{}))
+        return;
+    migraphx::shape s1{migraphx::shape::bf16_type, {196608, 13}};
+    migraphx::shape s2{migraphx::shape::bf16_type, {13, 512}};
+    migraphx::shape s3{migraphx::shape::bf16_type, {196608, 512}};
+    migraphx::shape s4{migraphx::shape::bf16_type, {512, 128}};
+    migraphx::program p1;
+    {
+        auto* mm  = p1.get_main_module();
+        auto a    = mm->add_parameter("a", s1);
+        auto b    = mm->add_parameter("b", s2);
+        auto x    = mm->add_parameter("x", s3);
+        auto y    = mm->add_parameter("y", s4);
+        auto dot1 = mm->add_instruction(migraphx::make_op("dot"), a, b);
+        auto add  = add_pointwise(p1, "main:pointwise0", {dot1, x}, single_pointwise("add"));
+        auto dot2 = mm->add_instruction(migraphx::make_op("dot"), add, y);
+        mm->add_return({dot2});
+    }
+    run_pass(p1);
+    std::stringstream ss;
+    ss << p1;
+    std::string program_str = ss.str();
+
+    EXPECT(program_str.find("geg") != std::string::npos);
+}
+
+// rocMLIR cannot build a tuning key for a gemm-gemm kernel over int8, so a quantized chain must
+// stay as two kernels even where the float version fuses
+TEST_CASE(quant_dot_convert_quant_dot_no_geg)
+{
+    if(migraphx::enabled(MIGRAPHX_DISABLE_MLIR_GEG_FUSION{}))
+        return;
+    migraphx::shape s1{migraphx::shape::int8_type, {98304, 13}};
+    migraphx::shape s2{migraphx::shape::int8_type, {13, 512}};
+    migraphx::shape s3{migraphx::shape::int8_type, {512, 256}};
+    migraphx::shape s4{migraphx::shape::float_type, {98304, 512}};
+    migraphx::program p1;
+    {
+        auto* mm   = p1.get_main_module();
+        auto a     = mm->add_parameter("a", s1);
+        auto b     = mm->add_parameter("b", s2);
+        auto y     = mm->add_parameter("y", s3);
+        auto scale = mm->add_parameter("scale", s4);
+        auto bias  = mm->add_parameter("bias", s4);
+        auto dot1  = mm->add_instruction(migraphx::make_op("quant_dot"), a, b);
+        // dequantize, add the bias, relu, then quantize back to int8 for the second gemm
+        auto act = add_pointwise(
+            p1, "main:pointwise0", {dot1, scale, bias}, [=](auto* pm, const auto& inputs) {
+                auto dq = pm->add_instruction(
+                    migraphx::make_op("dequantizelinear"), inputs[0], inputs[1]);
+                auto add  = pm->add_instruction(migraphx::make_op("add"), dq, inputs[2]);
+                auto relu = pm->add_instruction(migraphx::make_op("relu"), add);
+                return pm->add_instruction(
+                    migraphx::make_op("quantizelinear", {{"out_type", migraphx::shape::int8_type}}),
+                    relu,
+                    inputs[1]);
+            });
+        auto dot2 = mm->add_instruction(migraphx::make_op("quant_dot"), act, y);
+        mm->add_return({dot2});
+    }
+    run_pass(p1);
+    // Neither the quantized chain nor the second quant_dot fuses into a GEG kernel: the first
+    // quant_dot takes its epilogue and feeds a standalone quant_dot
+    migraphx::program p2;
+    {
+        auto* mm   = p2.get_main_module();
+        auto a     = mm->add_parameter("a", s1);
+        auto b     = mm->add_parameter("b", s2);
+        auto y     = mm->add_parameter("y", s3);
+        auto scale = mm->add_parameter("scale", s4);
+        auto bias  = mm->add_parameter("bias", s4);
+        auto dot1  = add_mlir(
+            p2,
+            "mlir_main:pointwise0",
+            {a, b, scale, bias},
+            [=](auto* pm, const auto& inputs) {
+                auto dot =
+                    pm->add_instruction(migraphx::make_op("quant_dot"), inputs[0], inputs[1]);
+                auto dq =
+                    pm->add_instruction(migraphx::make_op("dequantizelinear"), dot, inputs[2]);
+                auto add  = pm->add_instruction(migraphx::make_op("add"), dq, inputs[3]);
+                auto relu = pm->add_instruction(migraphx::make_op("relu"), add);
+                auto q    = pm->add_instruction(
+                    migraphx::make_op("quantizelinear", {{"out_type", migraphx::shape::int8_type}}),
+                    relu,
+                    inputs[2]);
+                return std::make_tuple(dot->get_operator(), q);
+            },
+            "dot_pointwise");
+        auto dot2 = add_mlir(
+            p2,
+            "mlir_quant_dot1",
+            {dot1, y},
+            {"y0", "y1"},
+            [=](auto* pm, const auto& inputs) {
+                auto dot =
+                    pm->add_instruction(migraphx::make_op("quant_dot"), inputs[0], inputs[1]);
+                return std::make_tuple(dot->get_operator(), dot);
+            },
+            "standalone_quant_dot");
+        mm->add_return({dot2});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
+// Only the second gemm is ineligible: the first is an fp16 dot whose result is quantized for an
+// int8 quant_dot, so the first check passes and the second one has to reject the fusion
+TEST_CASE(dot_quantize_quant_dot_no_geg)
+{
+    if(migraphx::enabled(MIGRAPHX_DISABLE_MLIR_GEG_FUSION{}))
+        return;
+    migraphx::shape s1{migraphx::shape::half_type, {98304, 13}};
+    migraphx::shape s2{migraphx::shape::half_type, {13, 512}};
+    migraphx::shape s3{migraphx::shape::half_type, {98304, 512}};
+    migraphx::shape s4{migraphx::shape::int8_type, {512, 256}};
+    migraphx::program p1;
+    {
+        auto* mm   = p1.get_main_module();
+        auto a     = mm->add_parameter("a", s1);
+        auto b     = mm->add_parameter("b", s2);
+        auto scale = mm->add_parameter("scale", s3);
+        auto y     = mm->add_parameter("y", s4);
+        auto dot1  = mm->add_instruction(migraphx::make_op("dot"), a, b);
+        auto quant =
+            add_pointwise(p1, "main:pointwise0", {dot1, scale}, [=](auto* pm, const auto& inputs) {
+                return pm->add_instruction(
+                    migraphx::make_op("quantizelinear", {{"out_type", migraphx::shape::int8_type}}),
+                    inputs[0],
+                    inputs[1]);
+            });
+        auto dot2 = mm->add_instruction(migraphx::make_op("quant_dot"), quant, y);
+        mm->add_return({dot2});
+    }
+    run_pass(p1);
+    // The fp16 dot takes the quantize as its epilogue and feeds a standalone quant_dot
+    migraphx::program p2;
+    {
+        auto* mm   = p2.get_main_module();
+        auto a     = mm->add_parameter("a", s1);
+        auto b     = mm->add_parameter("b", s2);
+        auto scale = mm->add_parameter("scale", s3);
+        auto y     = mm->add_parameter("y", s4);
+        auto dot1  = add_mlir(
+            p2,
+            "mlir_main:pointwise0",
+            {a, b, scale},
+            [=](auto* pm, const auto& inputs) {
+                auto dot = pm->add_instruction(migraphx::make_op("dot"), inputs[0], inputs[1]);
+                auto q   = pm->add_instruction(
+                    migraphx::make_op("quantizelinear", {{"out_type", migraphx::shape::int8_type}}),
+                    dot,
+                    inputs[2]);
+                return std::make_tuple(dot->get_operator(), q);
+            },
+            "dot_pointwise");
+        auto dot2 = add_mlir(
+            p2,
+            "mlir_quant_dot1",
+            {dot1, y},
+            {"y0", "y1"},
+            [=](auto* pm, const auto& inputs) {
+                auto dot =
+                    pm->add_instruction(migraphx::make_op("quant_dot"), inputs[0], inputs[1]);
+                return std::make_tuple(dot->get_operator(), dot);
+            },
+            "standalone_quant_dot");
+        mm->add_return({dot2});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
 TEST_CASE(dot_add_dot_cab)
 // MLIR currently does not support C*(A*B) GEG patterns
 {

@@ -319,43 +319,96 @@ TEST_CASE(remove_qdq_keep_output_through_transpose)
     EXPECT(m1 == m2);
 }
 
-// Removing the pair before a returned value would return x unrounded and unclipped
-TEST_CASE(remove_qdq_output_correctness)
+TEST_CASE(remove_qdq_keep_output_through_broadcast_convert)
 {
-    migraphx::shape s{migraphx::shape::float_type, {2, 8}};
+    migraphx::shape s{migraphx::shape::float_type, {1, 4}};
 
-    auto create_program = [&] {
-        migraphx::program p;
-        auto* mm   = p.get_main_module();
-        auto x     = mm->add_parameter("x", s);
-        auto scale = mm->add_literal(0.5f);
-        auto zp    = mm->add_literal(std::int8_t{1});
-        auto q     = add_quantize_op(*mm, "quantizelinear", x, scale, zp);
-        auto dq    = add_quantize_op(*mm, "dequantizelinear", q, scale, zp);
-        auto t = mm->add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), dq);
-        mm->add_return({t});
-        return p;
-    };
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto y     = m1.add_parameter("y", s);
+        auto scale = m1.add_literal(0.5f);
+        auto zp    = m1.add_literal(std::int8_t{1});
+        auto qx    = add_quantize_op(m1, "quantizelinear", x, scale, zp);
+        auto dqx   = add_quantize_op(m1, "dequantizelinear", qx, scale, zp);
+        auto qy    = add_quantize_op(m1, "quantizelinear", y, scale, zp);
+        auto dqy   = add_quantize_op(m1, "dequantizelinear", qy, scale, zp);
+        auto b =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {3, 4}}}), dqx);
+        auto c = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::half_type}}), dqy);
+        m1.add_return({b, c});
+    }
+    migraphx::module m2 = m1;
 
-    auto p1 = create_program();
-    run_pass(*p1.get_main_module());
-    auto p2 = create_program();
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
 
-    // Runs past both ends of the quantized range [-64.5, 63]
-    std::vector<float> v(s.elements());
-    std::iota(v.begin(), v.end(), 0);
-    std::transform(v.begin(), v.end(), v.begin(), [](float x) { return 13.3f * x - 100.1f; });
-    auto x = migraphx::argument(s, v.data());
-    p1.compile(migraphx::target(migraphx::make_target("ref")));
-    p2.compile(migraphx::target(migraphx::make_target("ref")));
+TEST_CASE(remove_qdq_keep_output_through_concat)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 4}};
 
-    auto result1 = p1.eval({{"x", x}}).back();
-    std::vector<float> rv1;
-    result1.visit([&](auto output) { rv1.assign(output.begin(), output.end()); });
-    auto result2 = p2.eval({{"x", x}}).back();
-    std::vector<float> rv2;
-    result2.visit([&](auto output) { rv2.assign(output.begin(), output.end()); });
-    EXPECT(rv1 == rv2);
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto y     = m1.add_parameter("y", s);
+        auto scale = m1.add_literal(0.5f);
+        auto zp    = m1.add_literal(std::int8_t{1});
+        auto qx    = add_quantize_op(m1, "quantizelinear", x, scale, zp);
+        auto dqx   = add_quantize_op(m1, "dequantizelinear", qx, scale, zp);
+        auto qy    = add_quantize_op(m1, "quantizelinear", y, scale, zp);
+        auto dqy   = add_quantize_op(m1, "dequantizelinear", qy, scale, zp);
+        auto cat   = m1.add_instruction(migraphx::make_op("concat", {{"axis", 0}}), dqx, dqy);
+        m1.add_return({cat});
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// match_concat_qlinear needs the zero point
+TEST_CASE(remove_qdq_keep_output_concat_no_zero_point)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 4}};
+
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto y     = m1.add_parameter("y", s);
+        auto scale = m1.add_literal(0.5f);
+        auto relu  = m1.add_instruction(migraphx::make_op("relu"), y);
+        auto cat   = m1.add_instruction(migraphx::make_op("concat", {{"axis", 0}}), x, relu);
+        auto q     = add_quantize_op(m1, "quantizelinear", cat, scale);
+        auto dq    = add_quantize_op(m1, "dequantizelinear", q, scale);
+        m1.add_return({dq});
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// The relu must keep reading x in float
+TEST_CASE(remove_qdq_keep_output_not_reused)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 4}};
+
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto scale = m1.add_literal(0.5f);
+        auto zp    = m1.add_literal(std::int8_t{1});
+        auto q     = add_quantize_op(m1, "quantizelinear", x, scale, zp);
+        auto dq    = add_quantize_op(m1, "dequantizelinear", q, scale, zp);
+        auto relu  = m1.add_instruction(migraphx::make_op("relu"), x);
+        m1.add_return({dq, relu});
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
 }
 
 TEST_CASE(qdq_different_scales)

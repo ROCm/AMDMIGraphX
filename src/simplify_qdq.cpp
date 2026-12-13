@@ -643,6 +643,9 @@ bool precedes(Iterator x, Iterator y, Iterator last)
 
 struct match_qlinear_reused
 {
+    // Quantizers kept for returned values are not reused
+    std::unordered_set<instruction_ref> output_values = {};
+
     auto matcher() const
     {
         return match::name("quantizelinear")(
@@ -654,6 +657,8 @@ struct match_qlinear_reused
         auto ins   = r.result;
         auto x_ins = r.instructions["x"];
         assert(ins != x_ins);
+        if(contains(output_values, ins->outputs().front()))
+            return;
 
         auto dq_inputs = ins->inputs();
         dq_inputs[0]   = ins;
@@ -679,8 +684,10 @@ struct match_concat_qlinear
     auto matcher() const
     {
         auto any_pointwise_input = match::any_of[match::inputs()](match::pointwise());
-        return match::name("quantizelinear")(match::arg(0)(
-            match::name("concat")(match::used_once(), any_pointwise_input).bind("cat")));
+        return match::name("quantizelinear")(
+            match::nargs(3),
+            match::arg(0)(
+                match::name("concat")(match::used_once(), any_pointwise_input).bind("cat")));
     }
     auto get_slices(instruction_ref cat_ins) const
     {
@@ -779,27 +786,37 @@ bool is_any_input_int4(instruction_ref a)
     });
 }
 
-// The instructions whose values the module returns, directly or through ops that only move data
+// Returned instructions, followed through data movement ops and converts
 std::unordered_set<instruction_ref> find_output_values(const module& m)
 {
-    static const std::unordered_set<std::string> data_ops = {"transpose",
+    static const std::unordered_set<std::string> data_ops = {"broadcast",
+                                                             "broadcast_with_dims",
+                                                             "contiguous",
+                                                             "convert",
+                                                             "flatten",
+                                                             "gather",
+                                                             "multibroadcast",
+                                                             "pad",
                                                              "reshape",
                                                              "reshape_lazy",
-                                                             "squeeze",
-                                                             "unsqueeze",
-                                                             "flatten",
-                                                             "contiguous",
+                                                             "reverse",
                                                              "slice",
-                                                             "concat"};
+                                                             "squeeze",
+                                                             "step",
+                                                             "transpose",
+                                                             "unsqueeze"};
     std::unordered_set<instruction_ref> result;
     std::vector<instruction_ref> stack = m.get_returns();
     while(not stack.empty())
     {
         auto ins = stack.back();
         stack.pop_back();
-        if(not result.insert(ins).second or not contains(data_ops, ins->name()))
+        if(not result.insert(ins).second)
             continue;
-        stack.insert(stack.end(), ins->inputs().begin(), ins->inputs().end());
+        if(ins->name() == "concat")
+            stack.insert(stack.end(), ins->inputs().begin(), ins->inputs().end());
+        else if(contains(data_ops, ins->name()))
+            stack.push_back(ins->inputs().front());
     }
     return result;
 }
@@ -825,8 +842,7 @@ std::unordered_set<instruction_ref> find_output_values(const module& m)
  */
 struct remove_qdq_pairs
 {
-    // Pairs ending in one of these dequantizelinear are kept, so the values the module returns
-    // are rounded and saturated as the model specifies
+    // Pairs on returned values, kept so the outputs are rounded and clipped
     std::unordered_set<instruction_ref> keep = {};
 
     struct qdq_replacement
@@ -1083,7 +1099,7 @@ void simplify_qdq::apply(module& m) const
         }
         match::find_matches(m, remove_qdq_pairs{.keep = find_output_values(m)});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
-        match::find_matches(m, match_qlinear_reused{});
+        match::find_matches(m, match_qlinear_reused{.output_values = find_output_values(m)});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_concat_qlinear{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});

@@ -22,7 +22,7 @@ Full documentation for MIGraphX is available at
 
 ### Resolved issues
 
-* Fixed incorrect output (for example, rows that are all 0) from layer norm, group norm and instance norm in models compiled with `quantize_fp16` (`--fp16`). The mean/variance rewrite now calculates the mean and the variance in float (#5714).
+* Fixed incorrect output (for example, rows that are all 0) from layer norm, group norm and instance norm in models compiled with `quantize_fp16` (`--fp16`). The variance `mean(x*x) - mean(x)^2` is now calculated in float for low precision types (#5714).
 * Fixed a parse failure in `HardSigmoid` and `HardSwish` when an input has a dynamic shape (#5701).
 * Fixed wrong results from a quantized `concat` that is requantized, the ONNX `QLinearConcat` pattern: `simplify_qdq` removed the quantize/dequantize pair on each branch, so the branches lost their rounding. It now folds the branch scales into the output scale, as it does for `add`, and keeps each branch's rounding (#5400)
 * Fixed a GPU performance regression on gfx9 (yolov10n fp16 36-66% slower on MI300X and MI350X) where depthwise convolutions in a channels-last model ran on rocMLIR, which is several times slower for them than in channels-first. The MIGraphX channelwise convolution kernel, which supports channels-last and until now was only used on gfx11 and gfx12, now also runs depthwise convolutions on gfx9 (ROCM-35296).

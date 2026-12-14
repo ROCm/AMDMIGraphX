@@ -36,6 +36,7 @@
 #include <migraphx/generate.hpp>
 #include <migraphx/verify.hpp>
 #include <migraphx/apply_alpha_beta.hpp>
+#include <cmath>
 #include <numeric>
 
 namespace match = migraphx::match;
@@ -3128,6 +3129,27 @@ TEST_CASE(dq_unit_ops_near_one)
         auto c     = m1.add_instruction(
             migraphx::make_op("multibroadcast", {{"out_lens", sh.lens()}}),
             m1.add_literal(migraphx::literal{{migraphx::shape::half_type}, {1.005859375f}}));
+        auto mul = m1.add_instruction(migraphx::make_op("mul"), dq, c);
+        m1.add_return({mul});
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// The next float after 1: 2.5 * c rounds to 3, 2.5 rounds to 2
+TEST_CASE(dq_unit_ops_adjacent_float)
+{
+    migraphx::shape sh{migraphx::shape::int8_type, {2, 4}};
+
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", sh);
+        auto scale = m1.add_literal(0.5f);
+        auto dq    = add_quantize_op(m1, "dequantizelinear", x, scale);
+        auto c = m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sh.lens()}}),
+                                    m1.add_literal(std::nextafter(1.0f, 2.0f)));
         auto mul = m1.add_instruction(migraphx::make_op("mul"), dq, c);
         m1.add_return({mul});
     }

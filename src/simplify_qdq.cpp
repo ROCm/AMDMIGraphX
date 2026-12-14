@@ -43,6 +43,7 @@
 #include <migraphx/match/dq_helpers.hpp>
 #include <migraphx/reshape_dims.hpp>
 #include <algorithm>
+#include <functional>
 #include <numeric>
 #include <optional>
 
@@ -116,14 +117,26 @@ rebias_uint8_to_int8(module& m, instruction_ref pos, instruction_ref qdata, inst
 // Exact constants only, since the result is requantized.
 struct match_dq_unit_ops
 {
+    // has_value allows one ulp even with zero tolerances
+    static auto exactly(double c)
+    {
+        return match::literal_value_checker([=](const literal& l) {
+            bool result = false;
+            l.visit([&](auto v) {
+                result = std::all_of(
+                    v.begin(), v.end(), [&](auto x) { return std::equal_to<double>{}(x, c); });
+            });
+            return result;
+        });
+    }
+
     auto matcher() const
     {
-        const match::value_tolerance exact{.atol = 0, .rtol = 0};
         auto dq    = match::name("dequantizelinear").bind("x");
-        auto mul_1 = match::name("mul")(match::either_arg(0, 1)(match::has_value(1.0f, exact), dq));
-        auto div_1 = match::name("div")(match::args(dq, match::has_value(1.0f, exact)));
-        auto add_0 = match::name("add")(match::either_arg(0, 1)(match::has_value(0.0f, exact), dq));
-        auto sub_0 = match::name("sub")(match::args(dq, match::has_value(0.0f, exact)));
+        auto mul_1 = match::name("mul")(match::either_arg(0, 1)(exactly(1), dq));
+        auto div_1 = match::name("div")(match::args(dq, exactly(1)));
+        auto add_0 = match::name("add")(match::either_arg(0, 1)(exactly(0), dq));
+        auto sub_0 = match::name("sub")(match::args(dq, exactly(0)));
         return match::any_of(mul_1, div_1, add_0, sub_0);
     }
 

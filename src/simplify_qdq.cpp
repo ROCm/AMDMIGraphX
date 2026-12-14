@@ -43,7 +43,9 @@
 #include <migraphx/functional.hpp>
 #include <migraphx/match/dq_helpers.hpp>
 #include <migraphx/match/unit_ops.hpp>
+#include <migraphx/permutation.hpp>
 #include <migraphx/reshape_dims.hpp>
+#include <migraphx/shape_transform_descriptor.hpp>
 #include <algorithm>
 #include <numeric>
 #include <optional>
@@ -559,6 +561,76 @@ inline auto block_dq(const std::string& scale)
     // clang-format on
 }
 
+bool is_shape_preserving(const operation& op)
+{
+    return contains({"contiguous", "convert"}, op.name());
+}
+
+// The number of consecutive values along `axis` that share one scale, or 0 when the scales do
+// not repeat in blocks along it. `ins_between` are the instructions between the
+// dequantizelinear and the quantized op, which are replayed on the scale.
+std::size_t get_scale_block_size(instruction_ref scale,
+                                 const std::vector<instruction_ref>& ins_between,
+                                 std::size_t axis)
+{
+    auto [root, ops] = get_input_ops_if(scale, [](instruction_ref ins) {
+        return contains({"broadcast",
+                         "multibroadcast",
+                         "unsqueeze",
+                         "squeeze",
+                         "reshape",
+                         "reshape_lazy",
+                         "transpose",
+                         "contiguous",
+                         "convert"},
+                        ins->name());
+    });
+    std::transform(ins_between.rbegin(),
+                   ins_between.rend(),
+                   std::back_inserter(ops),
+                   [](instruction_ref ins) { return ins->get_operator(); });
+    ops.erase(std::remove_if(ops.begin(), ops.end(), &is_shape_preserving), ops.end());
+    if(root->get_shape().dynamic())
+        return 0;
+    auto desc = shape_transform_descriptor::create(root->get_shape().lens(), ops);
+    if(desc.empty() or axis >= desc.dimensions.size())
+        return 0;
+    // A block is a run of broadcasted subdimensions at the end of the axis, so each scale covers
+    // consecutive values. A broadcast before a source subdimension interleaves the scales.
+    const auto& subs  = desc.dimensions[axis].subdimensions;
+    auto is_broadcast = [](const auto& sub) { return sub.axis.empty(); };
+    auto block_start  = std::find_if_not(subs.rbegin(), subs.rend(), is_broadcast).base();
+    if(std::any_of(subs.begin(), block_start, is_broadcast))
+        return 0;
+    return std::accumulate(block_start, subs.end(), std::size_t{1}, [](auto n, const auto& sub) {
+        return n * sub.len;
+    });
+}
+
+// The fp4 values x with the same contents but packed along k_axis: moved to the last axis, packed
+// there, unpacked and moved back. mlir tells rocMLIR the axis with stride 1 is the packed one.
+instruction_ref
+pack_fp4_along_k(module& m, instruction_ref pos, instruction_ref x, std::size_t k_axis)
+{
+    const auto& s = x->get_shape();
+    if(s.strides().at(k_axis) == 1)
+        return x;
+    std::vector<int64_t> perm(s.ndim());
+    std::iota(perm.begin(), perm.end(), 0);
+    std::rotate(perm.begin() + k_axis, perm.begin() + k_axis + 1, perm.end());
+    const bool k_moved = k_axis + 1 != s.ndim();
+    if(k_moved)
+        x = m.insert_instruction(pos, make_op("transpose", {{"permutation", perm}}), x);
+    x               = m.insert_instruction(pos, make_op("contiguous"), x);
+    const auto last = s.ndim() - 1;
+    x               = m.insert_instruction(pos, make_op("pack_fp4", {{"axis", last}}), x);
+    x               = m.insert_instruction(pos, make_op("unpack_fp4", {{"axis", last}}), x);
+    if(k_moved)
+        x = m.insert_instruction(
+            pos, make_op("transpose", {{"permutation", invert_permutation(perm)}}), x);
+    return x;
+}
+
 /**
  * Handles block quantization for MX types.
  * Matcher checks that dequantizelinear has no zero point and that
@@ -567,6 +639,22 @@ inline auto block_dq(const std::string& scale)
  */
 struct match_find_mx_quantizable_ops
 {
+    std::set<std::size_t> block_sizes;
+    // The scaled GEMM can only read fp4 packed along K, as on gfx1250
+    bool pack_along_k = false;
+
+    // The scaled GEMM reads one scale per block of the target's size along K, so the scales must
+    // repeat over a multiple of one of the supported block sizes
+    bool is_supported_block(instruction_ref scale,
+                            const std::vector<instruction_ref>& ins_between,
+                            std::size_t axis) const
+    {
+        auto n = get_scale_block_size(scale, ins_between, axis);
+        return n > 1 and std::any_of(block_sizes.begin(), block_sizes.end(), [&](auto block_size) {
+                   return n % block_size == 0;
+               });
+    }
+
     auto matcher() const
     {
         auto dq1 = match::arg(0)(skip_post_dq_ops(block_dq("scale1").bind("dq1")));
@@ -593,9 +681,14 @@ struct match_find_mx_quantizable_ops
             is_fp16_model = true;
         }
         auto qop_between_arg0 = get_between_ins(dq1, qop_args[0]);
+        auto qop_between_arg1 = get_between_ins(dq2, qop_args[1]);
+        // K is the last axis of A and the second to last axis of B
+        auto ndim = qop->get_shape().ndim();
+        if(not is_supported_block(scale1, qop_between_arg0, ndim - 1) or
+           not is_supported_block(scale2, qop_between_arg1, ndim - 2))
+            return;
         qop_args.at(0) =
             propagate_quantized_ins(m, dq1, dq1->inputs().front(), qop_between_arg0, is_fp16_model);
-        auto qop_between_arg1 = get_between_ins(dq2, qop_args[1]);
         qop_args.at(1) =
             propagate_quantized_ins(m, dq2, dq2->inputs().front(), qop_between_arg1, is_fp16_model);
         qop_args.push_back(
@@ -610,6 +703,14 @@ struct match_find_mx_quantizable_ops
         }
         else if(qop->name() == "dot")
         {
+            // For constant operands the repack is folded at compile time
+            if(pack_along_k)
+            {
+                if(dq1->inputs().front()->name() == "unpack_fp4")
+                    qop_args[0] = pack_fp4_along_k(m, qop, qop_args[0], ndim - 1);
+                if(dq2->inputs().front()->name() == "unpack_fp4")
+                    qop_args[1] = pack_fp4_along_k(m, qop, qop_args[1], ndim - 2);
+            }
             m.replace_instruction(qop, migraphx::make_op("quant_dot"), qop_args);
         }
     }
@@ -1145,7 +1246,9 @@ void simplify_qdq::apply(module& m) const
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         if(use_mx_quant)
         {
-            match::find_matches(m, match_find_mx_quantizable_ops{});
+            match::find_matches(m,
+                                match_find_mx_quantizable_ops{.block_sizes  = mx_block_sizes,
+                                                              .pack_along_k = mx_pack_along_k});
             migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         }
         // A pair before an op that was not quantized rounds and clips that op's input

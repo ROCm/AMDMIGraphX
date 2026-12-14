@@ -2286,10 +2286,10 @@ TEST_CASE(pointwise_concat_quant_per_channel)
 
 TEST_CASE(fp4x2_quant_dot_even)
 {
-    migraphx::shape shape_packed_a{migraphx::shape::fp4x2_type, {1, 3, 6, 12}};
-    migraphx::shape shape_packed_b{migraphx::shape::fp4x2_type, {1, 3, 24, 4}};
-    migraphx::shape shape_scales_a{migraphx::shape::float_type, {1, 3, 6, 24}};
-    migraphx::shape shape_scales_b{migraphx::shape::float_type, {1, 3, 24, 8}};
+    migraphx::shape shape_packed_a{migraphx::shape::fp4x2_type, {1, 3, 6, 32}};
+    migraphx::shape shape_packed_b{migraphx::shape::fp4x2_type, {1, 3, 64, 4}};
+    migraphx::shape shape_scales_a{migraphx::shape::float_type, {1, 3, 6, 2}};
+    migraphx::shape shape_scales_b{migraphx::shape::float_type, {1, 3, 2, 8}};
 
     migraphx::module m1;
     {
@@ -2300,9 +2300,23 @@ TEST_CASE(fp4x2_quant_dot_even)
 
         auto unpack_a = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
         auto unpack_b = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
-        auto dq_a = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, scale_a);
-        auto dq_b = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, scale_b);
-        auto dot  = m1.add_instruction(migraphx::make_op("dot"), dq_a, dq_b);
+        auto unsqueeze_a =
+            m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {4}}}), scale_a);
+        auto mbcast_a = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 3, 6, 2, 32}}}), unsqueeze_a);
+        auto block_scale_a =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 3, 6, 64}}}), mbcast_a);
+        auto unsqueeze_b =
+            m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {3}}}), scale_b);
+        auto mbcast_b = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 3, 2, 32, 8}}}), unsqueeze_b);
+        auto block_scale_b =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 3, 64, 8}}}), mbcast_b);
+        auto dq_a =
+            m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, block_scale_a);
+        auto dq_b =
+            m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, block_scale_b);
+        auto dot = m1.add_instruction(migraphx::make_op("dot"), dq_a, dq_b);
         m1.add_return({dot});
     }
 
@@ -2313,10 +2327,22 @@ TEST_CASE(fp4x2_quant_dot_even)
         auto scale_a  = m2.add_parameter("scale_a", shape_scales_a);
         auto scale_b  = m2.add_parameter("scale_b", shape_scales_b);
 
-        auto unpack_a  = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
-        auto unpack_b  = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
+        auto unpack_a = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
+        auto unpack_b = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
+        auto unsqueeze_a =
+            m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {4}}}), scale_a);
+        auto mbcast_a = m2.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 3, 6, 2, 32}}}), unsqueeze_a);
+        auto block_scale_a =
+            m2.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 3, 6, 64}}}), mbcast_a);
+        auto unsqueeze_b =
+            m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {3}}}), scale_b);
+        auto mbcast_b = m2.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 3, 2, 32, 8}}}), unsqueeze_b);
+        auto block_scale_b =
+            m2.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 3, 64, 8}}}), mbcast_b);
         auto quant_dot = m2.add_instruction(
-            migraphx::make_op("quant_dot"), unpack_a, unpack_b, scale_a, scale_b);
+            migraphx::make_op("quant_dot"), unpack_a, unpack_b, block_scale_a, block_scale_b);
         m2.add_return({quant_dot});
     }
 
@@ -2326,10 +2352,10 @@ TEST_CASE(fp4x2_quant_dot_even)
 
 TEST_CASE(fp4x2_quant_dot_trans_b)
 {
-    migraphx::shape shape_packed_a{migraphx::shape::fp4x2_type, {1, 3, 6, 12}};
-    migraphx::shape shape_packed_b{migraphx::shape::fp4x2_type, {1, 3, 8, 12}};
-    migraphx::shape shape_scales_a{migraphx::shape::float_type, {1, 3, 6, 24}};
-    migraphx::shape shape_scales_b{migraphx::shape::float_type, {1, 3, 8, 24}};
+    migraphx::shape shape_packed_a{migraphx::shape::fp4x2_type, {1, 3, 6, 32}};
+    migraphx::shape shape_packed_b{migraphx::shape::fp4x2_type, {1, 3, 8, 32}};
+    migraphx::shape shape_scales_a{migraphx::shape::float_type, {1, 3, 6, 2}};
+    migraphx::shape shape_scales_b{migraphx::shape::float_type, {1, 3, 8, 2}};
 
     migraphx::module m1;
     {
@@ -2340,8 +2366,22 @@ TEST_CASE(fp4x2_quant_dot_trans_b)
 
         auto unpack_a = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
         auto unpack_b = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
-        auto dq_a    = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, scale_a);
-        auto dq_b    = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, scale_b);
+        auto unsqueeze_a =
+            m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {4}}}), scale_a);
+        auto mbcast_a = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 3, 6, 2, 32}}}), unsqueeze_a);
+        auto block_scale_a =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 3, 6, 64}}}), mbcast_a);
+        auto unsqueeze_b =
+            m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {4}}}), scale_b);
+        auto mbcast_b = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 3, 8, 2, 32}}}), unsqueeze_b);
+        auto block_scale_b =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 3, 8, 64}}}), mbcast_b);
+        auto dq_a =
+            m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, block_scale_a);
+        auto dq_b =
+            m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, block_scale_b);
         auto trans_b = m1.add_instruction(
             migraphx::make_op("transpose", {{"permutation", {0, 1, 3, 2}}}), dq_b);
         auto dot = m1.add_instruction(migraphx::make_op("dot"), dq_a, trans_b);
@@ -2357,12 +2397,24 @@ TEST_CASE(fp4x2_quant_dot_trans_b)
 
         auto unpack_a = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
         auto unpack_b = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
-        auto trans_b  = m2.add_instruction(
+        auto unsqueeze_a =
+            m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {4}}}), scale_a);
+        auto mbcast_a = m2.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 3, 6, 2, 32}}}), unsqueeze_a);
+        auto block_scale_a =
+            m2.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 3, 6, 64}}}), mbcast_a);
+        auto unsqueeze_b =
+            m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {4}}}), scale_b);
+        auto mbcast_b = m2.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 3, 8, 2, 32}}}), unsqueeze_b);
+        auto block_scale_b =
+            m2.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 3, 8, 64}}}), mbcast_b);
+        auto trans_b = m2.add_instruction(
             migraphx::make_op("transpose", {{"permutation", {0, 1, 3, 2}}}), unpack_b);
         auto trans_scale_b = m2.add_instruction(
-            migraphx::make_op("transpose", {{"permutation", {0, 1, 3, 2}}}), scale_b);
+            migraphx::make_op("transpose", {{"permutation", {0, 1, 3, 2}}}), block_scale_b);
         auto quant_dot = m2.add_instruction(
-            migraphx::make_op("quant_dot"), unpack_a, trans_b, scale_a, trans_scale_b);
+            migraphx::make_op("quant_dot"), unpack_a, trans_b, block_scale_a, trans_scale_b);
         m2.add_return({quant_dot});
     }
 
@@ -2372,11 +2424,11 @@ TEST_CASE(fp4x2_quant_dot_trans_b)
 
 TEST_CASE(fp4x2_quant_dot_const_b)
 {
-    migraphx::shape shape_packed_a{migraphx::shape::fp4x2_type, {1, 3, 6, 12}};
-    migraphx::shape shape_packed_b{migraphx::shape::fp4x2_type, {1, 3, 24, 4}};
-    migraphx::shape shape_packed_b_gen{migraphx::shape::uint8_type, {1, 3, 24, 4}};
-    migraphx::shape shape_scales_a{migraphx::shape::float_type, {1, 3, 6, 24}};
-    migraphx::shape shape_scales_b{migraphx::shape::float_type, {1, 3, 24, 8}};
+    migraphx::shape shape_packed_a{migraphx::shape::fp4x2_type, {1, 3, 6, 32}};
+    migraphx::shape shape_packed_b{migraphx::shape::fp4x2_type, {1, 3, 64, 4}};
+    migraphx::shape shape_packed_b_gen{migraphx::shape::uint8_type, {1, 3, 64, 4}};
+    migraphx::shape shape_scales_a{migraphx::shape::float_type, {1, 3, 6, 2}};
+    migraphx::shape shape_scales_b{migraphx::shape::float_type, {1, 3, 2, 8}};
     unsigned long seed            = 826;
     migraphx::literal b_lit       = generate_literal(shape_packed_b_gen, seed);
     migraphx::literal scale_b_lit = generate_literal(shape_scales_b, seed);
@@ -2386,14 +2438,28 @@ TEST_CASE(fp4x2_quant_dot_const_b)
         // avoiding visit fp4x2_type
         auto packed_b =
             m1.add_literal(migraphx::literal::from_raw_buffer(shape_packed_b, b_lit.data()));
-        auto scale_a  = m1.add_parameter("scale_a", shape_scales_a);
-        auto scale_b  = m1.add_literal(scale_b_lit);
+        auto scale_a = m1.add_parameter("scale_a", shape_scales_a);
+        auto scale_b = m1.add_literal(scale_b_lit);
 
         auto unpack_a = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
         auto unpack_b = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
-        auto dq_a = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, scale_a);
-        auto dq_b = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, scale_b);
-        auto dot  = m1.add_instruction(migraphx::make_op("dot"), dq_a, dq_b);
+        auto unsqueeze_a =
+            m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {4}}}), scale_a);
+        auto mbcast_a = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 3, 6, 2, 32}}}), unsqueeze_a);
+        auto block_scale_a =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 3, 6, 64}}}), mbcast_a);
+        auto unsqueeze_b =
+            m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {3}}}), scale_b);
+        auto mbcast_b = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 3, 2, 32, 8}}}), unsqueeze_b);
+        auto block_scale_b =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 3, 64, 8}}}), mbcast_b);
+        auto dq_a =
+            m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, block_scale_a);
+        auto dq_b =
+            m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, block_scale_b);
+        auto dot = m1.add_instruction(migraphx::make_op("dot"), dq_a, dq_b);
         m1.add_return({dot});
     }
 
@@ -2402,17 +2468,362 @@ TEST_CASE(fp4x2_quant_dot_const_b)
         auto packed_a = m2.add_parameter("input", shape_packed_a);
         auto packed_b =
             m2.add_literal(migraphx::literal::from_raw_buffer(shape_packed_b, b_lit.data()));
-        auto scale_a  = m2.add_parameter("scale_a", shape_scales_a);
-        auto scale_b  = m2.add_literal(scale_b_lit);
+        auto scale_a = m2.add_parameter("scale_a", shape_scales_a);
+        auto scale_b = m2.add_literal(scale_b_lit);
 
-        auto unpack_a  = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
-        auto unpack_b  = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
+        auto unpack_a = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
+        auto unpack_b = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
+        auto unsqueeze_a =
+            m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {4}}}), scale_a);
+        auto mbcast_a = m2.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 3, 6, 2, 32}}}), unsqueeze_a);
+        auto block_scale_a =
+            m2.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 3, 6, 64}}}), mbcast_a);
+        auto unsqueeze_b =
+            m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {3}}}), scale_b);
+        auto mbcast_b = m2.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {1, 3, 2, 32, 8}}}), unsqueeze_b);
+        auto block_scale_b =
+            m2.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 3, 64, 8}}}), mbcast_b);
         auto quant_dot = m2.add_instruction(
-            migraphx::make_op("quant_dot"), unpack_a, unpack_b, scale_a, scale_b);
+            migraphx::make_op("quant_dot"), unpack_a, unpack_b, block_scale_a, block_scale_b);
         m2.add_return({quant_dot});
     }
 
     run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// The default block sizes are those of gfx950 ({32}): scales shared by 16 values stay dequantized
+TEST_CASE(fp4x2_quant_dot_block16_unsupported)
+{
+    migraphx::module m1;
+    {
+        auto packed_a = m1.add_parameter("input", {migraphx::shape::fp4x2_type, {8, 32}});
+        auto packed_b = m1.add_parameter("weights", {migraphx::shape::fp4x2_type, {64, 8}});
+        auto scale_a  = m1.add_parameter("scale_a", {migraphx::shape::float_type, {8, 4}});
+        auto scale_b  = m1.add_parameter("scale_b", {migraphx::shape::float_type, {4, 16}});
+
+        auto unpack_a = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
+        auto unpack_b = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
+        auto unsqueeze_a =
+            m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), scale_a);
+        auto mbcast_a = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {8, 4, 16}}}), unsqueeze_a);
+        auto block_scale_a =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {8, 64}}}), mbcast_a);
+        auto unsqueeze_b =
+            m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), scale_b);
+        auto mbcast_b = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {4, 16, 16}}}), unsqueeze_b);
+        auto block_scale_b =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {64, 16}}}), mbcast_b);
+        auto dq_a =
+            m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, block_scale_a);
+        auto dq_b =
+            m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, block_scale_b);
+        auto dot = m1.add_instruction(migraphx::make_op("dot"), dq_a, dq_b);
+        m1.add_return({dot});
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(fp4x2_quant_dot_block16)
+{
+    migraphx::module m1;
+    {
+        auto packed_a = m1.add_parameter("input", {migraphx::shape::fp4x2_type, {8, 32}});
+        auto packed_b = m1.add_parameter("weights", {migraphx::shape::fp4x2_type, {64, 8}});
+        auto scale_a  = m1.add_parameter("scale_a", {migraphx::shape::float_type, {8, 4}});
+        auto scale_b  = m1.add_parameter("scale_b", {migraphx::shape::float_type, {4, 16}});
+
+        auto unpack_a = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
+        auto unpack_b = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
+        auto unsqueeze_a =
+            m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), scale_a);
+        auto mbcast_a = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {8, 4, 16}}}), unsqueeze_a);
+        auto block_scale_a =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {8, 64}}}), mbcast_a);
+        auto unsqueeze_b =
+            m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), scale_b);
+        auto mbcast_b = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {4, 16, 16}}}), unsqueeze_b);
+        auto block_scale_b =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {64, 16}}}), mbcast_b);
+        auto dq_a =
+            m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, block_scale_a);
+        auto dq_b =
+            m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, block_scale_b);
+        auto dot = m1.add_instruction(migraphx::make_op("dot"), dq_a, dq_b);
+        m1.add_return({dot});
+    }
+
+    migraphx::module m2;
+    {
+        auto packed_a = m2.add_parameter("input", {migraphx::shape::fp4x2_type, {8, 32}});
+        auto packed_b = m2.add_parameter("weights", {migraphx::shape::fp4x2_type, {64, 8}});
+        auto scale_a  = m2.add_parameter("scale_a", {migraphx::shape::float_type, {8, 4}});
+        auto scale_b  = m2.add_parameter("scale_b", {migraphx::shape::float_type, {4, 16}});
+
+        auto unpack_a = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
+        auto unpack_b = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
+        auto unsqueeze_a =
+            m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), scale_a);
+        auto mbcast_a = m2.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {8, 4, 16}}}), unsqueeze_a);
+        auto block_scale_a =
+            m2.add_instruction(migraphx::make_op("reshape", {{"dims", {8, 64}}}), mbcast_a);
+        auto unsqueeze_b =
+            m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), scale_b);
+        auto mbcast_b = m2.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {4, 16, 16}}}), unsqueeze_b);
+        auto block_scale_b =
+            m2.add_instruction(migraphx::make_op("reshape", {{"dims", {64, 16}}}), mbcast_b);
+        auto quant_dot = m2.add_instruction(
+            migraphx::make_op("quant_dot"), unpack_a, unpack_b, block_scale_a, block_scale_b);
+        m2.add_return({quant_dot});
+    }
+
+    migraphx::run_passes(m1,
+                         {migraphx::simplify_qdq{.remove_qdq_only = false,
+                                                 .use_mx_quant    = true,
+                                                 .mx_block_sizes  = {16, 32}},
+                          migraphx::dead_code_elimination{}});
+    EXPECT(m1 == m2);
+}
+
+// Scales repeated as s0 s1 s2 s3 s0 s1 ... along K are not blocks of consecutive values
+TEST_CASE(fp4x2_quant_dot_interleaved_scales)
+{
+    migraphx::module m1;
+    {
+        auto packed_a = m1.add_parameter("input", {migraphx::shape::fp4x2_type, {8, 32}});
+        auto packed_b = m1.add_parameter("weights", {migraphx::shape::fp4x2_type, {64, 8}});
+        auto scale_a  = m1.add_parameter("scale_a", {migraphx::shape::float_type, {8, 2}});
+        auto scale_b  = m1.add_parameter("scale_b", {migraphx::shape::float_type, {2, 16}});
+
+        auto unpack_a = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
+        auto unpack_b = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
+        auto unsqueeze_a =
+            m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), scale_a);
+        auto mbcast_a = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {8, 32, 2}}}), unsqueeze_a);
+        auto block_scale_a =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {8, 64}}}), mbcast_a);
+        auto unsqueeze_b =
+            m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), scale_b);
+        auto mbcast_b = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {2, 32, 16}}}), unsqueeze_b);
+        auto block_scale_b =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {64, 16}}}), mbcast_b);
+        auto dq_a =
+            m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, block_scale_a);
+        auto dq_b =
+            m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, block_scale_b);
+        auto dot = m1.add_instruction(migraphx::make_op("dot"), dq_a, dq_b);
+        m1.add_return({dot});
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// One scale per value is not a block quantization the scaled GEMM can read
+TEST_CASE(fp4x2_quant_dot_elementwise_scales)
+{
+    migraphx::module m1;
+    {
+        auto packed_a = m1.add_parameter("input", {migraphx::shape::fp4x2_type, {8, 32}});
+        auto packed_b = m1.add_parameter("weights", {migraphx::shape::fp4x2_type, {64, 8}});
+        auto scale_a  = m1.add_parameter("scale_a", {migraphx::shape::float_type, {8, 64}});
+        auto scale_b  = m1.add_parameter("scale_b", {migraphx::shape::float_type, {64, 16}});
+
+        auto unpack_a = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
+        auto unpack_b = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
+        auto dq_a = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, scale_a);
+        auto dq_b = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, scale_b);
+        auto dot  = m1.add_instruction(migraphx::make_op("dot"), dq_a, dq_b);
+        m1.add_return({dot});
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// A weight stored [K, N] is packed along N; with mx_pack_along_k it is repacked along K
+TEST_CASE(fp4x2_quant_dot_pack_b_along_k)
+{
+    migraphx::shape shape_packed_a{migraphx::shape::fp4x2_type, {2, 32}};
+    migraphx::shape shape_packed_b{migraphx::shape::fp4x2_type, {64, 4}};
+    migraphx::shape shape_scales_a{migraphx::shape::float_type, {2, 2}};
+    migraphx::shape shape_scales_b{migraphx::shape::float_type, {2, 8}};
+
+    migraphx::module m1;
+    {
+        auto packed_a = m1.add_parameter("input", shape_packed_a);
+        auto packed_b = m1.add_parameter("weights", shape_packed_b);
+        auto scale_a  = m1.add_parameter("scale_a", shape_scales_a);
+        auto scale_b  = m1.add_parameter("scale_b", shape_scales_b);
+
+        auto unpack_a = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
+        auto unpack_b = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
+        auto sa = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), scale_a);
+        sa =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 2, 32}}}), sa);
+        sa      = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {2, 64}}}), sa);
+        auto sb = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), scale_b);
+        sb =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 32, 8}}}), sb);
+        sb        = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {64, 8}}}), sb);
+        auto dq_a = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, sa);
+        auto dq_b = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, sb);
+        auto dot  = m1.add_instruction(migraphx::make_op("dot"), dq_a, dq_b);
+        m1.add_return({dot});
+    }
+
+    migraphx::module m2;
+    {
+        auto packed_a = m2.add_parameter("input", shape_packed_a);
+        auto packed_b = m2.add_parameter("weights", shape_packed_b);
+        auto scale_a  = m2.add_parameter("scale_a", shape_scales_a);
+        auto scale_b  = m2.add_parameter("scale_b", shape_scales_b);
+
+        auto unpack_a = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
+        auto unpack_b = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
+        auto sa = m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), scale_a);
+        sa =
+            m2.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 2, 32}}}), sa);
+        sa      = m2.add_instruction(migraphx::make_op("reshape", {{"dims", {2, 64}}}), sa);
+        auto sb = m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), scale_b);
+        sb =
+            m2.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 32, 8}}}), sb);
+        sb = m2.add_instruction(migraphx::make_op("reshape", {{"dims", {64, 8}}}), sb);
+        auto b =
+            m2.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), unpack_b);
+        b = m2.add_instruction(migraphx::make_op("contiguous"), b);
+        b = m2.add_instruction(migraphx::make_op("pack_fp4", {{"axis", 1}}), b);
+        b = m2.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), b);
+        b = m2.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), b);
+        auto quant_dot = m2.add_instruction(migraphx::make_op("quant_dot"), unpack_a, b, sa, sb);
+        m2.add_return({quant_dot});
+    }
+
+    migraphx::run_passes(m1,
+                         {migraphx::simplify_qdq{.use_mx_quant = true, .mx_pack_along_k = true},
+                          migraphx::dead_code_elimination{}});
+    EXPECT(m1 == m2);
+}
+
+// A weight stored [N, K] and transposed is already packed along K, so it is left as it is
+TEST_CASE(fp4x2_quant_dot_b_already_packed_along_k)
+{
+    migraphx::module m1;
+    {
+        auto packed_a = m1.add_parameter("input", {migraphx::shape::fp4x2_type, {2, 32}});
+        auto packed_b = m1.add_parameter("weights", {migraphx::shape::fp4x2_type, {8, 32}});
+        auto scale_a  = m1.add_parameter("scale_a", {migraphx::shape::float_type, {2, 2}});
+        auto scale_b  = m1.add_parameter("scale_b", {migraphx::shape::float_type, {8, 2}});
+
+        auto unpack_a = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
+        auto unpack_b = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
+        auto sa = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), scale_a);
+        sa =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 2, 32}}}), sa);
+        sa      = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {2, 64}}}), sa);
+        auto sb = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), scale_b);
+        sb =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {8, 2, 32}}}), sb);
+        sb        = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {8, 64}}}), sb);
+        auto dq_a = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, sa);
+        auto dq_b = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, sb);
+        auto trans_b =
+            m1.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), dq_b);
+        auto dot = m1.add_instruction(migraphx::make_op("dot"), dq_a, trans_b);
+        m1.add_return({dot});
+    }
+    migraphx::module m2 = m1;
+
+    migraphx::run_passes(m1,
+                         {migraphx::simplify_qdq{.use_mx_quant = true, .mx_pack_along_k = true},
+                          migraphx::dead_code_elimination{}});
+    run_pass(m2);
+    EXPECT(m1 == m2);
+    EXPECT(std::any_of(
+        m1.begin(), m1.end(), [](const auto& ins) { return ins.name() == "quant_dot"; }));
+}
+
+// An activation given transposed, with M fastest, is copied so K is fastest and packed along it
+TEST_CASE(fp4x2_quant_dot_pack_a_along_k)
+{
+    migraphx::shape shape_packed_a{migraphx::shape::fp4x2_type, {64, 1}};
+    migraphx::shape shape_packed_b{migraphx::shape::fp4x2_type, {8, 32}};
+    migraphx::shape shape_scales_a{migraphx::shape::float_type, {2, 2}};
+    migraphx::shape shape_scales_b{migraphx::shape::float_type, {8, 2}};
+    auto trans = migraphx::make_op("transpose", {{"permutation", {1, 0}}});
+
+    migraphx::module m1;
+    {
+        auto packed_a = m1.add_parameter("input", shape_packed_a);
+        auto packed_b = m1.add_parameter("weights", shape_packed_b);
+        auto scale_a  = m1.add_parameter("scale_a", shape_scales_a);
+        auto scale_b  = m1.add_parameter("scale_b", shape_scales_b);
+
+        auto unpack_a = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
+        auto unpack_b = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
+        auto sa = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), scale_a);
+        sa =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 32, 2}}}), sa);
+        sa      = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {64, 2}}}), sa);
+        auto sb = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), scale_b);
+        sb =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {8, 2, 32}}}), sb);
+        sb           = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {8, 64}}}), sb);
+        auto dq_a    = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, sa);
+        auto trans_a = m1.add_instruction(trans, dq_a);
+        auto dq_b    = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, sb);
+        auto trans_b = m1.add_instruction(trans, dq_b);
+        auto dot     = m1.add_instruction(migraphx::make_op("dot"), trans_a, trans_b);
+        m1.add_return({dot});
+    }
+
+    migraphx::module m2;
+    {
+        auto packed_a = m2.add_parameter("input", shape_packed_a);
+        auto packed_b = m2.add_parameter("weights", shape_packed_b);
+        auto scale_a  = m2.add_parameter("scale_a", shape_scales_a);
+        auto scale_b  = m2.add_parameter("scale_b", shape_scales_b);
+
+        auto unpack_a = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
+        auto unpack_b = m2.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
+        auto sa = m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), scale_a);
+        sa =
+            m2.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 32, 2}}}), sa);
+        sa      = m2.add_instruction(migraphx::make_op("reshape", {{"dims", {64, 2}}}), sa);
+        auto sb = m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), scale_b);
+        sb =
+            m2.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {8, 2, 32}}}), sb);
+        sb             = m2.add_instruction(migraphx::make_op("reshape", {{"dims", {8, 64}}}), sb);
+        auto a         = m2.add_instruction(trans, unpack_a);
+        auto t_scale_a = m2.add_instruction(trans, sa);
+        auto b         = m2.add_instruction(trans, unpack_b);
+        auto t_scale_b = m2.add_instruction(trans, sb);
+        a              = m2.add_instruction(migraphx::make_op("contiguous"), a);
+        a              = m2.add_instruction(migraphx::make_op("pack_fp4", {{"axis", 1}}), a);
+        a              = m2.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), a);
+        auto quant_dot =
+            m2.add_instruction(migraphx::make_op("quant_dot"), a, b, t_scale_a, t_scale_b);
+        m2.add_return({quant_dot});
+    }
+
+    migraphx::run_passes(m1,
+                         {migraphx::simplify_qdq{.use_mx_quant = true, .mx_pack_along_k = true},
+                          migraphx::dead_code_elimination{}});
     EXPECT(m1 == m2);
 }
 

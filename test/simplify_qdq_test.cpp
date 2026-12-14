@@ -411,6 +411,146 @@ TEST_CASE(remove_qdq_keep_output_not_reused)
     EXPECT(m1 == m2);
 }
 
+TEST_CASE(remove_qdq_keep_output_not_reused_through_reshape)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 4}};
+
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto scale = m1.add_literal(0.5f);
+        auto zp    = m1.add_literal(std::int8_t{1});
+        auto q     = add_quantize_op(m1, "quantizelinear", x, scale, zp);
+        auto r     = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {8}}}), q);
+        auto scale_b =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {8}}}), scale);
+        auto zp_b =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {8}}}), zp);
+        auto dq   = m1.add_instruction(migraphx::make_op("dequantizelinear"), r, scale_b, zp_b);
+        auto relu = m1.add_instruction(migraphx::make_op("relu"), x);
+        m1.add_return({dq, relu});
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// A second run must not reuse the quantizers the concat rewrite made for a returned pair
+TEST_CASE(remove_qdq_keep_output_concat_idempotent)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 4}};
+
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto y     = m1.add_parameter("y", s);
+        auto scale = m1.add_literal(0.5f);
+        auto zp    = m1.add_literal(std::int8_t{1});
+        auto relu  = m1.add_instruction(migraphx::make_op("relu"), y);
+        auto cat   = m1.add_instruction(migraphx::make_op("concat", {{"axis", 0}}), x, relu);
+        auto q     = add_quantize_op(m1, "quantizelinear", cat, scale, zp);
+        auto dq    = add_quantize_op(m1, "dequantizelinear", q, scale, zp);
+        auto relu2 = m1.add_instruction(migraphx::make_op("relu"), x);
+        m1.add_return({dq, relu2});
+    }
+    run_pass(m1);
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+// With no return, the last instruction is the output and can be a quantizelinear without users
+TEST_CASE(remove_qdq_keep_output_implicit_return)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 4}};
+
+    migraphx::module m1;
+    {
+        auto x    = m1.add_parameter("x", s);
+        auto relu = m1.add_instruction(migraphx::make_op("relu"), x);
+        auto zp   = m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 4}}}),
+                                       m1.add_literal(std::int8_t{1}));
+        m1.add_instruction(migraphx::make_op("quantizelinear"), x, relu, zp);
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(remove_qdq_keep_output_through_gathernd)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 4}};
+
+    migraphx::module m1;
+    {
+        auto x       = m1.add_parameter("x", s);
+        auto indices = m1.add_parameter("indices", {migraphx::shape::int64_type, {2, 1}});
+        auto scale   = m1.add_literal(0.5f);
+        auto zp      = m1.add_literal(std::int8_t{1});
+        auto q       = add_quantize_op(m1, "quantizelinear", x, scale, zp);
+        auto dq      = add_quantize_op(m1, "dequantizelinear", q, scale, zp);
+        auto g       = m1.add_instruction(migraphx::make_op("gathernd"), dq, indices);
+        m1.add_return({g});
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(remove_qdq_keep_output_through_where)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 4}};
+
+    migraphx::module m1;
+    {
+        auto c     = m1.add_parameter("c", {migraphx::shape::bool_type, {2, 4}});
+        auto x     = m1.add_parameter("x", s);
+        auto y     = m1.add_parameter("y", s);
+        auto scale = m1.add_literal(0.5f);
+        auto zp    = m1.add_literal(std::int8_t{1});
+        auto qx    = add_quantize_op(m1, "quantizelinear", x, scale, zp);
+        auto dqx   = add_quantize_op(m1, "dequantizelinear", qx, scale, zp);
+        auto qy    = add_quantize_op(m1, "quantizelinear", y, scale, zp);
+        auto dqy   = add_quantize_op(m1, "dequantizelinear", qy, scale, zp);
+        auto w     = m1.add_instruction(migraphx::make_op("where"), c, dqx, dqy);
+        m1.add_return({w});
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(remove_qdq_keep_output_through_scatter)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 4}};
+
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto y     = m1.add_parameter("y", s);
+        auto i     = m1.add_parameter("i", {migraphx::shape::int64_type, {2, 4}});
+        auto ind   = m1.add_parameter("ind", {migraphx::shape::int64_type, {2, 1}});
+        auto scale = m1.add_literal(0.5f);
+        auto zp    = m1.add_literal(std::int8_t{1});
+        auto qx    = add_quantize_op(m1, "quantizelinear", x, scale, zp);
+        auto dqx   = add_quantize_op(m1, "dequantizelinear", qx, scale, zp);
+        auto qy    = add_quantize_op(m1, "quantizelinear", y, scale, zp);
+        auto dqy   = add_quantize_op(m1, "dequantizelinear", qy, scale, zp);
+        auto sc    = m1.add_instruction(migraphx::make_op("scatter_none"), dqx, i, dqy);
+        auto scnd  = m1.add_instruction(migraphx::make_op("scatternd_none"), dqx, ind, dqy);
+        m1.add_return({sc, scnd});
+    }
+    migraphx::module m2 = m1;
+
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
 TEST_CASE(qdq_different_scales)
 {
     migraphx::shape sh1{migraphx::shape::float_type, {100, 100}};

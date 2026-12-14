@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <numeric>
 #include <optional>
+#include <unordered_map>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -643,7 +644,7 @@ bool precedes(Iterator x, Iterator y, Iterator last)
 
 struct match_qlinear_reused
 {
-    // Quantizers kept for returned values are not reused
+    // Quantizers of returned pairs are not reused
     std::unordered_set<instruction_ref> output_values = {};
 
     auto matcher() const
@@ -657,7 +658,7 @@ struct match_qlinear_reused
         auto ins   = r.result;
         auto x_ins = r.instructions["x"];
         assert(ins != x_ins);
-        if(contains(output_values, ins->outputs().front()))
+        if(contains(output_values, ins))
             return;
 
         auto dq_inputs = ins->inputs();
@@ -786,25 +787,37 @@ bool is_any_input_int4(instruction_ref a)
     });
 }
 
-// Returned instructions, followed through data movement ops and converts
+// Returned instructions, followed through ops that pass values on unchanged, and from a
+// returned dq back to its quantizelinear
 std::unordered_set<instruction_ref> find_output_values(const module& m)
 {
-    static const std::unordered_set<std::string> data_ops = {"broadcast",
-                                                             "broadcast_with_dims",
-                                                             "contiguous",
-                                                             "convert",
-                                                             "flatten",
-                                                             "gather",
-                                                             "multibroadcast",
-                                                             "pad",
-                                                             "reshape",
-                                                             "reshape_lazy",
-                                                             "reverse",
-                                                             "slice",
-                                                             "squeeze",
-                                                             "step",
-                                                             "transpose",
-                                                             "unsqueeze"};
+    // The inputs whose values reach the output; concat passes on all of them
+    static const std::unordered_map<std::string, std::vector<std::size_t>> value_inputs = {
+        {"broadcast", {0}},
+        {"broadcast_with_dims", {0}},
+        {"contiguous", {0}},
+        {"convert", {0}},
+        {"dequantizelinear", {0}},
+        {"flatten", {0}},
+        {"gather", {0}},
+        {"gathernd", {0}},
+        {"multibroadcast", {0}},
+        {"pack_fp4", {0}},
+        {"pack_int4", {0}},
+        {"pad", {0}},
+        {"reshape", {0}},
+        {"reshape_lazy", {0}},
+        {"reverse", {0}},
+        {"scatter_none", {0, 2}},
+        {"scatternd_none", {0, 2}},
+        {"slice", {0}},
+        {"squeeze", {0}},
+        {"step", {0}},
+        {"transpose", {0}},
+        {"unpack_fp4", {0}},
+        {"unpack_int4", {0}},
+        {"unsqueeze", {0}},
+        {"where", {1, 2}}};
     std::unordered_set<instruction_ref> result;
     std::vector<instruction_ref> stack = m.get_returns();
     while(not stack.empty())
@@ -814,9 +827,17 @@ std::unordered_set<instruction_ref> find_output_values(const module& m)
         if(not result.insert(ins).second)
             continue;
         if(ins->name() == "concat")
+        {
             stack.insert(stack.end(), ins->inputs().begin(), ins->inputs().end());
-        else if(contains(data_ops, ins->name()))
-            stack.push_back(ins->inputs().front());
+            continue;
+        }
+        auto it = value_inputs.find(ins->name());
+        if(it == value_inputs.end())
+            continue;
+        std::transform(it->second.begin(),
+                       it->second.end(),
+                       std::back_inserter(stack),
+                       [&](auto i) { return ins->inputs().at(i); });
     }
     return result;
 }

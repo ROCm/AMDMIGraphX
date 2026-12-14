@@ -32,6 +32,7 @@
 #include <migraphx/module.hpp>
 #include <migraphx/pass_manager.hpp>
 #include <migraphx/ranges.hpp>
+#include <migraphx/simplify_algebra.hpp>
 #include <algorithm>
 #include <numeric>
 #include <vector>
@@ -159,6 +160,11 @@ struct find_nonstandard_literal
 
 void prepare_mlir::apply(module& m) const
 {
+    // simplify_algebra merges back-to-back clips in the main graph, but clips separated by a
+    // reshape or transpose can first become adjacent inside the fused module (e.g. in eager mode,
+    // see test_conv_clip_reshape_clip). rocmlirTriton release/rocm-rel-10.1 fails to compile the
+    // max/min chain they lower to (ROCm/rocmlirTriton#620), so merge them here as well.
+    merge_clips{}.apply(m);
     match::find_matches(m, find_reduce{}, find_leaky_relu{});
     match::find_matches(m, find_where{}, find_nonstandard_literal{});
     run_passes(m, {dead_code_elimination{}});

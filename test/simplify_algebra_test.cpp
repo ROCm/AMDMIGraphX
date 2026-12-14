@@ -33,7 +33,10 @@
 #include <basic_ops.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/normalize_ops.hpp>
+#include <migraphx/common.hpp>
 #include <test.hpp>
+#include <cmath>
+#include <limits>
 #include <pointwise.hpp>
 
 static void run_pass(migraphx::module& m)
@@ -6345,6 +6348,394 @@ TEST_CASE(simplify_concat_unsqueeze_scalar)
     run_pass(m1);
 
     EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_clip_clip_overlap)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 5}};
+    migraphx::module m1;
+    {
+        auto x  = m1.add_parameter("x", s);
+        auto c1 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {x, m1.add_literal(-2.0f), m1.add_literal(4.0f)});
+        auto c2 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {c1, m1.add_literal(-1.0f), m1.add_literal(6.0f)});
+        m1.add_return({c2});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x = m2.add_parameter("x", s);
+        auto c = migraphx::add_common_op(
+            m2, migraphx::make_op("clip"), {x, m2.add_literal(-1.0f), m2.add_literal(4.0f)});
+        m2.add_return({c});
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
+TEST_CASE(simplify_clip_clip_chain)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 5}};
+    migraphx::module m1;
+    {
+        auto x  = m1.add_parameter("x", s);
+        auto c1 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {x, m1.add_literal(-6.0f), m1.add_literal(6.0f)});
+        auto c2 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {c1, m1.add_literal(-3.0f), m1.add_literal(5.0f)});
+        auto c3 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {c2, m1.add_literal(-4.0f), m1.add_literal(3.0f)});
+        m1.add_return({c3});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x = m2.add_parameter("x", s);
+        auto c = migraphx::add_common_op(
+            m2, migraphx::make_op("clip"), {x, m2.add_literal(-3.0f), m2.add_literal(3.0f)});
+        m2.add_return({c});
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
+// Disjoint ranges: the inner range is below [2, 3], so every value becomes 2.
+TEST_CASE(simplify_clip_clip_disjoint)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 5}};
+    migraphx::module m1;
+    {
+        auto x  = m1.add_parameter("x", s);
+        auto c1 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {x, m1.add_literal(0.0f), m1.add_literal(1.0f)});
+        auto c2 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {c1, m1.add_literal(2.0f), m1.add_literal(3.0f)});
+        m1.add_return({c2});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x = m2.add_parameter("x", s);
+        auto c = migraphx::add_common_op(
+            m2, migraphx::make_op("clip"), {x, m2.add_literal(2.0f), m2.add_literal(2.0f)});
+        m2.add_return({c});
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
+// An infinite bound is a valid single value.
+TEST_CASE(simplify_clip_clip_infinite_bound)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 5}};
+    const float inf = std::numeric_limits<float>::infinity();
+    migraphx::module m1;
+    {
+        auto x  = m1.add_parameter("x", s);
+        auto c1 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {x, m1.add_literal(0.0f), m1.add_literal(inf)});
+        auto c2 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {c1, m1.add_literal(-1.0f), m1.add_literal(6.0f)});
+        m1.add_return({c2});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x = m2.add_parameter("x", s);
+        auto c = migraphx::add_common_op(
+            m2, migraphx::make_op("clip"), {x, m2.add_literal(0.0f), m2.add_literal(6.0f)});
+        m2.add_return({c});
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
+TEST_CASE(simplify_clip_clip_int8)
+{
+    migraphx::shape s{migraphx::shape::int8_type, {2, 5}};
+    migraphx::module m1;
+    {
+        auto x  = m1.add_parameter("x", s);
+        auto c1 = migraphx::add_common_op(
+            m1,
+            migraphx::make_op("clip"),
+            {x,
+             m1.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int8_type}, {-128}}),
+             m1.add_literal(
+                 migraphx::literal{migraphx::shape{migraphx::shape::int8_type}, {127}})});
+        auto c2 = migraphx::add_common_op(
+            m1,
+            migraphx::make_op("clip"),
+            {c1,
+             m1.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int8_type}, {0}}),
+             m1.add_literal(
+                 migraphx::literal{migraphx::shape{migraphx::shape::int8_type}, {100}})});
+        m1.add_return({c2});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x = m2.add_parameter("x", s);
+        auto c = migraphx::add_common_op(
+            m2,
+            migraphx::make_op("clip"),
+            {x,
+             m2.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int8_type}, {0}}),
+             m2.add_literal(
+                 migraphx::literal{migraphx::shape{migraphx::shape::int8_type}, {100}})});
+        m2.add_return({c});
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
+TEST_CASE(simplify_clip_clip_half)
+{
+    migraphx::shape s{migraphx::shape::half_type, {2, 5}};
+    migraphx::shape sh{migraphx::shape::half_type};
+    migraphx::module m1;
+    {
+        auto x  = m1.add_parameter("x", s);
+        auto c1 = migraphx::add_common_op(m1,
+                                          migraphx::make_op("clip"),
+                                          {x,
+                                           m1.add_literal(migraphx::literal{sh, {-2.5f}}),
+                                           m1.add_literal(migraphx::literal{sh, {4.0f}})});
+        auto c2 = migraphx::add_common_op(m1,
+                                          migraphx::make_op("clip"),
+                                          {c1,
+                                           m1.add_literal(migraphx::literal{sh, {-1.0f}}),
+                                           m1.add_literal(migraphx::literal{sh, {6.5f}})});
+        m1.add_return({c2});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x = m2.add_parameter("x", s);
+        auto c = migraphx::add_common_op(m2,
+                                         migraphx::make_op("clip"),
+                                         {x,
+                                          m2.add_literal(migraphx::literal{sh, {-1.0f}}),
+                                          m2.add_literal(migraphx::literal{sh, {4.0f}})});
+        m2.add_return({c});
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
+// 64-bit integer bounds are not merged: the merged bounds are computed in double.
+TEST_CASE(simplify_clip_clip_int64_unchanged)
+{
+    migraphx::shape s{migraphx::shape::int64_type, {2, 5}};
+    migraphx::shape sb{migraphx::shape::int64_type};
+    migraphx::module m1;
+    {
+        auto x  = m1.add_parameter("x", s);
+        auto c1 = migraphx::add_common_op(
+            m1,
+            migraphx::make_op("clip"),
+            {x,
+             m1.add_literal(migraphx::literal{sb, {0}}),
+             m1.add_literal(migraphx::literal{sb, {std::numeric_limits<int64_t>::max()}})});
+        auto c2 = migraphx::add_common_op(m1,
+                                          migraphx::make_op("clip"),
+                                          {c1,
+                                           m1.add_literal(migraphx::literal{sb, {-5}}),
+                                           m1.add_literal(migraphx::literal{sb, {9}})});
+        m1.add_return({c2});
+    }
+    auto m2 = m1;
+    run_pass(m1);
+    EXPECT(m1.sort() == m2.sort());
+}
+
+// Inverted bounds (lo > hi) are left alone.
+TEST_CASE(simplify_clip_clip_inverted_bounds_unchanged)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 5}};
+    migraphx::module m1;
+    {
+        auto x  = m1.add_parameter("x", s);
+        auto c1 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {x, m1.add_literal(-2.0f), m1.add_literal(4.0f)});
+        auto c2 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {c1, m1.add_literal(5.0f), m1.add_literal(1.0f)});
+        m1.add_return({c2});
+    }
+    auto m2 = m1;
+    run_pass(m1);
+    EXPECT(m1.sort() == m2.sort());
+}
+
+// Bounds given as full literals (not a broadcast scalar) are left alone, even when the values are
+// equal.
+TEST_CASE(simplify_clip_clip_full_literal_bounds_unchanged)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 5}};
+    migraphx::module m1;
+    {
+        auto x = m1.add_parameter("x", s);
+        auto c1 =
+            m1.add_instruction(migraphx::make_op("clip"),
+                               x,
+                               m1.add_literal(migraphx::literal{s, std::vector<float>(10, -2.0f)}),
+                               m1.add_literal(migraphx::literal{s, std::vector<float>(10, 4.0f)}));
+        auto c2 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {c1, m1.add_literal(-1.0f), m1.add_literal(6.0f)});
+        m1.add_return({c2});
+    }
+    auto m2 = m1;
+    run_pass(m1);
+    EXPECT(m1.sort() == m2.sort());
+}
+
+TEST_CASE(simplify_clip_clip_dynamic_unchanged)
+{
+    migraphx::shape s{migraphx::shape::float_type, {{1, 4}, {5, 5}}};
+    migraphx::module m1;
+    {
+        auto x  = m1.add_parameter("x", s);
+        auto c1 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {x, m1.add_literal(-2.0f), m1.add_literal(4.0f)});
+        auto c2 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {c1, m1.add_literal(-1.0f), m1.add_literal(6.0f)});
+        m1.add_return({c2});
+    }
+    auto m2 = m1;
+    run_pass(m1);
+    EXPECT(m1.sort() == m2.sort());
+}
+
+// The inner clip has another use: it stays for that use, and the outer clip reads x directly.
+TEST_CASE(simplify_clip_clip_inner_multiple_uses)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 5}};
+    migraphx::module m1;
+    {
+        auto x  = m1.add_parameter("x", s);
+        auto c1 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {x, m1.add_literal(-2.0f), m1.add_literal(4.0f)});
+        auto c2 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {c1, m1.add_literal(-1.0f), m1.add_literal(6.0f)});
+        m1.add_return({m1.add_instruction(migraphx::make_op("add"), c1, c2)});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x  = m2.add_parameter("x", s);
+        auto c1 = migraphx::add_common_op(
+            m2, migraphx::make_op("clip"), {x, m2.add_literal(-2.0f), m2.add_literal(4.0f)});
+        auto c2 = migraphx::add_common_op(
+            m2, migraphx::make_op("clip"), {x, m2.add_literal(-1.0f), m2.add_literal(4.0f)});
+        m2.add_return({m2.add_instruction(migraphx::make_op("add"), c1, c2)});
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
+TEST_CASE(simplify_relu_clip)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 5}};
+    migraphx::module m1;
+    {
+        auto x = m1.add_parameter("x", s);
+        auto c = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {x, m1.add_literal(-3.0f), m1.add_literal(5.0f)});
+        m1.add_return({m1.add_instruction(migraphx::make_op("relu"), c)});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x = m2.add_parameter("x", s);
+        auto c = migraphx::add_common_op(
+            m2, migraphx::make_op("clip"), {x, m2.add_literal(0.0f), m2.add_literal(5.0f)});
+        m2.add_return({c});
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
+// relu returns +0.0; the merged lower bound must be +0.0 even when the clip's bound is -0.0.
+TEST_CASE(simplify_relu_clip_negative_zero_bound)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 5}};
+    migraphx::module m1;
+    {
+        auto x = m1.add_parameter("x", s);
+        auto c = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {x, m1.add_literal(-0.0f), m1.add_literal(5.0f)});
+        m1.add_return({m1.add_instruction(migraphx::make_op("relu"), c)});
+    }
+    run_pass(m1);
+
+    auto clip =
+        std::find_if(m1.begin(), m1.end(), [](const auto& ins) { return ins.name() == "clip"; });
+    EXPECT(clip != m1.end());
+    EXPECT(
+        std::none_of(m1.begin(), m1.end(), [](const auto& ins) { return ins.name() == "relu"; }));
+    auto lo = clip->inputs()[1]->eval().at<float>();
+    EXPECT(lo == 0.0f);
+    EXPECT(not std::signbit(lo));
+}
+
+// relu packs a broadcast input, clip does not: merging would change the output shape. Run only
+// merge_clips: in simplify_algebra, find_inner_broadcast first moves the broadcast after relu.
+TEST_CASE(simplify_relu_clip_broadcast_input_unchanged)
+{
+    migraphx::module m1;
+    {
+        auto p = m1.add_parameter("p", {migraphx::shape::float_type, {1, 5}});
+        auto x = m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 5}}}), p);
+        auto c = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {x, m1.add_literal(-3.0f), m1.add_literal(5.0f)});
+        m1.add_return({m1.add_instruction(migraphx::make_op("relu"), c)});
+    }
+    auto m2 = m1;
+    migraphx::run_passes(m1, {migraphx::merge_clips{}});
+    EXPECT(m1.sort() == m2.sort());
+}
+
+// relu then clip is a max/max/min chain and is left alone.
+TEST_CASE(simplify_clip_relu_unchanged)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 5}};
+    migraphx::module m1;
+    {
+        auto x = m1.add_parameter("x", s);
+        auto r = m1.add_instruction(migraphx::make_op("relu"), x);
+        auto c = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {r, m1.add_literal(-3.0f), m1.add_literal(5.0f)});
+        m1.add_return({c});
+    }
+    auto m2 = m1;
+    run_pass(m1);
+    EXPECT(m1.sort() == m2.sort());
+}
+
+// merge_clips alone does the same merges.
+TEST_CASE(merge_clips_pass)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 5}};
+    migraphx::module m1;
+    {
+        auto x  = m1.add_parameter("x", s);
+        auto c1 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {x, m1.add_literal(-2.0f), m1.add_literal(4.0f)});
+        auto c2 = migraphx::add_common_op(
+            m1, migraphx::make_op("clip"), {c1, m1.add_literal(-1.0f), m1.add_literal(6.0f)});
+        m1.add_return({m1.add_instruction(migraphx::make_op("relu"), c2)});
+    }
+    migraphx::run_passes(m1, {migraphx::merge_clips{}});
+
+    migraphx::module m2;
+    {
+        auto x = m2.add_parameter("x", s);
+        auto c = migraphx::add_common_op(
+            m2, migraphx::make_op("clip"), {x, m2.add_literal(0.0f), m2.add_literal(4.0f)});
+        m2.add_return({c});
+    }
+    EXPECT(m1.sort() == m2.sort());
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

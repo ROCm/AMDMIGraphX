@@ -861,7 +861,8 @@ struct find_low_precision_sum_sub_square
         auto float_sum = [&](instruction_ref sum) {
             if(sum->get_shape().type() == shape::float_type)
                 return sum;
-            auto sumf = m.insert_instruction(sum, sum->get_operator(), to_float(sum->inputs().front()));
+            auto sumf =
+                m.insert_instruction(sum, sum->get_operator(), to_float(sum->inputs().front()));
             m.replace_instruction(
                 sum, make_op("convert", {{"target_type", sum->get_shape().type()}}), sumf);
             return sumf;

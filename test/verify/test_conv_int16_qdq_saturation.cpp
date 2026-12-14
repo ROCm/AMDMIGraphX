@@ -25,6 +25,7 @@
 #include "verify_program.hpp"
 #include <migraphx/program.hpp>
 #include <migraphx/generate.hpp>
+#include <migraphx/instruction.hpp>
 #include <migraphx/make_op.hpp>
 
 // An int16 quantizelinear/dequantizelinear pair after a convolution, with a scale small enough

@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -629,8 +629,8 @@ TEST_CASE(dot_multi_scale_unsupported_axis)
 
     migraphx::module m2;
     {
-        auto t1  = m2.add_parameter("t1", sh1);
-        auto t2  = m2.add_parameter("t2", sh2);
+        auto t1 = m2.add_parameter("t1", sh1);
+        auto t2 = m2.add_parameter("t2", sh2);
         // The pairs cannot become a quant_dot (scale on the reduction axis); they become clips.
         auto c1 = add_saturation_clip<std::int8_t>(
             m2, t1, migraphx::generate_literal(sh3, 0).to_vector<float>(), 0, 1);
@@ -2176,8 +2176,8 @@ TEST_CASE(qdq_computed_scale)
 
     migraphx::module m2;
     {
-        auto a   = m2.add_parameter("a", sh);
-        auto b   = m2.add_parameter("b", sh);
+        auto a = m2.add_parameter("a", sh);
+        auto b = m2.add_parameter("b", sh);
         // The scale is computed, but from constants, so the clip bounds are still known.
         auto ca  = add_saturation_clip<std::int8_t>(m2, a, {0.5f});
         auto cb  = add_saturation_clip<std::int8_t>(m2, b, {0.5f});

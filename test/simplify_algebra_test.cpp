@@ -34,6 +34,7 @@
 #include <migraphx/make_op.hpp>
 #include <migraphx/normalize_ops.hpp>
 #include <migraphx/common.hpp>
+#include <migraphx/float_equal.hpp>
 #include <test.hpp>
 #include <cmath>
 #include <limits>
@@ -6675,7 +6676,7 @@ TEST_CASE(simplify_relu_clip_negative_zero_bound)
     EXPECT(
         std::none_of(m1.begin(), m1.end(), [](const auto& ins) { return ins.name() == "relu"; }));
     auto lo = clip->inputs()[1]->eval().at<float>();
-    EXPECT(lo == 0.0f);
+    EXPECT(migraphx::float_equal(lo, 0.0f));
     EXPECT(not std::signbit(lo));
 }
 

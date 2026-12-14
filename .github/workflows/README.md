@@ -86,19 +86,16 @@ Overall, this workflow automates the process of building and testing the AMDMIGr
 ## `clean-closed-pr-caches.yaml`
 
 <p>
-This workflow has purpose to clean up any cached data related to the pull request.
+This workflow cleans up after a pull request is closed or merged: it stops the PR's workflow runs and deletes its caches.
 </p>
 
 - ## Trigger
-    The workflow is triggered by the following events:
-
-     - A pull request being closed.
+    The workflow is triggered by `pull_request_target` when a pull request is closed (including when it is merged). `pull_request_target` gives the token write access to Actions for PRs from forks too; the workflow never checks out or runs code from the pull request.
 
 - ## Jobs
-    The workflow has a single job named `cleanup`. The following steps are executed in this job:
-     - `Check out code`: step checks out the codebase from the repository.
+     - `cancel-runs`: cancels every queued or in-progress run started by the PR (`pull_request` and review events on the PR's head branch), so closing or merging a PR stops all of its workflows.
 
-     - `Cleanup`: step performs the actual cache cleanup using a series of commands.
+     - `delete-caches`: deletes the Actions caches saved for `refs/pull/<number>/merge`.
 
     For more details, please refer to the [clean-closed-pr-caches.yaml](https://github.com/ROCm/AMDMIGraphX/blob/develop/.github/workflows/clean-closed-pr-caches.yaml) file in the repository.
 

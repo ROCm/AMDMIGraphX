@@ -15,17 +15,16 @@ env:
 permissions:
   contents: read
 
-jobs:
-  cancel:
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-    steps:
-      - name: Cancel Previous Runs
-        uses: styfle/cancel-workflow-action@85880fa0301c86cca9da44039ee3bb12d3bedbfa  # 0.12.1
-        with:
-          access_token: ${{ github.token }}
+# A new push to a PR cancels the run for the PR's previous commit, and a push to
+# develop/master/release cancels the previous run on that branch (this replaces
+# the former styfle/cancel-workflow-action job, which could not cancel runs for
+# PRs from forks because their token is read-only). Runs of a PR that gets
+# closed or merged are cancelled by clean-closed-pr-caches.yaml.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: true
 
+jobs:
   check_image:
     name: Check if image exists in registry
     runs-on: ubuntu-latest

@@ -1,39 +1,83 @@
-name: Cleanup caches of closed PR
+name: Clean up closed PR
 on:
-  pull_request:
+  # pull_request_target runs in the context of the base repository, so the
+  # token can cancel runs and delete caches for PRs from forks as well. This
+  # workflow never checks out or runs code from the pull request; it only
+  # calls the GitHub API with values passed through environment variables.
+  pull_request_target:  # zizmor: ignore[dangerous-triggers]
     types:
       - closed
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  cleanup:
+  cancel-runs:
+    name: Cancel workflow runs of the closed PR
     runs-on: ubuntu-latest
     permissions:
-      contents: read
       actions: write
     steps:
-      - name: Check out code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-        
-      - name: Cleanup
-        run: |
-          gh extension install actions/gh-actions-cache --pin v1.0.1
-          
-          REPO=${{ github.repository }}
-          BRANCH="refs/pull/${{ github.event.pull_request.number }}/merge"
-
-          echo "Fetching list of cache key"
-          cacheKeysForPR=$(gh actions-cache list -R $REPO -B $BRANCH | cut -f 1 | tail -n +3)
-
-          ## Setting this to not fail the workflow while deleting cache keys. 
-          set +e
-          echo "Deleting caches..."
-          for cacheKey in $cacheKeysForPR
-          do
-              gh actions-cache delete $cacheKey -R $REPO -B $BRANCH --confirm
-          done
-          echo "Done"
+      - name: Cancel queued and in-progress runs
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          SELF_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # A run belongs to this PR when it was started by a pull_request*
+          # event for the PR's head branch in the PR's head repository. Runs
+          # from forks have an empty pull_requests list, so match on the head
+          # repository and branch; when the list is filled in, also require
+          # this PR number so other PRs from the same branch are left alone.
+          filter='.workflow_runs[]
+            | select(.id != (env.SELF_RUN_ID | tonumber))
+            | select(.event == "pull_request" or .event == "pull_request_review" or .event == "pull_request_review_comment")
+            | select(.head_repository.full_name == env.HEAD_REPO)
+            | select((.pull_requests | length) == 0 or any(.pull_requests[]; .number == (env.PR_NUMBER | tonumber)))
+            | "\(.id)\t\(.name)\t\(.status)"'
+          runs=$(
+            for status in requested waiting pending queued in_progress; do
+              gh api --paginate -X GET "repos/${REPO}/actions/runs" \
+                -f branch="${HEAD_REF}" -f status="${status}" -f per_page=100 \
+                --jq "${filter}"
+            done | sort -u
+          )
+          if [ -z "${runs}" ]; then
+            echo "No active workflow runs for PR #${PR_NUMBER}."
+            exit 0
+          fi
+          while IFS=$'\t' read -r id name status; do
+            echo "Cancelling run ${id} (${name}, ${status})"
+            # 409 means the run finished in the meantime.
+            gh api -X POST "repos/${REPO}/actions/runs/${id}/cancel" --silent \
+              || echo "::warning::Could not cancel run ${id} (${name})"
+          done <<< "${runs}"
+
+  delete-caches:
+    name: Delete caches of the closed PR
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete caches for refs/pull/<number>/merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          ref="refs/pull/${PR_NUMBER}/merge"
+          ids=$(gh api --paginate -X GET "repos/${REPO}/actions/caches" \
+            -f ref="${ref}" -f per_page=100 --jq '.actions_caches[].id')
+          if [ -z "${ids}" ]; then
+            echo "No caches for ${ref}."
+            exit 0
+          fi
+          for id in ${ids}; do
+            gh api -X DELETE "repos/${REPO}/actions/caches/${id}" --silent \
+              || echo "::warning::Could not delete cache ${id}"
+          done
+          echo "Deleted $(echo "${ids}" | wc -w) caches for ${ref}."

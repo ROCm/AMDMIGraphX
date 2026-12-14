@@ -968,4 +968,103 @@ TEST_CASE(channels_auto_allowance_saturates)
     EXPECT(m1 == m2);
 }
 
+// Scoring by copy count instead of bytes: the graph of channels_auto_weighs_copies_by_bytes
+// has two channels_last copies (x in, the flattening reshape out). Two copies are within the
+// allowance of two per parameter, so auto selects channels_last even though the reshape copies
+// twice the bytes of x.
+TEST_CASE(channels_auto_counts_copies)
+{
+    migraphx::module m1;
+    {
+        auto x = m1.add_parameter("x", {migraphx::shape::float_type, {1, 8, 16, 16}});
+        auto w = m1.add_literal(
+            migraphx::generate_literal({migraphx::shape::float_type, {16, 8, 3, 3}}));
+        auto conv = m1.add_instruction(
+            migraphx::make_op("convolution",
+                              {{"padding", {1, 1}}, {"stride", {1, 1}}, {"dilation", {1, 1}}}),
+            x,
+            w);
+        auto relu = m1.add_instruction(migraphx::make_op("relu"), conv);
+        auto reshape =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 4096}}}), relu);
+        m1.add_return({reshape});
+    }
+    run_pass(
+        m1, {.order = migraphx::layout_convolution::channels_auto, .weigh_copies_by_bytes = false});
+
+    migraphx::module m2;
+    {
+        auto x = m2.add_parameter("x", {migraphx::shape::float_type, {1, 8, 16, 16}});
+        auto w = m2.add_literal(
+            migraphx::generate_literal({migraphx::shape::float_type, {16, 8, 3, 3}}));
+        auto xlayout = add_layout_nhwc(m2, x);
+        auto wlayout = add_layout_nhwc(m2, w);
+        auto conv    = m2.add_instruction(
+            migraphx::make_op("convolution",
+                              {{"padding", {1, 1}}, {"stride", {1, 1}}, {"dilation", {1, 1}}}),
+            xlayout,
+            wlayout);
+        auto relu = m2.add_instruction(migraphx::make_op("relu"), conv);
+        auto reshape =
+            m2.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 4096}}}), relu);
+        m2.add_return({reshape});
+    }
+    EXPECT(m1 == m2);
+}
+
+// Scoring by copy count: also returning the NHWC relu adds a third channels_last copy (its
+// layout back to NCHW), which exceeds the allowance of two per parameter, so auto keeps
+// channels_first.
+TEST_CASE(channels_auto_counts_copies_over_allowance)
+{
+    migraphx::module m1;
+    {
+        auto x = m1.add_parameter("x", {migraphx::shape::float_type, {1, 8, 16, 16}});
+        auto w = m1.add_literal(
+            migraphx::generate_literal({migraphx::shape::float_type, {16, 8, 3, 3}}));
+        auto conv = m1.add_instruction(
+            migraphx::make_op("convolution",
+                              {{"padding", {1, 1}}, {"stride", {1, 1}}, {"dilation", {1, 1}}}),
+            x,
+            w);
+        auto relu = m1.add_instruction(migraphx::make_op("relu"), conv);
+        auto reshape =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 4096}}}), relu);
+        m1.add_return({reshape, relu});
+    }
+    migraphx::module m2 = m1;
+    run_pass(
+        m1, {.order = migraphx::layout_convolution::channels_auto, .weigh_copies_by_bytes = false});
+    EXPECT(m1 == m2);
+}
+
+// Scoring by copy count: every parameter adds two to the allowance, including a rank-1 one the
+// pass never lays out. With the unused bias the allowance is 4, so the three channels_last
+// copies of channels_auto_counts_copies_over_allowance now fit and auto selects channels_last.
+TEST_CASE(channels_auto_counts_every_parameter)
+{
+    migraphx::module m1;
+    {
+        auto x = m1.add_parameter("x", {migraphx::shape::float_type, {1, 8, 16, 16}});
+        m1.add_parameter("bias", {migraphx::shape::float_type, {16}});
+        auto w = m1.add_literal(
+            migraphx::generate_literal({migraphx::shape::float_type, {16, 8, 3, 3}}));
+        auto conv = m1.add_instruction(
+            migraphx::make_op("convolution",
+                              {{"padding", {1, 1}}, {"stride", {1, 1}}, {"dilation", {1, 1}}}),
+            x,
+            w);
+        auto relu = m1.add_instruction(migraphx::make_op("relu"), conv);
+        auto reshape =
+            m1.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 4096}}}), relu);
+        m1.add_return({reshape, relu});
+    }
+    run_pass(
+        m1, {.order = migraphx::layout_convolution::channels_auto, .weigh_copies_by_bytes = false});
+    auto conv = std::find_if(
+        m1.begin(), m1.end(), [](const auto& ins) { return ins.name() == "convolution"; });
+    EXPECT(conv != m1.end());
+    EXPECT(conv->inputs().front()->name() == "layout");
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

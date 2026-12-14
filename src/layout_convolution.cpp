@@ -169,17 +169,18 @@ bool is_copy(const instruction& ins)
     return true;
 }
 
-// Weigh each copy by the bytes it moves. Dynamic shapes score 0 (their byte count is only
-// an upper bound). Sums saturate so huge shapes cannot wrap around and flip the choice.
-std::size_t score(const module& m)
+// Weigh each copy by the bytes it moves, or count it as 1 when by_bytes is false. Dynamic
+// shapes score 0 (their byte count is only an upper bound). Sums saturate so huge shapes
+// cannot wrap around and flip the choice.
+std::size_t score(const module& m, bool by_bytes)
 {
     return transform_accumulate(
-        m.begin(), m.end(), std::size_t{0}, MIGRAPHX_LIFT(add_sat), [](const instruction& ins) {
+        m.begin(), m.end(), std::size_t{0}, MIGRAPHX_LIFT(add_sat), [&](const instruction& ins) {
             const auto& s = ins.get_shape();
             // Checked before is_copy: a dynamic reshape's lens() throw would abort the pass.
             if(s.dynamic() or not is_copy(ins))
                 return std::size_t{0};
-            return s.bytes();
+            return by_bytes ? s.bytes() : std::size_t{1};
         });
 }
 } // namespace
@@ -211,20 +212,21 @@ void layout_convolution::apply(module_pass_manager& mpm) const
         module m_last           = mpm.get_module();
         last.apply_layout(m_last);
         // channels_last converts each parameter to NHWC and back, so allow up to two extra
-        // copies of each parameter before preferring channels_first. Those copies are packed,
-        // so padding or broadcasting in the parameter's strides does not count.
-        auto params      = mpm.get_module().get_parameters();
-        auto param_bytes = transform_accumulate(
-            params.begin(),
-            params.end(),
-            std::size_t{0},
-            MIGRAPHX_LIFT(add_sat),
-            [](instruction_ref p) {
-                const auto& s = p->get_shape();
-                return skip_layout(s) ? std::size_t{0} : mul_sat(s.elements(), s.type_size());
-            });
-        auto allowance     = mul_sat(std::size_t{2}, param_bytes);
-        const auto& chosen = (add_sat(score(m_first), allowance) < score(m_last)) ? first : last;
+        // copies of each parameter before preferring channels_first. By bytes, those copies
+        // are packed, so padding or broadcasting in the parameter's strides does not count.
+        auto params       = mpm.get_module().get_parameters();
+        auto param_weight = [&](instruction_ref p) {
+            if(not weigh_copies_by_bytes)
+                return std::size_t{1};
+            const auto& s = p->get_shape();
+            return skip_layout(s) ? std::size_t{0} : mul_sat(s.elements(), s.type_size());
+        };
+        auto param_total = transform_accumulate(
+            params.begin(), params.end(), std::size_t{0}, MIGRAPHX_LIFT(add_sat), param_weight);
+        auto allowance     = mul_sat(std::size_t{2}, param_total);
+        auto score_first   = score(m_first, weigh_copies_by_bytes);
+        auto score_last    = score(m_last, weigh_copies_by_bytes);
+        const auto& chosen = (add_sat(score_first, allowance) < score_last) ? first : last;
         chosen.apply_layout(mpm.get_module());
     }
     else

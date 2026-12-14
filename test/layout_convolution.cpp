@@ -1061,10 +1061,27 @@ TEST_CASE(channels_auto_counts_every_parameter)
     }
     run_pass(
         m1, {.order = migraphx::layout_convolution::channels_auto, .weigh_copies_by_bytes = false});
-    auto conv = std::find_if(
-        m1.begin(), m1.end(), [](const auto& ins) { return ins.name() == "convolution"; });
-    EXPECT(conv != m1.end());
-    EXPECT(conv->inputs().front()->name() == "layout");
+
+    migraphx::module m2;
+    {
+        auto x = m2.add_parameter("x", {migraphx::shape::float_type, {1, 8, 16, 16}});
+        m2.add_parameter("bias", {migraphx::shape::float_type, {16}});
+        auto w = m2.add_literal(
+            migraphx::generate_literal({migraphx::shape::float_type, {16, 8, 3, 3}}));
+        auto xlayout = add_layout_nhwc(m2, x);
+        auto wlayout = add_layout_nhwc(m2, w);
+        auto conv    = m2.add_instruction(
+            migraphx::make_op("convolution",
+                              {{"padding", {1, 1}}, {"stride", {1, 1}}, {"dilation", {1, 1}}}),
+            xlayout,
+            wlayout);
+        auto relu = m2.add_instruction(migraphx::make_op("relu"), conv);
+        auto reshape =
+            m2.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 4096}}}), relu);
+        auto relu_nchw = add_layout_nchw(m2, relu);
+        m2.add_return({reshape, relu_nchw});
+    }
+    EXPECT(m1 == m2);
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

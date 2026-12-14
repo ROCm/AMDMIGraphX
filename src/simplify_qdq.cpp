@@ -680,6 +680,28 @@ pack_fp4_along_k(module& m, instruction_ref pos, instruction_ref x, std::size_t 
     return x;
 }
 
+// The block scale rebuilt on its e8m0 values, when it is e8m0 converted to float and then only
+// reshaped or broadcast, as the dequantizelinear builder makes it
+std::optional<instruction_ref>
+e8m0_block_scale(module& m, instruction_ref pos, instruction_ref scale)
+{
+    auto [src, ops] = get_input_ops_if(scale, [](instruction_ref ins) {
+        return contains({"broadcast",
+                         "multibroadcast",
+                         "unsqueeze",
+                         "squeeze",
+                         "reshape",
+                         "reshape_lazy",
+                         "transpose",
+                         "contiguous"},
+                        ins->name());
+    });
+    if(src->name() != "convert" or
+       src->inputs().front()->get_shape().type() != shape::fp8e8m0fnu_type)
+        return std::nullopt;
+    return insert_ops(m, pos, ops, src->inputs().front());
+}
+
 /**
  * Handles block quantization for MX types.
  * Matcher checks that dequantizelinear has no zero point and that
@@ -742,6 +764,18 @@ struct match_find_mx_quantizable_ops
         auto fp4_2 = get_fp4_operand(dq2->inputs().front(), qop_between_arg1);
         if(not fp4_1.is_fp4 or not fp4_2.is_fp4)
             return;
+
+        // The scaled gemm reads e8m0 scales, so e8m0 model scales are passed without the float
+        // copy. quant_dot needs both scales of one type, so a float scale keeps both in float.
+        // This is after the checks above, so a gemm that is left alone gets no new instructions.
+        auto e8m0_scale1 = e8m0_block_scale(m, dq1, scale1);
+        auto e8m0_scale2 = e8m0_block_scale(m, dq2, scale2);
+        if(e8m0_scale1 and e8m0_scale2)
+        {
+            scale1 = *e8m0_scale1;
+            scale2 = *e8m0_scale2;
+        }
+
         qop_args.at(0) =
             propagate_quantized_ins(m, dq1, dq1->inputs().front(), qop_between_arg0, is_fp16_model);
         qop_args.at(1) =

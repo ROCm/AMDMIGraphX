@@ -99,13 +99,12 @@ struct quantizelinear : op_builder<quantizelinear>
     {
         auto args_new =
             transform_quantize_dequantize_linear_inputs(m, name(), block_size, axis, args);
+        convert_arg_to_common_type(m, args_new);
 
         if(output_type == migraphx::shape::fp4x2_type)
         {
             return handle_fp4x2(m, args_new);
         }
-
-        convert_arg_to_common_type(m, args_new);
 
         if(output_type.has_value())
             return {m.add_instruction(make_op("quantizelinear", {{"out_type", *output_type}}),

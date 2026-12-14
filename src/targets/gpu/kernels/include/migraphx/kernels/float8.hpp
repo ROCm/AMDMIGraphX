@@ -560,4 +560,6 @@ constexpr T numeric_lowest(migraphx::fp8::f8_type unused = migraphx::fp8::f8_typ
 #pragma clang diagnostic pop
 #endif // __clang__
 
+#include <migraphx/kernels/float8_e8m0.hpp>
+
 #endif // MIGRAPHX_GUARD_KERNELS_FLOAT8_HPP

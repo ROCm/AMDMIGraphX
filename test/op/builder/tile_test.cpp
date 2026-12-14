@@ -95,6 +95,18 @@ TEST_CASE(tile_symbolic_op_builder_test)
     EXPECT(mm == make_op_module("tile", {{"repeats", {3, 1}}}, mm.get_parameters()));
 }
 
+TEST_CASE(tile_symbolic_identity_op_builder_test)
+{
+    using dd = migraphx::shape::dynamic_dimension;
+    auto n   = migraphx::sym::var("n", {1, 4});
+
+    migraphx::module mm;
+    auto x = mm.add_parameter(
+        "x", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{migraphx::sym::lit(2)}}});
+    auto result = migraphx::op::builder::add("tile", mm, {x}, {{"repeats", {1, 1}}}).at(0);
+    EXPECT(result == x);
+}
+
 TEST_CASE(tile_symbolic_verify_op_builder_test)
 {
     using dd = migraphx::shape::dynamic_dimension;

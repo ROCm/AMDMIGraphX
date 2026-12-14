@@ -826,9 +826,10 @@ struct find_low_precision_sum_sub_square
         auto sum = [](const std::string& name) {
             return match::skip(match::name("convert"))(match::name("reduce_sum").bind(name));
         };
-        auto square = match::any_of(
-            match::name("mul")(match::same_inputs(), match::arg(0)(sum("sum_b"))),
-            match::name("pow")(match::arg(0)(sum("sum_b")), match::arg(1)(match::has_value(2.0f))));
+        auto sum_b  = match::arg(0)(sum("sum_b"));
+        auto two    = match::arg(1)(match::has_value(2.0f));
+        auto square = match::any_of(match::name("mul")(match::same_inputs(), sum_b),
+                                    match::name("pow")(sum_b, two));
         return match::name("sub")(match::arg(0)(sum("sum_a")), match::arg(1)(square));
     }
 

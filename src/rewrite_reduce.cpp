@@ -40,7 +40,9 @@
 #include <migraphx/shape_transform_descriptor.hpp>
 #include <migraphx/unfold.hpp>
 #include <migraphx/dead_code_elimination.hpp>
+#include <functional>
 #include <numeric>
+#include <unordered_map>
 #include <unordered_set>
 
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_DISABLE_FP32_SOFTMAX);
@@ -695,46 +697,21 @@ struct find_reduce_mean_variance
                 return;
         }
 
-        // mean(x^2) can overflow and mean(x^2) - mean(x)^2 loses precision in a low precision
-        // type, so compute the mean and the variance in float
-        bool upcast =
-            not contains({shape::float_type, shape::double_type}, ins->get_shape().type());
-        auto to_float = [&](instruction_ref i) {
-            if(not upcast)
-                return i;
-            return m.insert_instruction(
-                mean, make_op("convert", {{"target_type", shape::float_type}}), i);
-        };
-        auto mean_op = mean->get_operator();
-        auto xf      = to_float(x_ins);
-        auto meanf   = mean;
-        if(upcast)
-        {
-            auto mean_inputf = mean_input == x_ins ? xf : to_float(mean_input);
-            meanf            = m.insert_instruction(mean, mean_op, mean_inputf);
-            m.replace_instruction(
-                mean, make_op("convert", {{"target_type", mean->get_shape().type()}}), meanf);
-        }
-        auto x2 = m.insert_instruction(ins, make_op("mul"), xf, xf);
+        auto x2 = m.insert_instruction(ins, make_op("mul"), x_ins, x_ins);
         if(not direct)
         {
             const auto& rlens = reduce_input->get_shape().lens();
             if(x2->get_shape().lens() != rlens)
                 x2 = m.insert_instruction(ins, make_op("reshape", {{"dims", rlens}}), x2);
         }
-        auto mean_x2  = m.insert_instruction(ins, mean_op, x2);
-        auto mean_x_2 = m.insert_instruction(ins, make_op("mul"), meanf, meanf);
+        auto mean_x2  = m.insert_instruction(ins, mean->get_operator(), x2);
+        auto mean_x_2 = m.insert_instruction(ins, make_op("mul"), mean, mean);
         auto variance = m.insert_instruction(ins, make_op("sub"), mean_x2, mean_x_2);
         // mean(x^2) - mean(x)^2 is a single-pass variance formula, so it can round
         // slightly negative from cancellation even though the true variance can't be
         // negative; clamp before any downstream rsqrt(variance + eps) sees it.
         auto zero             = m.add_literal(literal{shape{variance->get_shape().type()}, {0}});
         auto variance_clamped = insert_common_op(m, ins, make_op("max"), {variance, zero});
-        if(upcast)
-            variance_clamped =
-                m.insert_instruction(ins,
-                                     make_op("convert", {{"target_type", ins->get_shape().type()}}),
-                                     variance_clamped);
         m.replace_instruction(ins, variance_clamped);
     }
 };
@@ -838,6 +815,65 @@ struct find_reduce_mean
     }
 };
 
+// In a low precision type, a = x*x/n and sum(a) can overflow and sum(a) - sum(b)^2 loses
+// precision when the two terms are close, so calculate them in float:
+// convert(sum(float(a)) - sum(float(b))^2). The pointwise instructions that only calculate a or b
+// are done in float, and sum(b) is replaced with convert(sum(float(b))).
+struct find_low_precision_sum_sub_square
+{
+    auto matcher() const
+    {
+        auto sum = [](const std::string& name) {
+            return match::skip(match::name("convert"))(match::name("reduce_sum").bind(name));
+        };
+        auto square = match::any_of(
+            match::name("mul")(match::same_inputs(), match::arg(0)(sum("sum_b"))),
+            match::name("pow")(match::arg(0)(sum("sum_b")), match::arg(1)(match::has_value(2.0f))));
+        return match::name("sub")(match::arg(0)(sum("sum_a")), match::arg(1)(square));
+    }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto ins  = r.result;
+        auto type = ins->get_shape().type();
+        if(contains({shape::float_type, shape::double_type}, type) or shape::is_integral(type))
+            return;
+        // Each float instruction is inserted after the instruction that it replaces
+        std::unordered_map<instruction_ref, instruction_ref> floats;
+        std::function<instruction_ref(instruction_ref)> to_float = [&](instruction_ref i) {
+            if(i->get_shape().type() == shape::float_type)
+                return i;
+            if(contains(floats, i))
+                return floats.at(i);
+            if(i->name() != "convert" and i->outputs().size() == 1 and
+               i->get_operator().attributes().get("pointwise", false))
+            {
+                std::vector<instruction_ref> inputs;
+                std::transform(
+                    i->inputs().begin(), i->inputs().end(), std::back_inserter(inputs), to_float);
+                auto f = m.insert_instruction(std::next(i), i->get_operator(), inputs);
+                if(f->get_shape().type() == shape::float_type)
+                    return floats[i] = f;
+            }
+            return floats[i] = m.insert_instruction(
+                       std::next(i), make_op("convert", {{"target_type", shape::float_type}}), i);
+        };
+        auto float_sum = [&](instruction_ref sum) {
+            if(sum->get_shape().type() == shape::float_type)
+                return sum;
+            auto sumf = m.insert_instruction(sum, sum->get_operator(), to_float(sum->inputs().front()));
+            m.replace_instruction(
+                sum, make_op("convert", {{"target_type", sum->get_shape().type()}}), sumf);
+            return sumf;
+        };
+        auto sum_a    = float_sum(r.instructions["sum_a"]);
+        auto sum_b    = float_sum(r.instructions["sum_b"]);
+        auto sum_b2   = m.insert_instruction(ins, make_op("mul"), sum_b, sum_b);
+        auto variance = m.insert_instruction(ins, make_op("sub"), sum_a, sum_b2);
+        m.replace_instruction(ins, make_op("convert", {{"target_type", type}}), variance);
+    }
+};
+
 } // namespace
 
 void rewrite_reduce::apply(module& m) const
@@ -862,6 +898,7 @@ void rewrite_reduce::apply(module& m) const
 
     match::find_matches(m, find_low_precision_reduce{});
     match::find_matches(m, find_reduce_mean{});
+    match::find_matches(m, find_low_precision_sum_sub_square{});
     migraphx::run_passes(m, {simplify_reshapes{}});
 }
 

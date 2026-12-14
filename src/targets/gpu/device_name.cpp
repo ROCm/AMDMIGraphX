@@ -28,6 +28,7 @@
 #include <migraphx/gpu/rocblas.hpp>
 #include <migraphx/errors.hpp>
 #include <migraphx/rank.hpp>
+#include <migraphx/ranges.hpp>
 #include <migraphx/stringutils.hpp>
 #include <hip/hip_runtime_api.h>
 
@@ -137,6 +138,22 @@ bool gfx_has_mx_intrinsics() { return gfx_has_mx_intrinsics_impl(get_gfx_name(ge
 bool gfx_has_mx_intrinsics(const context& ctx)
 {
     return gfx_has_mx_intrinsics_impl(get_gfx_name(ctx.get_current_device().get_device_name()));
+}
+
+// The devices rocMLIR multiplies floats with matrix instructions on: those with MFMA, and
+// gfx1250, whose WMMA has a float variant
+bool gfx_has_fp32_mma(const context& ctx)
+{
+    const auto gfx_name = get_gfx_name(ctx.get_current_device().get_device_name());
+    return contains({"gfx908", "gfx90a", "gfx942", "gfx950"}, gfx_name) or
+           starts_with(gfx_name, "gfx125");
+}
+
+// The WMMA of gfx11 and gfx12 multiplies halves
+bool gfx_has_fp16_mma(const context& ctx)
+{
+    const auto generation = get_gfx_generation(ctx.get_current_device().get_device_name());
+    return gfx_has_fp32_mma(ctx) or generation == 11 or generation == 12;
 }
 
 #if MIGRAPHX_USE_HIPBLASLT

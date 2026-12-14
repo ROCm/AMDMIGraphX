@@ -35,7 +35,6 @@
 #include <migraphx/value.hpp>
 #include <migraphx/dead_code_elimination.hpp>
 #include <migraphx/pass_manager.hpp>
-#include <migraphx/stringutils.hpp>
 #include <numeric>
 #include <test.hpp>
 
@@ -371,14 +370,7 @@ TEST_CASE(direct_conv_channel_split_partials)
                            config(4, 16, 2, 2, 4, 4, 1, 8)));
 }
 
-// The lanes read the input from global memory instead of a shared-memory halo, which only
-// gfx12 devices support
-static bool supports_direct_input()
-{
-    migraphx::gpu::context ctx;
-    return migraphx::starts_with(ctx.get_current_device().get_gfx_name(), "gfx12");
-}
-
+// The lanes read the input from global memory instead of a shared-memory halo
 static migraphx::value direct_input(migraphx::value solution)
 {
     solution["direct_input"] = true;
@@ -388,8 +380,6 @@ static migraphx::value direct_input(migraphx::value solution)
 // Padding on every side, a partial tile, two batches and three stages of weights
 TEST_CASE(direct_conv_direct_input)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {2, 6, 9, 10}};
     migraphx::shape w_shape{migraphx::shape::float_type, {8, 6, 3, 3}};
     EXPECT(verify_solution("direct_conv_direct_input",
@@ -401,8 +391,6 @@ TEST_CASE(direct_conv_direct_input)
 
 TEST_CASE(direct_conv_direct_input_channels_last)
 {
-    if(not supports_direct_input())
-        return;
     auto x_shape = channels_last(migraphx::shape::float_type, {2, 8, 9, 10});
     auto w_shape = channels_last(migraphx::shape::float_type, {16, 8, 3, 3});
     EXPECT(verify_solution("direct_conv_direct_input_channels_last",
@@ -415,8 +403,6 @@ TEST_CASE(direct_conv_direct_input_channels_last)
 // Channels-last half channel pairs are adjacent, so a pair is one load
 TEST_CASE(direct_conv_direct_input_channels_last_half)
 {
-    if(not supports_direct_input())
-        return;
     auto x_shape = channels_last(migraphx::shape::half_type, {1, 16, 11, 12});
     auto w_shape = channels_last(migraphx::shape::half_type, {12, 16, 3, 3});
     EXPECT(verify_solution("direct_conv_direct_input_channels_last_half",
@@ -430,8 +416,6 @@ TEST_CASE(direct_conv_direct_input_channels_last_half)
 // padding 2
 TEST_CASE(direct_conv_direct_input_half)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::half_type, {1, 12, 13, 17}};
     migraphx::shape w_shape{migraphx::shape::half_type, {3, 12, 5, 5}};
     EXPECT(verify_solution("direct_conv_direct_input_half",
@@ -444,8 +428,6 @@ TEST_CASE(direct_conv_direct_input_half)
 // Four lane copies over one stage and over two stages of a 3x3 stride-2 filter
 TEST_CASE(direct_conv_direct_input_channel_split)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {2, 16, 18, 20}};
     migraphx::shape w_shape{migraphx::shape::float_type, {8, 16, 3, 3}};
     EXPECT(verify_solution("direct_conv_direct_input_channel_split",
@@ -463,8 +445,6 @@ TEST_CASE(direct_conv_direct_input_channel_split)
 // Odd input sizes with a 4x4 stride-2 filter
 TEST_CASE(direct_conv_direct_input_stride)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {1, 3, 17, 19}};
     migraphx::shape w_shape{migraphx::shape::float_type, {8, 3, 4, 4}};
     EXPECT(verify_solution("direct_conv_direct_input_stride",
@@ -476,8 +456,6 @@ TEST_CASE(direct_conv_direct_input_stride)
 
 TEST_CASE(direct_conv_direct_input_dilation)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {1, 4, 12, 12}};
     migraphx::shape w_shape{migraphx::shape::float_type, {4, 4, 3, 3}};
     EXPECT(verify_solution("direct_conv_direct_input_dilation",
@@ -490,8 +468,6 @@ TEST_CASE(direct_conv_direct_input_dilation)
 // Padding only at the end of the rows and the start of the columns
 TEST_CASE(direct_conv_direct_input_asymmetric_padding)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {1, 2, 10, 11}};
     migraphx::shape w_shape{migraphx::shape::float_type, {2, 2, 3, 2}};
     EXPECT(verify_solution("direct_conv_direct_input_asymmetric_padding",
@@ -504,8 +480,6 @@ TEST_CASE(direct_conv_direct_input_asymmetric_padding)
 // Without padding the lanes of a partial tile read past the input unchecked
 TEST_CASE(direct_conv_direct_input_no_padding)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {2, 4, 11, 13}};
     migraphx::shape w_shape{migraphx::shape::float_type, {10, 4, 3, 3}};
     EXPECT(verify_solution("direct_conv_direct_input_no_padding",
@@ -518,8 +492,6 @@ TEST_CASE(direct_conv_direct_input_no_padding)
 // Three spatial dims: the window's columns cover the two dims after the rows
 TEST_CASE(direct_conv_direct_input_3d)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {1, 4, 5, 9, 10}};
     migraphx::shape w_shape{migraphx::shape::float_type, {4, 4, 3, 3, 3}};
     EXPECT(verify_solution("direct_conv_direct_input_3d",
@@ -539,8 +511,6 @@ static migraphx::value scalar_weights(migraphx::value solution)
 // One lane copy uses no shared memory at all; each 3x3 filter loads as 8 taps and 1
 TEST_CASE(direct_conv_scalar_weights)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {2, 6, 9, 10}};
     migraphx::shape w_shape{migraphx::shape::float_type, {8, 6, 3, 3}};
     EXPECT(verify_solution("direct_conv_scalar_weights",
@@ -553,8 +523,6 @@ TEST_CASE(direct_conv_scalar_weights)
 // Four lane copies split the channels of a 3x3 stride-2 filter
 TEST_CASE(direct_conv_scalar_weights_channel_split)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {2, 16, 18, 20}};
     migraphx::shape w_shape{migraphx::shape::float_type, {8, 16, 3, 3}};
     EXPECT(verify_solution("direct_conv_scalar_weights_channel_split",
@@ -567,8 +535,6 @@ TEST_CASE(direct_conv_scalar_weights_channel_split)
 // The 25 taps of a 5x5 filter load as 16, 8 and 1 for three output channels per lane
 TEST_CASE(direct_conv_scalar_weights_5x5)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {1, 12, 13, 17}};
     migraphx::shape w_shape{migraphx::shape::float_type, {3, 12, 5, 5}};
     EXPECT(verify_solution("direct_conv_scalar_weights_5x5",
@@ -581,8 +547,6 @@ TEST_CASE(direct_conv_scalar_weights_5x5)
 // Eight output channels per lane, wider than a staged float channel vector
 TEST_CASE(direct_conv_scalar_weights_eight_outputs)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {1, 8, 12, 12}};
     migraphx::shape w_shape{migraphx::shape::float_type, {16, 8, 3, 3}};
     EXPECT(verify_solution("direct_conv_scalar_weights_eight_outputs",
@@ -595,8 +559,6 @@ TEST_CASE(direct_conv_scalar_weights_eight_outputs)
 // Channels-last weights do not keep a filter's taps together, so they load one at a time
 TEST_CASE(direct_conv_scalar_weights_channels_last)
 {
-    if(not supports_direct_input())
-        return;
     auto x_shape = channels_last(migraphx::shape::float_type, {2, 8, 9, 10});
     auto w_shape = channels_last(migraphx::shape::float_type, {16, 8, 3, 3});
     EXPECT(verify_solution("direct_conv_scalar_weights_channels_last",
@@ -608,8 +570,6 @@ TEST_CASE(direct_conv_scalar_weights_channels_last)
 
 TEST_CASE(direct_conv_scalar_weights_3d)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {1, 4, 5, 9, 10}};
     migraphx::shape w_shape{migraphx::shape::float_type, {4, 4, 3, 3, 3}};
     EXPECT(verify_solution("direct_conv_scalar_weights_3d",
@@ -630,8 +590,6 @@ static migraphx::shape channel_runs(migraphx::shape::type_t t, const std::vector
 // Each tap loads the 16 output channels of a lane as one run
 TEST_CASE(direct_conv_scalar_weights_channel_runs)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {2, 8, 9, 10}};
     auto w_shape = channel_runs(migraphx::shape::float_type, {32, 8, 3, 3});
     EXPECT(verify_solution("direct_conv_scalar_weights_channel_runs",
@@ -644,8 +602,6 @@ TEST_CASE(direct_conv_scalar_weights_channel_runs)
 // Runs of 8 output channels with four lane copies and a stride
 TEST_CASE(direct_conv_scalar_weights_channel_runs_split)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {2, 16, 18, 20}};
     auto w_shape = channel_runs(migraphx::shape::float_type, {16, 16, 3, 3});
     EXPECT(verify_solution("direct_conv_scalar_weights_channel_runs_split",
@@ -665,8 +621,6 @@ TEST_CASE(direct_conv_channel_runs_staged)
                            w_shape,
                            {{1, 1, 1, 1}},
                            config(4, 8, 2, 2, 8, 4, 2)));
-    if(not supports_direct_input())
-        return;
     EXPECT(verify_solution("direct_conv_channel_runs_staged",
                            x_shape,
                            w_shape,
@@ -695,8 +649,6 @@ TEST_CASE(direct_conv_k_fastest)
 
 TEST_CASE(direct_conv_k_fastest_scalar_weights)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {2, 6, 9, 10}};
     migraphx::shape w_shape{migraphx::shape::float_type, {12, 6, 3, 3}};
     EXPECT(verify_solution("direct_conv_k_fastest_scalar_weights",
@@ -717,8 +669,6 @@ static migraphx::value raster(migraphx::value solution)
 // last run holds one row, and two batches follow each other
 TEST_CASE(direct_conv_raster)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {2, 6, 9, 10}};
     migraphx::shape w_shape{migraphx::shape::float_type, {8, 6, 3, 3}};
     EXPECT(verify_solution("direct_conv_raster",
@@ -732,8 +682,6 @@ TEST_CASE(direct_conv_raster)
 // the output read past the input unchecked
 TEST_CASE(direct_conv_raster_stride_no_padding)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {1, 4, 37, 45}};
     migraphx::shape w_shape{migraphx::shape::float_type, {8, 4, 3, 3}};
     EXPECT(verify_solution("direct_conv_raster_stride_no_padding",
@@ -746,8 +694,6 @@ TEST_CASE(direct_conv_raster_stride_no_padding)
 // Staged weights with lanes in row order
 TEST_CASE(direct_conv_raster_staged_weights)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::half_type, {1, 4, 13, 17}};
     migraphx::shape w_shape{migraphx::shape::half_type, {8, 4, 3, 3}};
     EXPECT(verify_solution("direct_conv_raster_staged_weights",
@@ -760,8 +706,6 @@ TEST_CASE(direct_conv_raster_staged_weights)
 // The row runs cover the two dims after the rows
 TEST_CASE(direct_conv_raster_3d)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {1, 4, 5, 9, 10}};
     migraphx::shape w_shape{migraphx::shape::float_type, {4, 4, 3, 3, 3}};
     EXPECT(verify_solution("direct_conv_raster_3d",
@@ -781,8 +725,6 @@ static migraphx::value split_store(migraphx::value solution)
 // Four copies share the eight accumulators of a lane
 TEST_CASE(direct_conv_split_store)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {2, 16, 18, 20}};
     migraphx::shape w_shape{migraphx::shape::float_type, {8, 16, 3, 3}};
     EXPECT(verify_solution("direct_conv_split_store",
@@ -795,8 +737,6 @@ TEST_CASE(direct_conv_split_store)
 // Eight copies of three accumulators leave copies without a share, in row order
 TEST_CASE(direct_conv_split_store_raster)
 {
-    if(not supports_direct_input())
-        return;
     migraphx::shape x_shape{migraphx::shape::float_type, {1, 16, 13, 17}};
     migraphx::shape w_shape{migraphx::shape::float_type, {3, 16, 5, 5}};
     EXPECT(verify_solution("direct_conv_split_store_raster",

@@ -30,10 +30,17 @@
 
 namespace migraphx {
 
-// gfx12 buffer-resource word 3 (from composable_kernel): makes raw buffer loads
+// Buffer-resource word 3 (from composable_kernel): makes raw buffer loads
 // return 0 for out-of-range byte offsets, so bounds/halo checks collapse to an
-// offset select against a sentinel instead of a per-load branch.
+// offset select against a sentinel instead of a per-load branch. gfx9 and gfx10
+// each lay the word out differently from gfx11 and gfx12.
+#if defined(__GFX9__)
+constexpr uint32_t oob_buffer_rsrc_word3 = 0x00020000;
+#elif defined(__GFX10__)
+constexpr uint32_t oob_buffer_rsrc_word3 = 0x31014000;
+#else
 constexpr uint32_t oob_buffer_rsrc_word3 = 0x31004000;
+#endif
 
 // Build an out-of-bounds-tolerant buffer descriptor for a read-only pointer (the
 // resource is only ever loaded from; the const_cast is required by the builtin's

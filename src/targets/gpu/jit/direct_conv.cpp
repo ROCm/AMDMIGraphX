@@ -150,14 +150,9 @@ struct direct_conv_problem
     // Begin padding per spatial dim followed by end padding
     std::vector<std::size_t> padding;
     std::size_t max_lds_bytes = 0;
-    // Whether the device zero-fills out-of-range buffer loads in the format the kernel
-    // builds, which the direct input reads rely on for the padding
-    bool buffer_loads = false;
 
-    static direct_conv_problem from_value(const std::vector<shape>& inputs,
-                                          const value& v,
-                                          std::size_t max_lds_bytes,
-                                          bool buffer_loads)
+    static direct_conv_problem
+    from_value(const std::vector<shape>& inputs, const value& v, std::size_t max_lds_bytes)
     {
         auto num_spatial = inputs.front().ndim() - 2;
         auto stride      = v.at("stride").to_vector<std::size_t>();
@@ -177,18 +172,14 @@ struct direct_conv_problem
                 std::move(stride),
                 std::move(dilation),
                 std::move(padding),
-                max_lds_bytes,
-                buffer_loads};
+                max_lds_bytes};
     }
 
     static direct_conv_problem
     from_value(const context& ctx, const std::vector<shape>& inputs, const value& v)
     {
         const auto& device = ctx.get_current_device();
-        return from_value(inputs,
-                          v,
-                          device.get_max_shared_memory_per_block(),
-                          starts_with(device.get_gfx_name(), "gfx12"));
+        return from_value(inputs, v, device.get_max_shared_memory_per_block());
     }
 
     // Tuning cache key: stride, dilation and padding change the halo and indexing
@@ -299,8 +290,7 @@ struct direct_conv_problem
     // column dim, and its padding offsets need the input to fit in 2^30 bytes
     bool supports_direct_input() const
     {
-        return buffer_loads and num_spatial > 1 and
-               inputs.front().bytes() <= (std::size_t{1} << 30);
+        return num_spatial > 1 and inputs.front().bytes() <= (std::size_t{1} << 30);
     }
 
     // Whether a block's lanes can run in row order across the output: they read the input

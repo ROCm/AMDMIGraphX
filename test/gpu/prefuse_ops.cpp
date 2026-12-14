@@ -362,8 +362,8 @@ static migraphx::shape nhwc(migraphx::shape::type_t t, const std::vector<std::si
 // instructions and fp16 has WMMA
 static migraphx::gpu::device_description gfx1201() { return {.arch = "gfx1201", .num_cu = 32}; }
 
-// 16 wave32 workgroup processors, which are 32 compute units, with the matrix instructions of
-// gfx1201 but no buffer loads in the format the kernel builds
+// 16 wave32 workgroup processors, which are 32 compute units, with the matrix instructions
+// of gfx1201
 static migraphx::gpu::device_description gfx1151() { return {.arch = "gfx1151", .num_cu = 16}; }
 
 // 304 compute units with MFMA for fp32 and fp16
@@ -979,8 +979,8 @@ TEST_CASE(direct_conv_heuristic_mfma_default_lowering)
                                     {{"padding", {2, 2}}, {"stride", {2, 2}}}));
 }
 
-// gfx11 follows the rules of gfx12 for the convolutions the kernel stages, and leaves the
-// ones gfx12 only takes by reading the input from global memory
+// A device with matrix instructions for halves only takes the convolutions the kernel
+// stages, and the channels-first ones it wins by reading the input from global memory
 TEST_CASE(direct_conv_heuristic_gfx11)
 {
     auto f32 = migraphx::shape::float_type;
@@ -992,14 +992,19 @@ TEST_CASE(direct_conv_heuristic_gfx11)
                                 nhwc(f32, {1, 24, 180, 180}),
                                 nhwc(f32, {8, 24, 4, 4}),
                                 {{"padding", {1, 1}}, {"stride", {2, 2}}}));
-    EXPECT(not offloads_direct_conv(
+    EXPECT(offloads_direct_conv(
         gfx1151(), {f32, {1, 64, 64, 64}}, {f32, {64, 64, 3, 3}}, {{"padding", {1, 1}}}));
-    EXPECT(not offloads_direct_conv(
+    EXPECT(offloads_direct_conv(
         gfx1151(), {f32, {1, 48, 92, 92}}, {f32, {12, 48, 3, 3}}, {{"padding", {1, 1}}}));
-    EXPECT(not offloads_direct_conv(gfx1151(),
-                                    {f32, {1, 48, 180, 180}},
-                                    {f32, {3, 48, 5, 5}},
-                                    {{"padding", {2, 2}}, {"stride", {2, 2}}}));
+    EXPECT(offloads_direct_conv(gfx1151(),
+                                {f32, {1, 48, 180, 180}},
+                                {f32, {3, 48, 5, 5}},
+                                {{"padding", {2, 2}}, {"stride", {2, 2}}}));
+    // Channels-last and 3 input channels are not read from global memory
+    EXPECT(not offloads_direct_conv(
+        gfx1151(), nhwc(f32, {1, 48, 92, 92}), nhwc(f32, {12, 48, 3, 3}), {{"padding", {1, 1}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1151(), {f32, {1, 3, 92, 92}}, {f32, {16, 3, 3, 3}}, {{"padding", {1, 1}}}));
     auto f16 = migraphx::shape::half_type;
     EXPECT(offloads_direct_conv(
         gfx1151(), {f16, {1, 48, 92, 92}}, {f16, {3, 48, 5, 5}}, {{"padding", {2, 2}}}));
@@ -1080,6 +1085,100 @@ TEST_CASE(direct_conv_heuristic_mfma_lane_copies)
         gfx942(), {f16, {1, 47, 280, 280}}, {f16, {3, 47, 5, 5}}, {{"padding", {2, 2}}}));
     EXPECT(not offloads_direct_conv(
         gfx942(), {f16, {1, 12, 280, 280}}, {f16, {3, 12, 5, 5}}, {{"padding", {2, 2}}}));
+}
+
+// Every device with matrix instructions for floats, MFMA or WMMA, follows the same rules at
+// the same positions per compute unit: it takes a channels-first fp32 3x3 filter over 8 lane
+// copies from 64 positions, and leaves 12 output channels, which a device without them
+// takes
+TEST_CASE(direct_conv_heuristic_fp32_mma_devices)
+{
+    // 152 wave32 workgroup processors, which are 304 compute units, with WMMA for floats
+    migraphx::gpu::device_description gfx1250{.arch = "gfx1250", .num_cu = 152};
+    auto f32 = migraphx::shape::float_type;
+    migraphx::shape x3{f32, {1, 48, 140, 140}};
+    migraphx::shape w3{f32, {3, 48, 3, 3}};
+    auto x12 = nhwc(f32, {1, 48, 640, 640});
+    auto w12 = nhwc(f32, {12, 48, 3, 3});
+    EXPECT(offloads_direct_conv(gfx942(), x3, w3, {{"padding", {1, 1}}}));
+    EXPECT(offloads_direct_conv({.arch = "gfx950", .num_cu = 304}, x3, w3, {{"padding", {1, 1}}}));
+    EXPECT(offloads_direct_conv({.arch = "gfx90a", .num_cu = 304}, x3, w3, {{"padding", {1, 1}}}));
+    EXPECT(offloads_direct_conv({.arch = "gfx908", .num_cu = 304}, x3, w3, {{"padding", {1, 1}}}));
+    EXPECT(offloads_direct_conv(gfx1250, x3, w3, {{"padding", {1, 1}}}));
+
+    EXPECT(not offloads_direct_conv(gfx942(), x12, w12, {{"padding", {1, 1}}}));
+    EXPECT(not offloads_direct_conv(
+        {.arch = "gfx950", .num_cu = 304}, x12, w12, {{"padding", {1, 1}}}));
+    EXPECT(not offloads_direct_conv(
+        {.arch = "gfx90a", .num_cu = 304}, x12, w12, {{"padding", {1, 1}}}));
+    EXPECT(not offloads_direct_conv(
+        {.arch = "gfx908", .num_cu = 304}, x12, w12, {{"padding", {1, 1}}}));
+    EXPECT(not offloads_direct_conv(gfx1250, x12, w12, {{"padding", {1, 1}}}));
+    EXPECT(offloads_direct_conv(gfx1151(), x12, w12, {{"padding", {1, 1}}}));
+
+    // The rules for the convolutions read from global memory are for devices without matrix
+    // instructions for the type
+    migraphx::shape xd{f32, {1, 64, 128, 128}};
+    migraphx::shape wd{f32, {64, 64, 3, 3}};
+    EXPECT(not offloads_direct_conv(gfx942(), xd, wd, {{"padding", {1, 1}}}));
+    EXPECT(not offloads_direct_conv(gfx1250, xd, wd, {{"padding", {1, 1}}}));
+    EXPECT(offloads_direct_conv(gfx1151(), xd, wd, {{"padding", {1, 1}}}));
+}
+
+// Every device with matrix instructions for halves only follows the same rules, for the
+// convolutions the kernel stages and for the ones it reads from global memory
+TEST_CASE(direct_conv_heuristic_fp16_mma_devices)
+{
+    // 48 wave32 workgroup processors, which are 96 compute units
+    migraphx::gpu::device_description gfx1100{.arch = "gfx1100", .num_cu = 48};
+    auto f32 = migraphx::shape::float_type;
+    EXPECT(offloads_direct_conv(
+        gfx1100, nhwc(f32, {1, 48, 160, 160}), nhwc(f32, {3, 48, 5, 5}), {{"padding", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1100, nhwc(f32, {1, 48, 64, 64}), nhwc(f32, {3, 48, 5, 5}), {{"padding", {2, 2}}}));
+    auto f16 = migraphx::shape::half_type;
+    EXPECT(offloads_direct_conv(
+        gfx1100, {f16, {1, 48, 160, 160}}, {f16, {8, 48, 5, 5}}, {{"padding", {2, 2}}}));
+    EXPECT(not offloads_direct_conv(
+        gfx1100, {f16, {1, 48, 160, 160}}, {f16, {12, 48, 3, 3}}, {{"padding", {1, 1}}}));
+
+    migraphx::shape xd{f32, {1, 64, 128, 128}};
+    migraphx::shape wd{f32, {64, 64, 3, 3}};
+    EXPECT(offloads_direct_conv(gfx1201(), xd, wd, {{"padding", {1, 1}}}));
+    EXPECT(offloads_direct_conv(gfx1100, xd, wd, {{"padding", {1, 1}}}));
+    EXPECT(offloads_direct_conv(gfx1151(), xd, wd, {{"padding", {1, 1}}}));
+}
+
+// A device without matrix instructions only runs the kernel when it is forced on
+TEST_CASE(direct_conv_no_matrix_instructions)
+{
+    migraphx::gpu::device_description gfx1030{.arch = "gfx1030", .num_cu = 40};
+    auto xs               = nhwc(migraphx::shape::float_type, {1, 48, 256, 256});
+    auto ws               = nhwc(migraphx::shape::float_type, {3, 48, 5, 5});
+    migraphx::value attrs = {{"padding", {2, 2, 2, 2}}, {"stride", {1, 1}}, {"dilation", {1, 1}}};
+    EXPECT(offloads_direct_conv(gfx1201(), xs, ws, attrs));
+    EXPECT(not offloads_direct_conv(gfx1030, xs, ws, attrs));
+
+    migraphx::gpu::context ctx{gfx1030};
+    migraphx::module m1;
+    {
+        auto x    = m1.add_parameter("x", xs);
+        auto w    = m1.add_parameter("w", ws);
+        auto conv = m1.add_instruction(migraphx::make_op("convolution", attrs), x, w);
+        m1.add_return({conv});
+    }
+    migraphx::run_passes(m1,
+                         {migraphx::gpu::prefuse_ops{.ctx = &ctx, .enable_direct_conv = true},
+                          migraphx::dead_code_elimination{}});
+
+    migraphx::module m2;
+    {
+        auto x    = m2.add_parameter("x", xs);
+        auto w    = m2.add_parameter("w", ws);
+        auto conv = m2.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w);
+        m2.add_return({conv});
+    }
+    EXPECT(m1 == m2);
 }
 
 // The output positions a convolution needs grow with the compute units it has to fill

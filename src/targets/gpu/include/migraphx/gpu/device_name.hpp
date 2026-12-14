@@ -59,6 +59,13 @@ MIGRAPHX_GPU_EXPORT bool gfx_has_bf16_intrinsics(const context& ctx);
 MIGRAPHX_GPU_EXPORT bool gfx_has_mx_intrinsics();
 MIGRAPHX_GPU_EXPORT bool gfx_has_mx_intrinsics(const context& ctx);
 
+/// Whether the GEMM-based kernels multiply floats with matrix instructions (MFMA or WMMA) on
+/// the device
+MIGRAPHX_GPU_EXPORT bool gfx_has_fp32_mma(const context& ctx);
+
+/// Whether the GEMM-based kernels multiply halves with matrix instructions on the device
+MIGRAPHX_GPU_EXPORT bool gfx_has_fp16_mma(const context& ctx);
+
 MIGRAPHX_GPU_EXPORT bool gfx_has_fp8fnuz_support();
 
 #if MIGRAPHX_USE_HIPBLASLT

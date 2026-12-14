@@ -67,6 +67,10 @@ struct rewrite_reshapes_base
     {
         return ins->get_shape().lens();
     }
+
+    /// The axes of ins whose unit dimensions are interchangeable when it is rebased onto its
+    /// inputs, such as the reduced axes of a reduce
+    static std::vector<std::size_t> free_axes(instruction_ref) { return {}; }
 };
 
 template <class T>
@@ -165,9 +169,13 @@ struct rewrite_reshapes
                                              instruction_ref pos,
                                              const shape_transform_descriptor& gdesc,
                                              instruction_ref input,
-                                             bool no_broadcast = false)
+                                             bool no_broadcast                         = false,
+                                             const std::vector<std::size_t>& free_axes = {})
     {
-        auto gops = gdesc.generate(input->get_shape().lens(), no_broadcast);
+        const auto& lens = input->get_shape().lens();
+        auto gops        = free_axes.empty()
+                               ? gdesc.generate(lens, no_broadcast)
+                               : gdesc.rebase(lens, false, free_axes).generate({}, no_broadcast);
         return std::accumulate(gops.begin(), gops.end(), input, [&](auto start, const auto& op) {
             return m.insert_instruction(pos, op, start);
         });
@@ -395,7 +403,7 @@ struct rewrite_reshapes
         {
             auto desc = chain_descriptor(x_ins, input_ins);
             if(broadcasts_to_inputs(input_ins, x_ins))
-                return desc.rebase(T::base_dims(x_ins));
+                return desc.rebase(T::base_dims(x_ins), false, T::free_axes(x_ins));
             return desc;
         }
 
@@ -406,9 +414,11 @@ struct rewrite_reshapes
         {
             const auto to_common = desc.to_common_from_src();
             const auto src_rank  = desc.common_axes_map_from_src().size();
+            const auto free_axes = T::free_axes(x_ins);
             return all_of(x_ins->inputs(), [&](instruction_ref input) {
                 const auto& lens = input->get_shape().lens();
-                return lens.size() == src_rank and not to_common.rebase(lens).empty();
+                return lens.size() == src_rank and
+                       not to_common.rebase(lens, false, free_axes).empty();
             });
         }
 
@@ -493,7 +503,8 @@ struct rewrite_reshapes
             auto to_common_src = cr.desc.to_common_from_src();
             auto x_inputs      = x_ins->inputs();
             std::transform(x_inputs.begin(), x_inputs.end(), x_inputs.begin(), [&](auto input) {
-                return insert_transforms(m, x_ins, to_common_src, input);
+                return insert_transforms(
+                    m, x_ins, to_common_src, input, false, T::free_axes(x_ins));
             });
             auto new_x_ins = insert(mpm, x_ins, x_inputs, cr.desc.common_axes_map_from_src());
             // Only broadcast the op1 output to the common dims when op2 read

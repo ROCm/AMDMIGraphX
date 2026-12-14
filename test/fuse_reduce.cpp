@@ -1418,8 +1418,8 @@ TEST_CASE(reduce_squeeze_unsqueeze_pointwise1)
 }
 
 // The unsqueeze appends a unit axis after the last reduced axis, so the chain splits that axis
-// into two unit dims. They cannot hold the reduced axis, so the reshapes must not be rewritten
-// (the remapped reduce axes named an axis the rank-7 input does not have).
+// into two unit dims. Which of them holds the reduced axis does not matter, since both are
+// reduced, so the reduce is rebased onto them and the pointwise fuses into it.
 TEST_CASE(reduce_unsqueeze_squeeze_pointwise_unit_split)
 {
     migraphx::shape s1{migraphx::shape::float_type, {2, 1, 32, 40, 16, 1, 16}};
@@ -1443,26 +1443,27 @@ TEST_CASE(reduce_unsqueeze_squeeze_pointwise_unit_split)
         auto* mm = p2.get_main_module();
         auto x   = mm->add_parameter("x", s1);
         auto y   = mm->add_parameter("y", s2);
+        auto xu  = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {7}}}), x);
+        auto yu  = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), y);
         auto rsum =
             add_reduce(p2,
-                       "main:reduce_sum0",
-                       {x},
-                       {3, 4, 5, 6},
+                       "main:reduce_sum0_reshape:main:pointwise0",
+                       {xu, yu},
+                       {3, 4, 5, 6, 7},
                        [&](auto* rm, const auto& inputs, const auto& axes) {
-                           return rm->add_instruction(
+                           auto rs = rm->add_instruction(
                                migraphx::make_op("reduce_sum", {{"axes", axes}}), inputs[0]);
+                           return add_pointwise(
+                               p2, rm, "main:pointwise0", {rs, inputs[1]}, single_pointwise("add"));
                        });
-        auto unsqueeze = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {7}}}), rsum);
-        auto squeeze =
-            mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {1}}}), unsqueeze);
-        auto add = add_pointwise(p2, "main:pointwise0", {squeeze, y}, single_pointwise("add"));
-        mm->add_return({add});
+        auto squeeze = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {1}}}), rsum);
+        mm->add_return({squeeze});
     }
     EXPECT(p1.sort() == p2.sort());
 }
 
-// Every input of the fused_reduce is rebased onto the common dims, so the unit split must be
-// checked on each of them. The second input holds the reduced axis that the first one lacks.
+// Every input of the fused_reduce is rebased onto the common dims. The second input holds the
+// reduced axis that the first one lacks, and both rebase, so the pointwise fuses into the reduce.
 TEST_CASE(reduce_unsqueeze_squeeze_pointwise_unit_split_two_input_lens)
 {
     migraphx::shape s1{migraphx::shape::float_type, {2, 1, 32, 40, 16, 1, 1}};
@@ -1495,13 +1496,45 @@ TEST_CASE(reduce_unsqueeze_squeeze_pointwise_unit_split_two_input_lens)
         auto add = add_pointwise(p1, "main:pointwise1", {squeeze, y}, single_pointwise("add"));
         mm->add_return({add});
     }
-    migraphx::program p2 = p1;
     run_pass(p1);
+    migraphx::program p2;
+    {
+        auto* mm  = p2.get_main_module();
+        auto x1   = mm->add_parameter("x1", s1);
+        auto x2   = mm->add_parameter("x2", s2);
+        auto y    = mm->add_parameter("y", s3);
+        auto x1u  = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {7}}}), x1);
+        auto x2u  = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {7}}}), x2);
+        auto yu   = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), y);
+        auto rsum = add_reduce(
+            p2,
+            "main:pointwise0:main:reduce_sum0_reshape:main:pointwise1",
+            {x1u, x2u, yu},
+            {3, 4, 5, 6, 7},
+            [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto b1 = rm->add_instruction(
+                    migraphx::make_op("multibroadcast",
+                                      {{"out_lens", {2, 1, 32, 40, 16, 1, 16, 1}}}),
+                    inputs[0]);
+                auto b2 = rm->add_instruction(
+                    migraphx::make_op("multibroadcast",
+                                      {{"out_lens", {2, 1, 32, 40, 16, 1, 16, 1}}}),
+                    inputs[1]);
+                auto sum =
+                    add_pointwise(p2, rm, "main:pointwise0", {b1, b2}, single_pointwise("add"));
+                auto rs =
+                    rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), sum);
+                return add_pointwise(
+                    p2, rm, "main:pointwise1", {rs, inputs[2]}, single_pointwise("add"));
+            });
+        auto squeeze = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {1}}}), rsum);
+        mm->add_return({squeeze});
+    }
     EXPECT(p1.sort() == p2.sort());
 }
 
-// A chain that cannot be rewritten must not stop the pass from rewriting a chain on another input
-// of the same op: the first input here is the unit split chain, the second a reduce and transpose.
+// An add of two reduce chains: the first has the unit split, the second a reduce and transpose.
+// Both rewrite, so the two reduces and the add fuse into one kernel.
 TEST_CASE(reduce_unsqueeze_squeeze_pointwise_unit_split_second_chain)
 {
     migraphx::shape s1{migraphx::shape::float_type, {2, 1, 32, 40, 16, 1, 16}};
@@ -1530,33 +1563,24 @@ TEST_CASE(reduce_unsqueeze_squeeze_pointwise_unit_split_second_chain)
         auto* mm = p2.get_main_module();
         auto x   = mm->add_parameter("x", s1);
         auto z   = mm->add_parameter("z", s2);
-        auto rsum1 =
-            add_reduce(p2,
-                       "main:reduce_sum0",
-                       {x},
-                       {3, 4, 5, 6},
-                       [&](auto* rm, const auto& inputs, const auto& axes) {
-                           return rm->add_instruction(
-                               migraphx::make_op("reduce_sum", {{"axes", axes}}), inputs[0]);
-                       });
-        auto unsqueeze =
-            mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {7}}}), rsum1);
-        auto squeeze =
-            mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {1}}}), unsqueeze);
-        auto transpose = mm->add_instruction(
-            migraphx::make_op("transpose", {{"permutation", {1, 0, 2, 3, 4, 5, 6}}}), z);
-        auto add = add_reduce(
+        auto xu  = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {7}}}), x);
+        auto zu  = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), z);
+        auto zt  = mm->add_instruction(
+            migraphx::make_op("transpose", {{"permutation", {2, 0, 1, 3, 4, 5, 6, 7}}}), zu);
+        auto rsum = add_reduce(
             p2,
-            "main:reduce_sum1_reshape:main:pointwise0",
-            {transpose, squeeze},
-            {6},
+            "main:reduce_sum0_reshape:main:pointwise0_reshape:main:reduce_sum1_reshape",
+            {zt, xu},
+            {3, 4, 5, 6, 7},
             [&](auto* rm, const auto& inputs, const auto& axes) {
-                auto rsum2 = rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}),
-                                                 inputs[0]);
-                return add_pointwise(
-                    p2, rm, "main:pointwise0", {inputs[1], rsum2}, single_pointwise("add"));
+                auto r1 = rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}),
+                                              inputs[1]);
+                auto r2 = rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {7}}}),
+                                              inputs[0]);
+                return add_pointwise(p2, rm, "main:pointwise0", {r1, r2}, single_pointwise("add"));
             });
-        mm->add_return({add});
+        auto squeeze = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {1}}}), rsum);
+        mm->add_return({squeeze});
     }
     EXPECT(p1.sort() == p2.sort());
 }

@@ -82,8 +82,12 @@ struct MIGRAPHX_EXPORT shape_transform_descriptor
     static shape_transform_descriptor create(const std::vector<std::size_t>& dims,
                                              const std::vector<operation>& ops);
 
+    // Rebase onto other dims, or return an empty descriptor when that is not possible. The unit
+    // dimensions an axis was split into are not told apart, so rebasing such an axis fails unless
+    // it is in free_axes, whose unit dimensions are interchangeable and the first takes the length.
     shape_transform_descriptor rebase(const std::vector<std::size_t>& dims,
-                                      bool broadcast = false) const;
+                                      bool broadcast                            = false,
+                                      const std::vector<std::size_t>& free_axes = {}) const;
 
     bool apply(const std::vector<operation>& ops);
     bool apply_reshape(const std::vector<std::size_t>& rdims);

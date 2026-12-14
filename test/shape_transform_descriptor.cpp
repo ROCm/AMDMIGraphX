@@ -196,6 +196,43 @@ TEST_CASE(rebase_unsqueeze_next_to_axis)
     EXPECT(get_final_lens(rebased) == final_lens{1, 2, 3, 1, 4});
 }
 
+// An unsqueeze next to a unit axis splits it into two units, and the first
+// one takes the length when the axis is rebased
+TEST_CASE(rebase_unsqueeze_unit_axis)
+{
+    auto desc = make_simple_descriptor(
+        {2, 1, 32, 1}, make_op("unsqueeze", {{"axes", {4}}}), make_op("squeeze", {{"axes", {1}}}));
+    EXPECT(get_final_lens(desc) == final_lens{2, 32, 1, 1});
+    EXPECT(desc.common_dims() == final_lens{2, 1, 32, 1, 1});
+    EXPECT(desc.common_dims({2, 1, 32, 16}) == final_lens{2, 1, 32, 16, 1});
+    EXPECT(desc.common_axes_map_from_src() == axes_map{{0}, {1}, {2}, {3, 4}});
+
+    auto rebased = desc.rebase({2, 1, 32, 16});
+    EXPECT(not rebased.empty());
+    EXPECT(get_final_lens(rebased) == final_lens{2, 32, 16, 1});
+
+    EXPECT(desc.to_common_from_src().generate({2, 1, 32, 16}) ==
+           ops{make_op("unsqueeze", {{"axes", {4}}})});
+    EXPECT(desc.to_common_from_src().generate({2, 1, 32, 1}) ==
+           ops{make_op("unsqueeze", {{"axes", {4}}})});
+    EXPECT(desc.to_common_from_dst().generate() == ops{make_op("unsqueeze", {{"axes", {1}}})});
+    EXPECT(desc.to_dst_from_common().generate() == ops{make_op("squeeze", {{"axes", {1}}})});
+}
+
+// Rebasing a unit axis that an unsqueeze split as a broadcast keeps the
+// units after it, so the source is unsqueezed without a transpose
+TEST_CASE(rebase_broadcast_unsqueeze_unit_axis)
+{
+    auto desc = make_simple_descriptor({2, 32, 1}, make_op("unsqueeze", {{"axes", {3, 4}}}))
+                    .rebase({2, 32, 40960}, true);
+    EXPECT(not desc.empty());
+    EXPECT(get_final_lens(desc) == final_lens{2, 32, 40960, 1, 1});
+    EXPECT(desc.find_broadcasted_axes() == std::set<std::size_t>{2});
+    EXPECT(desc.common_axes_map_from_src() == axes_map{{0}, {1}, {2, 3, 4}});
+    EXPECT(desc.to_common_from_src().generate({2, 32, 40960}) ==
+           ops{make_op("unsqueeze", {{"axes", {3, 4}}})});
+}
+
 TEST_CASE(record_multibroadcast_lower_rank_nonunit)
 {
     shape_transform_descriptor desc{std::vector<std::size_t>{2, 1, 1, 2}};

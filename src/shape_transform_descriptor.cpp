@@ -149,7 +149,7 @@ static void set_origin_axis(dimension::sub& s, const std::vector<std::size_t>& a
 // Group all axes into a map with a key of the axis and the value is vector of
 // all subdimensions that have that axis.
 template <class Dimensions>
-static std::map<std::size_t, std::vector<dimension::sub*>> group_axes(Dimensions& dimensions)
+static auto group_axes(Dimensions& dimensions)
 {
     using sub =
         std::conditional_t<std::is_const<Dimensions>{}, const dimension::sub, dimension::sub>;
@@ -295,6 +295,37 @@ static bool is_broadcast_only(const std::vector<dimension>& src_dims,
                       });
 }
 
+// A subdimension of 1 that is not a broadcast, which stays 1 for any length
+// of its axis when the axis has other subdimensions
+static bool is_unit_split(const dimension::sub* s)
+{
+    return s->len == 1 and not s->has_hidden_axis();
+}
+
+// Whether every subdimension of an axis is a unit. Any of them could stand
+// for the axis, so the first one takes its length when the axis is rebased
+template <class Subs>
+static bool is_unit_split_axis(const Subs& subs)
+{
+    return std::all_of(subs.begin(), subs.end(), &is_unit_split);
+}
+
+// The subdimension that takes the length of each axis that is split into
+// only units
+static std::unordered_set<const dimension::sub*>
+find_unit_split_carriers(const std::vector<dimension::sub>& subs)
+{
+    std::unordered_set<const dimension::sub*> result;
+    auto axes_map = group_axes(subs);
+    transform_if(
+        axes_map.begin(),
+        axes_map.end(),
+        std::inserter(result, result.end()),
+        [](const auto& p) { return p.second.size() > 1 and is_unit_split_axis(p.second); },
+        [](const auto& p) { return p.second.front(); });
+    return result;
+}
+
 template <class Dimensions, class Predicate>
 static auto find_subdimension_with_dimension(Dimensions& dims, Predicate pred)
     -> std::pair<decltype(&dims[0]), decltype(&dims[0].subdimensions.front())>
@@ -361,12 +392,8 @@ struct rebase_ambiguity_resolver
     {
         std::for_each(axes_map.begin(), axes_map.end(), [](auto& p) {
             auto& subs = p.second;
-            auto unit  = [](const dimension::sub* s) {
-                return s->len == 1 and not s->has_hidden_axis();
-            };
-            if(std::all_of(subs.begin(), subs.end(), unit))
-                return;
-            subs.erase(std::remove_if(subs.begin(), subs.end(), unit), subs.end());
+            auto start = is_unit_split_axis(subs) ? std::next(subs.begin()) : subs.begin();
+            subs.erase(std::remove_if(start, subs.end(), &is_unit_split), subs.end());
         });
     }
 
@@ -409,9 +436,27 @@ struct rebase_ambiguity_resolver
         return x / y;
     }
 
+    // Units can sit anywhere among the subdimensions of an axis without
+    // moving data, so such an axis is numbered in dimension order to avoid a
+    // transpose
+    static void order_unit_splits(axes_map_t& axes_map)
+    {
+        std::for_each(axes_map.begin(), axes_map.end(), [](auto& p) {
+            auto axis  = p.first;
+            auto& subs = p.second;
+            if(std::count_if(subs.begin(), subs.end(), &is_unit_split) + 1 < subs.size())
+                return;
+            for_each(subs.begin(),
+                     subs.end(),
+                     range(subs.size()).begin(),
+                     [&](dimension::sub* s, std::size_t i) { set_origin_axis(*s, {axis, i}); });
+        });
+    }
+
     axes_map_t regroup_axes()
     {
         axes_map_t result = group_axes(desc->dimensions);
+        order_unit_splits(result);
         renumber_axes(result);
         return result;
     }
@@ -1658,7 +1703,11 @@ void shape_transform_descriptor::simplify()
     collapse_1_dims(dimensions);
 }
 
-static std::size_t get_len(const dimension::sub& s, const std::vector<std::size_t>& input_dims)
+// The length of the subdimension for the input dims. A split axis keeps its
+// lengths unless the subdimension carries the whole axis.
+static std::size_t get_len(const dimension::sub& s,
+                           const std::vector<std::size_t>& input_dims,
+                           bool carries_axis = false)
 {
     if(input_dims.empty())
         return s.len;
@@ -1669,7 +1718,7 @@ static std::size_t get_len(const dimension::sub& s, const std::vector<std::size_
         return s.len;
     if(dim == 1)
         return 1;
-    if(s.axis.size() == 1)
+    if(s.axis.size() == 1 or carries_axis)
         return dim;
     return s.len;
 }
@@ -2334,13 +2383,12 @@ std::vector<std::size_t>
 shape_transform_descriptor::common_dims(const std::vector<std::size_t>& input_dims) const
 {
     std::vector<std::size_t> result;
-    for(const auto& d : dimensions)
-    {
-        std::transform(d.subdimensions.begin(),
-                       d.subdimensions.end(),
-                       std::back_inserter(result),
-                       [&](const dimension::sub& s) { return get_len(s, input_dims); });
-    }
+    auto subs     = get_all_subdimensions(dimensions);
+    auto carriers = find_unit_split_carriers(subs);
+    std::transform(
+        subs.begin(), subs.end(), std::back_inserter(result), [&](const dimension::sub& s) {
+            return get_len(s, input_dims, contains(carriers, &s));
+        });
     if(result.empty())
         result.resize(rank, 1);
     return result;

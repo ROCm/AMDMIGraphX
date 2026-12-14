@@ -129,6 +129,10 @@ struct backend_options
     bool enable_skinny_dot = false;
     // When true, skip spawning migraphx-hiprtc-driver and compile hiprtc in-process.
     bool hiprtc_disable_processes = false;
+    // Keep quantizelinear -> dequantizelinear pairs that simplify_qdq would otherwise remove, so
+    // their saturation (and, for integer types, rounding) is computed (quantization-aware-trained
+    // models, calibrated ranges that saturate). Quantized operators are still inserted.
+    bool keep_qdq_pairs = false;
 
     template <class Self, class F>
     static auto reflect(Self& self, F f)
@@ -139,6 +143,7 @@ struct backend_options
                     f(self.convolution_layout, "convolution_layout"),
                     f(self.enable_skinny_dot, "enable_skinny_dot"),
                     f(self.hiprtc_disable_processes, "hiprtc_disable_processes"),
+                    f(self.keep_qdq_pairs, "keep_qdq_pairs"),
                     f(self.problem_cache_files, "problem_cache_files"),
                     f(self.read_only_problem_cache_files, "read_only_problem_cache_files"));
     }
@@ -195,7 +200,8 @@ struct pipeline_factory
             enable_pass(not gpu::gfx_has_fp8ocp_intrinsics(*get_context()) and
                             gpu::gfx_has_fp8fnuz_intrinsics(*get_context()),
                         dead_code_elimination{}),
-            simplify_qdq{.use_mx_quant = gpu::gfx_has_mx_intrinsics(*get_context())},
+            simplify_qdq{.use_mx_quant   = gpu::gfx_has_mx_intrinsics(*get_context()),
+                         .keep_qdq_pairs = backend_opts.keep_qdq_pairs},
             enable_pass(not mlir_enabled(), rewrite_quantization{}),
             dead_code_elimination{},
             eliminate_data_type_for_gpu{.disable_64bit = options.fast_math, .ctx = get_context()},

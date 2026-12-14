@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -35,11 +35,24 @@ struct module;
 /**
  * Inserts quantized operators in place of dq->quantizable_op->q
  * then removes remaining fake quantization (q->dq pairs)
+ *
+ * keep_qdq_pairs: keep the remaining q->dq pairs instead of removing them. A pair saturates to the
+ * range of the quantized type and, for integer types, rounds to the quantization grid; removing
+ * it drops both, which changes the results of models that rely on them (quantization-aware
+ * training, calibrated ranges that saturate). For fp8 types only the saturation is kept, since
+ * the fp8 lowering does not round. The quantized operators are still inserted, and MXFP4
+ * fake-quantization chains (q -> pack_fp4 -> unpack_fp4 -> dq) are still removed.
+ * match_qlinear_reused is skipped, because it adds a q->dq pair in front of a sibling consumer
+ * of the quantized value, which changes that consumer's result. match_concat_qlinear is skipped
+ * for performance: it does not change the result, but with the pairs kept it splits a pair
+ * around a concat into one quantizelinear per input, which was measured slower.
+ * Ignored when remove_qdq_only is set: that mode always removes the pairs.
  */
 struct MIGRAPHX_EXPORT simplify_qdq
 {
     bool remove_qdq_only = false;
     bool use_mx_quant    = false;
+    bool keep_qdq_pairs  = false;
     std::string name() const { return "simplify_qdq"; }
     void apply(module& m) const;
 };

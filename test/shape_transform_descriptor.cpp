@@ -233,6 +233,45 @@ TEST_CASE(rebase_broadcast_unsqueeze_unit_axis)
            ops{make_op("unsqueeze", {{"axes", {3, 4}}})});
 }
 
+// A broadcast of the same length as the rebased axis takes that axis, so the
+// common dims follow the rebase instead of lengthening a unit of the axis
+TEST_CASE(common_dims_unsqueeze_unit_axis_broadcast)
+{
+    auto desc = make_simple_descriptor({4, 1},
+                                       make_op("unsqueeze", {{"axes", {2}}}),
+                                       make_op("multibroadcast", {{"out_lens", {8, 4, 1, 1}}}));
+    EXPECT(get_final_lens(desc) == final_lens{8, 4, 1, 1});
+    EXPECT(desc.common_dims() == final_lens{8, 4, 1, 1});
+
+    EXPECT(get_final_lens(desc.rebase({4, 8})) == final_lens{8, 4, 1, 1});
+    EXPECT(desc.common_dims({4, 8}) == final_lens{8, 4, 1, 1});
+    EXPECT(compute_dims({4, 8}, desc.to_common_from_src().generate({4, 8})) ==
+           final_lens{8, 4, 1, 1});
+
+    EXPECT(get_final_lens(desc.rebase({4, 5})) == final_lens{8, 4, 5, 1});
+    EXPECT(desc.common_dims({4, 5}) == final_lens{8, 4, 5, 1});
+    EXPECT(compute_dims({4, 5}, desc.to_common_from_src().generate({4, 5})) ==
+           final_lens{8, 4, 5, 1});
+}
+
+TEST_CASE(common_dims_unit_axis_broadcast)
+{
+    auto desc =
+        make_simple_descriptor({4, 1}, make_op("multibroadcast", {{"out_lens", {8, 4, 1}}}));
+    EXPECT(desc.common_dims() == final_lens{8, 4, 1});
+    EXPECT(desc.common_dims({4, 8}) == final_lens{8, 4, 1});
+    EXPECT(compute_dims({4, 8}, desc.to_common_from_src().generate({4, 8})) == final_lens{8, 4, 1});
+    EXPECT(desc.common_dims({4, 5}) == final_lens{8, 4, 5});
+}
+
+TEST_CASE(common_dims_cant_rebase)
+{
+    auto desc =
+        make_simple_descriptor({2, 32, 4096}, make_op("reshape", {{"dims", {4, 16, 64, 64}}}));
+    EXPECT(desc.rebase({2, 64, 4096}).empty());
+    EXPECT(desc.common_dims({2, 64, 4096}).empty());
+}
+
 TEST_CASE(record_multibroadcast_lower_rank_nonunit)
 {
     shape_transform_descriptor desc{std::vector<std::size_t>{2, 1, 1, 2}};

@@ -453,8 +453,14 @@ struct rewrite_reshapes
                desc.elements() != (rebase ? elements(dims2) : x_ins->get_shape().elements()))
                 return;
 
+            // Rebasing can move a broadcast onto an axis of x, so the common
+            // dims and axes of x are both read from the rebased descriptor
+            auto x_desc = rebase ? desc : desc.rebase(dims2);
+            if(x_desc.empty())
+                return;
+            auto x_axes_map = x_desc.common_axes_map_from_src();
             // cppcheck-suppress knownConditionTrueFalse
-            if(not supports(x_ins, desc.common_dims(dims2), desc.common_axes_map_from_src()))
+            if(not supports(x_ins, x_desc.common_dims(), x_axes_map))
                 return;
             common_rewrite cr{ins, input_ins, std::move(desc)};
             // cppcheck-suppress knownConditionTrueFalse
@@ -467,7 +473,7 @@ struct rewrite_reshapes
             std::transform(x_inputs.begin(), x_inputs.end(), x_inputs.begin(), [&](auto input) {
                 return insert_transforms(m, x_ins, to_common_src, input);
             });
-            auto new_x_ins = insert(mpm, x_ins, x_inputs, cr.desc.common_axes_map_from_src());
+            auto new_x_ins = insert(mpm, x_ins, x_inputs, x_axes_map);
             // Only broadcast the op1 output to the common dims when op2 read
             // duplicated elements to begin with: a pointwise needs matching
             // lens, and a chain with a broadcast fed op2 the duplicates as

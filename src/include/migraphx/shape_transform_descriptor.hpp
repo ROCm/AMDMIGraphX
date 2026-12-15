@@ -117,6 +117,8 @@ struct MIGRAPHX_EXPORT shape_transform_descriptor
     bool is_collapsing() const;
     void flatten_broadcast();
 
+    // The lens of the common dimensions. With input_dims these are the lens after rebasing onto
+    // input_dims, which is empty when the descriptor cant be rebased.
     std::vector<std::size_t> common_dims(const std::vector<std::size_t>& input_dims = {}) const;
     std::size_t common_rank() const;
 

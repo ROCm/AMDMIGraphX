@@ -310,28 +310,6 @@ static bool is_unit_split_axis(const Subs& subs)
     return std::all_of(subs.begin(), subs.end(), &is_unit_split);
 }
 
-// The subdimension that takes the length of each axis that is split into
-// only units
-static std::unordered_set<const dimension::sub*>
-find_unit_split_carriers(std::vector<dimension::sub>& subs)
-{
-    std::unordered_set<const dimension::sub*> result;
-    auto axes_map = group_axes(subs);
-    transform_if(
-        axes_map.begin(),
-        axes_map.end(),
-        std::inserter(result, result.end()),
-        [](const auto& p) { return p.second.size() > 1 and is_unit_split_axis(p.second); },
-        [](const auto& p) {
-            for_each(p.second.begin(),
-                     p.second.end(),
-                     range(p.second.size()).begin(),
-                     [&](dimension::sub* s, std::size_t i) { set_origin_axis(*s, {p.first, i}); });
-            return p.second.front();
-        });
-    return result;
-}
-
 template <class Dimensions, class Predicate>
 static auto find_subdimension_with_dimension(Dimensions& dims, Predicate pred)
     -> std::pair<decltype(&dims[0]), decltype(&dims[0].subdimensions.front())>
@@ -1709,26 +1687,6 @@ void shape_transform_descriptor::simplify()
     collapse_1_dims(dimensions);
 }
 
-// The length of the subdimension for the input dims. A split axis keeps its
-// lengths unless the subdimension carries the whole axis.
-static std::size_t get_len(const dimension::sub& s,
-                           const std::vector<std::size_t>& input_dims,
-                           bool carries_axis = false)
-{
-    if(input_dims.empty())
-        return s.len;
-    if(s.axis.empty())
-        return s.len;
-    auto dim = input_dims.at(s.axis.front());
-    if(dim == 0)
-        return s.len;
-    if(dim == 1)
-        return 1;
-    if(s.axis.size() == 1 or carries_axis)
-        return dim;
-    return s.len;
-}
-
 static operation make_reshape_squeeze(const std::vector<dimension>& new_dims)
 {
     // Can use squeeze
@@ -2388,13 +2346,14 @@ std::size_t shape_transform_descriptor::elements() const
 std::vector<std::size_t>
 shape_transform_descriptor::common_dims(const std::vector<std::size_t>& input_dims) const
 {
+    // Rebasing can move a broadcast onto an axis, so the lens are only known
+    // from the rebased descriptor
+    if(not input_dims.empty())
+        return this->rebase(input_dims).common_dims();
     std::vector<std::size_t> result;
-    auto subs     = get_all_subdimensions(dimensions);
-    auto carriers = find_unit_split_carriers(subs);
-    std::transform(
-        subs.begin(), subs.end(), std::back_inserter(result), [&](const dimension::sub& s) {
-            return get_len(s, input_dims, contains(carriers, &s));
-        });
+    transform(get_all_subdimensions(dimensions),
+              std::back_inserter(result),
+              std::mem_fn(&dimension::sub::len));
     if(result.empty())
         result.resize(rank, 1);
     return result;

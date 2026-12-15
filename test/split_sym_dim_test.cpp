@@ -1996,6 +1996,56 @@ TEST_CASE(split_sym_dim_default_clone_cap_is_noop)
     EXPECT(p == expected);
 }
 
+TEST_CASE(split_sym_dim_specializes_symbolic_pad)
+{
+    auto n = var("n", {1, 4}, {2});
+    migraphx::shape input_shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}};
+    migraphx::program p;
+    auto& m       = *p.get_main_module();
+    auto x        = m.add_parameter("x", input_shape);
+    auto rows     = m.add_instruction(migraphx::make_op("dimensions_of", {{"end", 1}}), x);
+    auto six      = m.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {6}});
+    auto pad_rows = m.add_instruction(migraphx::make_op("sub"), six, rows);
+    auto begin    = m.add_literal(migraphx::literal{{migraphx::shape::int64_type, {2}}, {0, 0}});
+    auto zero     = m.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+    auto pads =
+        m.add_instruction(migraphx::make_op("concat", {{"axis", 0}}), begin, pad_rows, zero);
+    auto output = m.add_instruction(
+        migraphx::make_op("pad",
+                          {{"pads", migraphx::value::array{0, 0, migraphx::to_value(6 - n), 0}}}),
+        x,
+        pads);
+    m.add_return({output});
+
+    run_pass(p);
+
+    migraphx::program expected;
+    std::vector<clone_spec> clones = {{1, 1}, {2, 2}, {3, 4}};
+    auto modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+        auto rows_dim = var("n", {clone.min, clone.max});
+        auto input    = sm.add_parameter(
+            "x", migraphx::shape{migraphx::shape::float_type, {dd{rows_dim}, dd{lit(4)}}});
+        auto fixed  = sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), input);
+        auto padded = sm.add_instruction(
+            migraphx::make_op("pad", {{"pads", {0, 0, 6 - clone.max, 0}}}), fixed);
+        sm.add_return({padded});
+    });
+    auto& em     = *expected.get_main_module();
+    auto input   = em.add_parameter("x", input_shape);
+    migraphx::shape output_shape{migraphx::shape::float_type, {dd{lit(6)}, dd{lit(4)}}};
+    auto select = em.add_instruction(
+        migraphx::make_op(
+            "select_module",
+            {{"output_dyn_shapes",
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{output_shape}})}}),
+        {input},
+        modules);
+    auto result = em.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
+    em.add_return({result});
+
+    EXPECT(matches_expected(p, expected));
+}
+
 TEST_CASE(split_sym_dim_specializes_static_output_reduce)
 {
     auto n = var("n", {1, 4}, {2});

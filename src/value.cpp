@@ -434,6 +434,17 @@ value* value::insert(const value* pos, const value& v)
     return std::addressof(*it);
 }
 
+value* value::insert(const value* pos, value&& v)
+{
+    assert(v.key.empty());
+    if(not x)
+        x = std::make_shared<array_value_holder>();
+    auto&& a  = get_array_impl(x);
+    auto idx  = pos - begin();
+    auto it   = a.insert(a.begin() + idx, std::move(v));
+    return std::addressof(*it);
+}
+
 value value::without_key() const
 {
     value result = *this;

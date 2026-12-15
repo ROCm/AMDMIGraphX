@@ -105,8 +105,7 @@ TEST_CASE(remove_qdq)
         m2.add_return({add});
     }
 
-    // The default mode keeps a pair before an op that is not quantized; remove_qdq_only drops
-    // every pair, so it tests how a pair is removed
+    // remove_qdq_only drops the pair even though its user is not quantized
     migraphx::run_passes(m1, {migraphx::simplify_qdq{.remove_qdq_only = true}});
     EXPECT(m1 == m2);
 }
@@ -167,8 +166,7 @@ TEST_CASE(remove_qdq_preserve_shape_ops)
         m2.add_return({add});
     }
 
-    // The default mode keeps a pair before an op that is not quantized; remove_qdq_only drops
-    // every pair, so it tests how a pair is removed
+    // remove_qdq_only drops the pair even though its user is not quantized
     migraphx::run_passes(m1, {migraphx::simplify_qdq{.remove_qdq_only = true}});
     EXPECT(m1 == m2);
 }
@@ -250,8 +248,7 @@ TEST_CASE(remove_qdq_broadcast_input)
         auto add = m2.add_instruction(migraphx::make_op("add"), x, mb);
         m2.add_return({add});
     }
-    // The default mode keeps a pair before an op that is not quantized; remove_qdq_only drops
-    // every pair, so it tests how a pair is removed
+    // remove_qdq_only drops the pair even though its user is not quantized
     migraphx::run_passes(m1, {migraphx::simplify_qdq{.remove_qdq_only = true}});
     EXPECT(m1 == m2);
 }
@@ -282,8 +279,7 @@ TEST_CASE(remove_qdq_slice_input)
         auto add = m2.add_instruction(migraphx::make_op("add"), sl, y);
         m2.add_return({add});
     }
-    // The default mode keeps a pair before an op that is not quantized; remove_qdq_only drops
-    // every pair, so it tests how a pair is removed
+    // remove_qdq_only drops the pair even though its user is not quantized
     migraphx::run_passes(m1, {migraphx::simplify_qdq{.remove_qdq_only = true}});
     EXPECT(m1 == m2);
 }
@@ -617,8 +613,7 @@ TEST_CASE(qdq_reshape_unquantized_dot)
         m2.add_return({dot});
     }
 
-    // The default mode keeps a pair before an op that is not quantized; remove_qdq_only drops
-    // every pair, so it tests how a pair is removed
+    // remove_qdq_only drops the pair even though its user is not quantized
     migraphx::run_passes(m1, {migraphx::simplify_qdq{.remove_qdq_only = true}});
     EXPECT(m1 == m2);
 }
@@ -741,8 +736,7 @@ TEST_CASE(dot_multi_scale_unsupported_axis)
         m1.add_return({dot});
     }
 
-    // The per-column scale of t1 is not supported by quant_dot, so the dot is not quantized and
-    // computes on the rounded and clipped inputs
+    // quant_dot does not support the per-column scale of t1, so the dot keeps its input pairs
     migraphx::module m2;
     {
         auto t1     = m2.add_parameter("t1", sh1);
@@ -1671,8 +1665,7 @@ TEST_CASE(mobilenet_snippet)
         return ins.name() == "dequantizelinear" and
                ins.inputs().front()->name() == "quantizelinear";
     };
-    // The pairs at the average pooling's input and output, and the pair before the final add,
-    // which is not quantized, keep their rounding and clamping. All other pairs are removed.
+    // Only the pairs around the average pooling and before the final, unquantized add are kept
     auto is_kept_pair = [](const migraphx::instruction& ins) {
         auto outputs = ins.outputs();
         return ins.inputs().front()->inputs().front()->name() == "pooling" or
@@ -2454,8 +2447,7 @@ TEST_CASE(fp4x2_even_remove_qdq)
         m2.add_return({add});
     }
 
-    // The default mode keeps a pair before an op that is not quantized; remove_qdq_only drops
-    // every pair, so it tests how a pair is removed
+    // remove_qdq_only drops the pair even though its user is not quantized
     migraphx::run_passes(m1, {migraphx::simplify_qdq{.remove_qdq_only = true}});
     EXPECT(m1 == m2);
 }
@@ -2493,8 +2485,7 @@ TEST_CASE(fp4x2_odd_remove_qdq)
         m2.add_return({add});
     }
 
-    // The default mode keeps a pair before an op that is not quantized; remove_qdq_only drops
-    // every pair, so it tests how a pair is removed
+    // remove_qdq_only drops the pair even though its user is not quantized
     migraphx::run_passes(m1, {migraphx::simplify_qdq{.remove_qdq_only = true}});
     EXPECT(m1 == m2);
 }
@@ -2529,8 +2520,7 @@ TEST_CASE(qdq_computed_scale)
         m2.add_return({add});
     }
 
-    // The default mode keeps a pair before an op that is not quantized; remove_qdq_only drops
-    // every pair, so it tests how a pair is removed
+    // remove_qdq_only drops the pair even though its user is not quantized
     migraphx::run_passes(m1, {migraphx::simplify_qdq{.remove_qdq_only = true}});
     EXPECT(m1 == m2);
 }
@@ -4159,8 +4149,8 @@ TEST_CASE(qdq_reduce_mean_keeps_pair)
 
 TEST_CASE(qdq_add_relu_keeps_pairs)
 {
-    // The add is not followed directly by a quantizelinear, so it is not quantized. The uint8
-    // clip of each input is part of the result: it acts as the relu of each branch.
+    // The add is not quantized (relu comes before the quantizelinear), and the uint8 clip of
+    // each input is part of the result
     migraphx::shape s{migraphx::shape::float_type, {2, 4}};
 
     migraphx::module m1;
@@ -4273,8 +4263,7 @@ TEST_CASE(qdq_channel_shuffle_removes_pair)
 
 TEST_CASE(qdq_per_channel_transpose_keeps_pair)
 {
-    // After the transpose the per-channel scales no longer line up element by element, so
-    // comparing the scale values does not show that the requantize is the same
+    // After the transpose the per-channel scales no longer line up element by element
     migraphx::shape s{migraphx::shape::float_type, {1, 2, 2, 2}};
 
     migraphx::module m1;

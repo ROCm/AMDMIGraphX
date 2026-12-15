@@ -798,8 +798,8 @@ bool is_any_input_int4(instruction_ref a)
  *  that match the name with one input recursively.
  *  Use this after selected quantizations have been made into real quantized instructions.
  *
- *  With only_exact, a pair is removed only when its rounding and clipping are applied again
- *  downstream, so removing it does not change any value.
+ *  With only_exact, a pair is removed only when a quantizelinear downstream applies the same
+ *  rounding and clipping again, so the removal does not change any value.
  */
 struct remove_qdq_pairs
 {
@@ -892,9 +892,8 @@ struct remove_qdq_pairs
         return result;
     }
 
-    // Quantizing after these ops gives the same result whether or not their inputs are
-    // already rounded and clipped to the quantized grid: they only move or select values,
-    // or are monotonic and keep zero (relu, max pooling).
+    // Quantizing after these ops gives the same result whether or not their input is already
+    // quantized: they move or select values, or are monotonic and keep zero (relu, max pooling).
     static bool commutes_with_quantize(instruction_ref ins)
     {
         if(ins->name() == "pooling")
@@ -915,10 +914,10 @@ struct remove_qdq_pairs
                         ins->name());
     }
 
-    // Each use of dq_ins reaches a quantizelinear with the same scale and zero point through
-    // ops that commute with quantization. A per-channel scale may only pass through ops that
-    // keep every element in place, so that it still lines up with the downstream scale.
-    static bool is_requantized_on_all_uses(instruction_ref dq_ins)
+    // Every use of dq_ins reaches a quantizelinear like q_ins through ops that commute with
+    // quantization. A per-channel scale only lines up with the downstream one through
+    // elementwise ops.
+    static bool is_requantized_on_all_uses(instruction_ref dq_ins, instruction_ref q_ins)
     {
         const auto& dq_inputs = dq_ins->inputs();
         const bool uniform    = std::all_of(
@@ -935,7 +934,9 @@ struct remove_qdq_pairs
             {
                 if(out->name() == "quantizelinear")
                 {
-                    if(out->inputs().front() != ins or not is_same_scale_zero(dq_ins, out))
+                    if(out->inputs().front() != ins or
+                       out->get_shape().type() != q_ins->get_shape().type() or
+                       not is_same_scale_zero(dq_ins, out))
                         return false;
                     continue;
                 }
@@ -964,7 +965,7 @@ struct remove_qdq_pairs
         {
             return;
         }
-        if(only_exact and not is_requantized_on_all_uses(dq_ins))
+        if(only_exact and not is_requantized_on_all_uses(dq_ins, q_ins))
         {
             return;
         }
@@ -1131,7 +1132,7 @@ void simplify_qdq::apply(module& m) const
             match::find_matches(m, match_find_mx_quantizable_ops{});
             migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         }
-        // Pairs before ops that were not quantized change the values those ops compute on
+        // A pair before an op that was not quantized rounds and clips that op's input
         match::find_matches(m, remove_qdq_pairs{.only_exact = true});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_qlinear_reused{});

@@ -232,7 +232,7 @@ jobs:
       if: always()
       with:
         path: cppcheck-cache
-        key: cppcheck-cache-${{ hashFiles('cppcheck.rules', 'CMakeLists.txt') }}-${{ github.ref }}
+        key: ${{ steps.cppcheck_restore.outputs.cache-primary-key }}
 
 
   format:

@@ -313,7 +313,7 @@ static bool is_unit_split_axis(const Subs& subs)
 // The subdimension that takes the length of each axis that is split into
 // only units
 static std::unordered_set<const dimension::sub*>
-find_unit_split_carriers(const std::vector<dimension::sub>& subs)
+find_unit_split_carriers(std::vector<dimension::sub>& subs)
 {
     std::unordered_set<const dimension::sub*> result;
     auto axes_map = group_axes(subs);
@@ -322,7 +322,13 @@ find_unit_split_carriers(const std::vector<dimension::sub>& subs)
         axes_map.end(),
         std::inserter(result, result.end()),
         [](const auto& p) { return p.second.size() > 1 and is_unit_split_axis(p.second); },
-        [](const auto& p) { return p.second.front(); });
+        [](const auto& p) {
+            for_each(p.second.begin(),
+                     p.second.end(),
+                     range(p.second.size()).begin(),
+                     [&](dimension::sub* s, std::size_t i) { set_origin_axis(*s, {p.first, i}); });
+            return p.second.front();
+        });
     return result;
 }
 

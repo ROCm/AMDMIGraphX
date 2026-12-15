@@ -53,6 +53,7 @@ Full documentation for MIGraphX is available at
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
 * Fixed a parse failure in `HardSigmoid` and `HardSwish` when an input has a dynamic shape (#5701).
 * Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
+* Fixed GPU compilation failures when a `concat` takes the same `pointwise` input more than once: `fuse_concat` now reuses the cloned pointwise submodule instead of creating duplicate modules with the same name, and the GPU `fused_concat` JIT compiler emits each pointwise helper once and delimits generated parameter names to avoid index collisions (#5712).
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

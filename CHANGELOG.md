@@ -33,6 +33,7 @@ Full documentation for MIGraphX is available at
 * Fixed ref `convert` to bool narrowing the value like `int8` instead of testing for nonzero (so `0.5` became false and `256` became 127), which also affected casts to bool folded as constants on every target (#5530).
 * Fixed parsing ONNX `Tile` of an input with symbolic dimensions, which failed with "lens() called on a dynamic shape" even with constant repeats (#5574).
 * Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
+* Fixed fp16 attention blocks that `fuse_attention` leaves unfused, such as a decode step with a kv cache built by `Concat`, giving `NaN`: q.k^T was written as fp16 before the scale and could overflow. When MLIR takes the `dot`, the convert to float that a promoted softmax starts with is now fused into it, so it writes the float result (#5583).
 
 ### Optimized
 

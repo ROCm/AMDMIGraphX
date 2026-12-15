@@ -927,7 +927,7 @@ static void mod_from_val(module_ref mod,
     {
         instruction_ref output;
         auto name       = node.at("name").to<std::string>();
-        auto fields     = node.at("operator");
+        const auto& fields = node.at("operator");
         auto normalized = node.at("normalized").to<bool>();
 
         if(name == "@param")

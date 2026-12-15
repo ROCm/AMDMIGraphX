@@ -2005,11 +2005,11 @@ TEST_CASE(sum_sub_square_where_half)
         auto zero = m1.add_literal(migraphx::literal{s.type(), {0}});
         auto zerob =
             m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), zero);
-        auto x2    = m1.add_instruction(migraphx::make_op("mul"), x, x);
-        auto a     = m1.add_instruction(migraphx::make_op("where"), mask, x2, zerob);
-        auto b     = m1.add_instruction(migraphx::make_op("where"), mask, x, zerob);
-        auto sum_a = m1.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), a);
-        auto sum_b = m1.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), b);
+        auto x2     = m1.add_instruction(migraphx::make_op("mul"), x, x);
+        auto a      = m1.add_instruction(migraphx::make_op("where"), mask, x2, zerob);
+        auto b      = m1.add_instruction(migraphx::make_op("where"), mask, x, zerob);
+        auto sum_a  = m1.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), a);
+        auto sum_b  = m1.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), b);
         auto sum_b2 = m1.add_instruction(migraphx::make_op("mul"), sum_b, sum_b);
         m1.add_return({m1.add_instruction(migraphx::make_op("sub"), sum_a, sum_b2)});
     }

@@ -319,25 +319,20 @@ TEST_CASE(remove_qdq_keep_output_through_transpose)
     EXPECT(m1 == m2);
 }
 
-TEST_CASE(remove_qdq_keep_output_through_broadcast_convert)
+TEST_CASE(remove_qdq_keep_output_through_broadcast)
 {
     migraphx::shape s{migraphx::shape::float_type, {1, 4}};
 
     migraphx::module m1;
     {
         auto x     = m1.add_parameter("x", s);
-        auto y     = m1.add_parameter("y", s);
         auto scale = m1.add_literal(0.5f);
         auto zp    = m1.add_literal(std::int8_t{1});
-        auto qx    = add_quantize_op(m1, "quantizelinear", x, scale, zp);
-        auto dqx   = add_quantize_op(m1, "dequantizelinear", qx, scale, zp);
-        auto qy    = add_quantize_op(m1, "quantizelinear", y, scale, zp);
-        auto dqy   = add_quantize_op(m1, "dequantizelinear", qy, scale, zp);
+        auto q     = add_quantize_op(m1, "quantizelinear", x, scale, zp);
+        auto dq    = add_quantize_op(m1, "dequantizelinear", q, scale, zp);
         auto b =
-            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {3, 4}}}), dqx);
-        auto c = m1.add_instruction(
-            migraphx::make_op("convert", {{"target_type", migraphx::shape::half_type}}), dqy);
-        m1.add_return({b, c});
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {3, 4}}}), dq);
+        m1.add_return({b});
     }
     migraphx::module m2 = m1;
 

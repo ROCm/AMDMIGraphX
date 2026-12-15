@@ -25,6 +25,7 @@
 #define MIGRAPHX_GUARD_OPERATORS_CONTIGUOUS_HPP
 
 #include <migraphx/check_shapes.hpp>
+#include <migraphx/value.hpp>
 #include <migraphx/argument.hpp>
 #include <migraphx/shape_for_each.hpp>
 #include <migraphx/config.hpp>
@@ -43,6 +44,8 @@ namespace op {
 struct contiguous
 {
     std::string name() const { return "contiguous"; }
+
+    value attributes() const { return {{"moves_data", true}}; }
 
     shape compute_shape(std::vector<shape> inputs) const
     {

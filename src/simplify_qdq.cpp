@@ -45,7 +45,6 @@
 #include <algorithm>
 #include <numeric>
 #include <optional>
-#include <unordered_map>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -645,7 +644,7 @@ bool precedes(Iterator x, Iterator y, Iterator last)
 struct match_qlinear_reused
 {
     // Quantizers of returned pairs are not reused
-    std::unordered_set<instruction_ref> output_values = {};
+    const std::unordered_set<instruction_ref>* output_values = nullptr;
 
     auto matcher() const
     {
@@ -658,7 +657,7 @@ struct match_qlinear_reused
         auto ins   = r.result;
         auto x_ins = r.instructions["x"];
         assert(ins != x_ins);
-        if(contains(output_values, ins))
+        if(output_values != nullptr and contains(*output_values, ins))
             return;
 
         auto dq_inputs = ins->inputs();
@@ -787,58 +786,30 @@ bool is_any_input_int4(instruction_ref a)
     });
 }
 
-// Returned instructions, followed through ops that pass values on unchanged, and from a
-// returned dq back to its quantizelinear
+// Returned instructions, followed through ops that only move data, and from a returned dq back to
+// its quantizelinear
 std::unordered_set<instruction_ref> find_output_values(const module& m)
 {
-    // The inputs whose values reach the output; concat passes on all of them
-    static const std::unordered_map<std::string, std::vector<std::size_t>> value_inputs = {
-        {"broadcast", {0}},
-        {"broadcast_with_dims", {0}},
-        {"contiguous", {0}},
-        {"convert", {0}},
-        {"dequantizelinear", {0}},
-        {"flatten", {0}},
-        {"gather", {0}},
-        {"gathernd", {0}},
-        {"multibroadcast", {0}},
-        {"pack_fp4", {0}},
-        {"pack_int4", {0}},
-        {"pad", {0}},
-        {"reshape", {0}},
-        {"reshape_lazy", {0}},
-        {"reverse", {0}},
-        {"scatter_none", {0, 2}},
-        {"scatternd_none", {0, 2}},
-        {"slice", {0}},
-        {"squeeze", {0}},
-        {"step", {0}},
-        {"transpose", {0}},
-        {"unpack_fp4", {0}},
-        {"unpack_int4", {0}},
-        {"unsqueeze", {0}},
-        {"where", {1, 2}}};
     std::unordered_set<instruction_ref> result;
-    std::vector<instruction_ref> stack = m.get_returns();
-    while(not stack.empty())
-    {
-        auto ins = stack.back();
-        stack.pop_back();
+    auto visit = fix([&](auto self, instruction_ref ins) {
         if(not result.insert(ins).second)
-            continue;
-        if(ins->name() == "concat")
+            return;
+        if(ins->name() == "dequantizelinear")
+            return self(ins->inputs().front());
+        if(ins->get_operator().attributes().get("moves_data", false))
         {
-            stack.insert(stack.end(), ins->inputs().begin(), ins->inputs().end());
-            continue;
+            for(auto input : ins->inputs())
+                self(input);
+            return;
         }
-        auto it = value_inputs.find(ins->name());
-        if(it == value_inputs.end())
-            continue;
-        std::transform(it->second.begin(),
-                       it->second.end(),
-                       std::back_inserter(stack),
-                       [&](auto i) { return ins->inputs().at(i); });
-    }
+        for(auto alias : instruction::get_output_alias(ins, true))
+        {
+            if(alias != ins)
+                self(alias);
+        }
+    });
+    for(auto ins : m.get_returns())
+        visit(ins);
     return result;
 }
 
@@ -863,8 +834,8 @@ std::unordered_set<instruction_ref> find_output_values(const module& m)
  */
 struct remove_qdq_pairs
 {
-    // Pairs on returned values, kept so the outputs are rounded and clipped
-    std::unordered_set<instruction_ref> keep = {};
+    // Pairs on returned values are kept, so the outputs are rounded and clipped
+    const std::unordered_set<instruction_ref>* output_values = nullptr;
 
     struct qdq_replacement
     {
@@ -949,7 +920,7 @@ struct remove_qdq_pairs
     {
         auto dq_ins = r.result;
         auto q_ins  = r.instructions["q_ins"];
-        if(contains(keep, dq_ins))
+        if(output_values != nullptr and contains(*output_values, dq_ins))
             return;
         if(not is_same_scale_zero(dq_ins, q_ins))
         {
@@ -1118,9 +1089,10 @@ void simplify_qdq::apply(module& m) const
             match::find_matches(m, match_find_mx_quantizable_ops{});
             migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         }
-        match::find_matches(m, remove_qdq_pairs{.keep = find_output_values(m)});
+        auto output_values = find_output_values(m);
+        match::find_matches(m, remove_qdq_pairs{.output_values = &output_values});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
-        match::find_matches(m, match_qlinear_reused{.output_values = find_output_values(m)});
+        match::find_matches(m, match_qlinear_reused{.output_values = &output_values});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_concat_qlinear{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});

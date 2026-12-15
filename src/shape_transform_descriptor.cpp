@@ -323,6 +323,10 @@ static auto find_subdimension_with_dimension(Dimensions& dims, Predicate pred)
     return {nullptr, nullptr};
 }
 
+static void insert_missing_axes(shape_transform_descriptor& desc,
+                                const std::map<std::size_t, std::size_t>& missing_axes,
+                                std::vector<std::size_t> last_axis);
+
 // Class to handle axes rebase adjustment for ambiguous reshape transformations
 //
 // This class solves an ambiguity problem that arises when shape_transform_descriptor
@@ -407,7 +411,29 @@ struct rebase_ambiguity_resolver
         sort_hidden_axes_groups();
         sort_moved_axes_groups();
 
+        insert_orphaned_axes();
+
         return regroup_axes();
+    }
+
+    // A swap can take the only subdimension of an axis of 1, which leaves the
+    // axis without a place in the dimensions, so it is reinserted
+    void insert_orphaned_axes()
+    {
+        if(orphaned_axes.empty())
+            return;
+        auto axes_map = regroup_axes();
+        std::map<std::size_t, std::size_t> missing_axes;
+        std::transform(orphaned_axes.begin(),
+                       orphaned_axes.end(),
+                       std::inserter(missing_axes, missing_axes.end()),
+                       [&](std::size_t axis) {
+                           auto next = axes_map.upper_bound(axis);
+                           return std::make_pair(axis,
+                                                 next == axes_map.end() ? desc->rank : next->first);
+                       });
+        insert_missing_axes(
+            *desc, missing_axes, std::prev(axes_map.end())->second.back()->origin_axis());
     }
 
     template <class T, class U>
@@ -628,7 +654,9 @@ struct rebase_ambiguity_resolver
         });
         if(it != subs.end())
         {
-            auto* sub        = *it;
+            auto* sub = *it;
+            if(sub->has_hidden_axis() and subs.size() == 1)
+                orphaned_axes.push_back(info.axis);
             sub->hidden_axis = {info.saxis, last_axis_split};
             return true;
         }
@@ -808,6 +836,7 @@ struct rebase_ambiguity_resolver
     std::multimap<std::size_t, std::size_t> shortage_axes;
     std::size_t initial_shortage_count = 0;
     std::unordered_set<std::size_t> moved_axes;
+    std::vector<std::size_t> orphaned_axes;
 
     static const std::size_t last_axis_split = std::numeric_limits<std::size_t>::max();
 };
@@ -1583,6 +1612,87 @@ find_broadcasted_dims(const std::vector<dimension>& dimensions, std::size_t rank
     return broadcast_dims_map;
 }
 
+// Reinsert removed axis of 1. This tries to insert the missing axis next
+// to an adjacent axis or used as one of the broadcasted axes in order to
+// minimize transposition. The missing_axes map each missing axis to the next
+// available axis, and last_axis is the origin axis of the last subdimension.
+static void insert_missing_axes(shape_transform_descriptor& desc,
+                                const std::map<std::size_t, std::size_t>& missing_axes,
+                                std::vector<std::size_t> last_axis)
+{
+    auto& dimensions = desc.dimensions;
+    auto rank        = desc.rank;
+    std::map<std::size_t, std::deque<std::size_t>> broadcast_dims_map =
+        find_broadcasted_dims(dimensions, rank);
+
+    for(auto&& p : missing_axes)
+    {
+        auto missing_axis = p.first;
+        auto next_axis    = p.second;
+        auto missing_sub  = dimension::sub{1, {missing_axis}};
+        // If next_axis is the rank that means there isnt another axis to
+        // search for, so instead try to insert the axis at the end.
+        if(next_axis == rank)
+        {
+            auto [sub, it, prev] = find_subdimension_with_prev(
+                desc, [&](const dimension::sub& s) { return s.origin_axis() == last_axis; });
+            // Check if we can insert it at the end
+            auto bdims = broadcast_dims_map.find(rank);
+            if(bdims != broadcast_dims_map.end() and not bdims->second.empty())
+            {
+                auto bdim = bdims->second.front();
+                bdims->second.pop_front();
+                set_broadcast_dim(dimensions[bdim], missing_axis);
+            }
+            else
+            {
+                auto next = std::find_if(std::next(it), sub->end(), [&](const dimension::sub& s) {
+                    if(s.len != 1)
+                        return true;
+                    if(s.axis.empty())
+                        return true;
+                    return s.axis.front() > missing_axis;
+                });
+                sub->insert(next, missing_sub);
+            }
+            // Update last_axis if this is inserted afterwards
+            if(missing_axis > last_axis.front())
+                last_axis = {missing_axis};
+        }
+        else
+        {
+            // Search for the subdimension that has the next axis and try to
+            // insert the axis before it will be in order.
+            auto [sub, it, prev] = find_subdimension_with_prev(desc, [&](const dimension::sub& s) {
+                if(s.origin_axis().empty())
+                    return false;
+                if(s.origin_axis().front() != next_axis)
+                    return false;
+                if(s.origin_axis().size() == 1)
+                    return true;
+                assert(s.origin_axis().size() == 2);
+                return s.origin_axis().back() == 0;
+            });
+            bool in_order        = false;
+            if(prev.has_value() and not(*prev)->origin_axis().empty())
+                in_order = (*prev)->origin_axis().front() == missing_axis - 1;
+            // If the axis is not inorder then see if we can find a broadcast axis to place it
+            auto bdims =
+                in_order ? broadcast_dims_map.end() : broadcast_dims_map.upper_bound(missing_axis);
+            if(bdims != broadcast_dims_map.end() and not bdims->second.empty())
+            {
+                auto bdim = bdims->second.front();
+                bdims->second.pop_front();
+                set_broadcast_dim(dimensions[bdim], missing_axis);
+            }
+            else
+            {
+                sub->insert(it, missing_sub);
+            }
+        }
+    }
+}
+
 void shape_transform_descriptor::simplify()
 {
     for(auto& d : dimensions)
@@ -1611,78 +1721,7 @@ void shape_transform_descriptor::simplify()
         missing_axes = find_missing_axes(axes_map, rank);
     }
 
-    std::map<std::size_t, std::deque<std::size_t>> broadcast_dims_map =
-        find_broadcasted_dims(dimensions, rank);
-
-    // Reinsert removed axis of 1. This tries to insert the missing axis next
-    // to an adjacent axis or used as one of the broadcasted axes in order to
-    // minimize transposition.
-    for(auto&& p : missing_axes)
-    {
-        auto missing_axis = p.first;
-        auto next_axis    = p.second;
-        auto missing_sub  = dimension::sub{1, {missing_axis}};
-        // If next_axis is the rank that means there isnt another axis to
-        // search for, so instead try to insert the axis at the end.
-        if(next_axis == rank)
-        {
-            auto [sub, it, prev] = find_subdimension_with_prev(
-                *this, [&](const dimension::sub& s) { return s.origin_axis() == last_axis; });
-            // Check if we can insert it at the end
-            auto bdims = broadcast_dims_map.find(rank);
-            if(bdims != broadcast_dims_map.end() and not bdims->second.empty())
-            {
-                auto bdim = bdims->second.front();
-                bdims->second.pop_front();
-                set_broadcast_dim(dimensions[bdim], missing_axis);
-            }
-            else
-            {
-                auto next = std::find_if(std::next(it), sub->end(), [&](const dimension::sub& s) {
-                    if(s.len != 1)
-                        return true;
-                    if(s.axis.empty())
-                        return true;
-                    return s.axis.front() > missing_axis;
-                });
-                sub->insert(next, missing_sub);
-            }
-            // Update last_axis if this is inserted afterwards
-            if(missing_axis > last_axis.front())
-                last_axis = {missing_axis};
-        }
-        else
-        {
-            // Search for the subdimension that has the next axis and try to
-            // insert the axis before it will be in order.
-            auto [sub, it, prev] = find_subdimension_with_prev(*this, [&](const dimension::sub& s) {
-                if(s.origin_axis().empty())
-                    return false;
-                if(s.origin_axis().front() != next_axis)
-                    return false;
-                if(s.origin_axis().size() == 1)
-                    return true;
-                assert(s.origin_axis().size() == 2);
-                return s.origin_axis().back() == 0;
-            });
-            bool in_order        = false;
-            if(prev.has_value() and not(*prev)->origin_axis().empty())
-                in_order = (*prev)->origin_axis().front() == missing_axis - 1;
-            // If the axis is not inorder then see if we can find a broadcast axis to place it
-            auto bdims =
-                in_order ? broadcast_dims_map.end() : broadcast_dims_map.upper_bound(missing_axis);
-            if(bdims != broadcast_dims_map.end() and not bdims->second.empty())
-            {
-                auto bdim = bdims->second.front();
-                bdims->second.pop_front();
-                set_broadcast_dim(dimensions[bdim], missing_axis);
-            }
-            else
-            {
-                sub->insert(it, missing_sub);
-            }
-        }
-    }
+    insert_missing_axes(*this, missing_axes, last_axis);
 
     collapse_1_dims(dimensions);
 }
@@ -2346,10 +2385,10 @@ std::size_t shape_transform_descriptor::elements() const
 std::vector<std::size_t>
 shape_transform_descriptor::common_dims(const std::vector<std::size_t>& input_dims) const
 {
-    // Rebasing can move a broadcast onto an axis, so the lens are only known
-    // from the rebased descriptor
+    // Rebasing can move a broadcast onto an axis or squeeze an axis into a
+    // common dimension, so the lens are of the rebased common dimensions
     if(not input_dims.empty())
-        return this->rebase(input_dims).common_dims();
+        return this->to_common_from_src().rebase(input_dims).lens();
     std::vector<std::size_t> result;
     transform(get_all_subdimensions(dimensions),
               std::back_inserter(result),

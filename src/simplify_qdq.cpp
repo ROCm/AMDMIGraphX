@@ -815,6 +815,7 @@ struct remove_qdq_pairs
     {
         instruction_ref input;
         std::vector<operation> ops;
+        bool pack_fp4 = false;
     };
 
     static bool is_pack_unpack_op(instruction_ref ins)
@@ -842,7 +843,7 @@ struct remove_qdq_pairs
     static std::optional<qdq_replacement> find_replacement(instruction_ref dq_ins,
                                                            instruction_ref q_ins)
     {
-        qdq_replacement replacement{q_ins->inputs().front(), {}};
+        qdq_replacement replacement{q_ins->inputs().front(), {}, false};
         auto input_path = get_input_path(dq_ins->inputs().front());
         auto q_pos      = std::find(input_path.begin(), input_path.end(), q_ins);
         if(q_pos == input_path.end())
@@ -857,6 +858,7 @@ struct remove_qdq_pairs
             return std::nullopt;
         }
 
+        replacement.pack_fp4 = pack_fp4_path;
         if(not pack_fp4_path)
         {
             std::vector<instruction_ref> replay_instructions;
@@ -884,17 +886,23 @@ struct remove_qdq_pairs
     }
 
     // Every use of dq_ins reaches a quantizelinear like q_ins through ops that only move data.
-    // A per-channel scale must reach it directly: moving data can change the channel axis.
+    // A per-channel scale must reach it directly, on the same axis: is_same_scale_zero compares
+    // values only. An instruction without uses is an implicit module output.
     static bool is_requantized_on_all_uses(instruction_ref dq_ins, instruction_ref q_ins)
     {
+        const auto& scale     = dq_ins->inputs().at(1);
         const bool per_tensor = std::all_of(dq_ins->inputs().begin() + 1,
                                             dq_ins->inputs().end(),
                                             [](auto x) { return x->get_shape().scalar(); });
         return fix<bool>([&](auto self, instruction_ref ins) -> bool {
+            if(ins->outputs().empty())
+                return false;
             return std::all_of(ins->outputs().begin(), ins->outputs().end(), [&](auto out) {
                 if(out->name() == "quantizelinear")
                     return out->inputs().front() == ins and
                            out->get_shape().type() == q_ins->get_shape().type() and
+                           (per_tensor or
+                            out->inputs().at(1)->get_shape() == scale->get_shape()) and
                            is_same_scale_zero(dq_ins, out);
                 return per_tensor and moves_data(out, ins) and self(out);
             });
@@ -922,12 +930,13 @@ struct remove_qdq_pairs
         {
             return;
         }
-        if(only_exact and not is_requantized_on_all_uses(dq_ins, q_ins))
+        auto replacement = find_replacement(dq_ins, q_ins);
+        if(not replacement.has_value())
         {
             return;
         }
-        auto replacement = find_replacement(dq_ins, q_ins);
-        if(not replacement.has_value())
+        // pack_fp4 does the rounding, which a downstream quantizelinear does not repeat
+        if(only_exact and (replacement->pack_fp4 or not is_requantized_on_all_uses(dq_ins, q_ins)))
         {
             return;
         }

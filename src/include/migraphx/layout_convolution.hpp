@@ -54,6 +54,10 @@ struct MIGRAPHX_EXPORT layout_convolution
     // Restrict the output-channels-last weight layout to these types; empty
     // applies to all types.
     std::vector<shape::type_t> output_channels_last_types = {};
+    // Only used with channels_auto: score each candidate layout by the bytes its runtime
+    // copies move, allowing two copies of each parameter's bytes. When false, score by the
+    // number of copies, allowing two copies per parameter.
+    bool weigh_copies_by_bytes = true;
     std::string name() const { return "layout_convolution"; }
     void apply(module_pass_manager& mpm) const;
     // Applies this->order, which must be resolved to channels_first or channels_last.

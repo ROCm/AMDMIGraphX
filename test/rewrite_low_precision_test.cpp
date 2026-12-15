@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -152,6 +152,24 @@ TEST_CASE(no_simplify_x_mul_y_div)
         auto pow = m1.add_instruction(migraphx::make_op("mul"), x, y);
         auto div = m1.add_instruction(migraphx::make_op("div"), pow, n);
         m1.add_instruction(pass_op{}, div);
+    }
+    auto m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(no_simplify_x_square_div_convert_float)
+{
+    migraphx::module m1;
+    {
+        auto x = m1.add_parameter("x", {migraphx::shape::half_type, {1}});
+        auto n = m1.add_literal(migraphx::half{5.0f});
+
+        auto pow     = m1.add_instruction(migraphx::make_op("mul"), x, x);
+        auto div     = m1.add_instruction(migraphx::make_op("div"), pow, n);
+        auto convert = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), div);
+        m1.add_instruction(pass_op{}, convert);
     }
     auto m2 = m1;
     run_pass(m1);

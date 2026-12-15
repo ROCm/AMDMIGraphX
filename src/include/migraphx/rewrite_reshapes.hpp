@@ -440,10 +440,15 @@ struct rewrite_reshapes
             auto dims2  = T::base_dims(x_ins);
             bool rebase = broadcasts_to_inputs(input_ins, x_ins);
             auto desc   = chain_descriptor(x_ins, input_ins);
-            if(rebase)
-                desc = desc.rebase(dims2);
             if(desc.empty())
                 return;
+            // Rebasing can move a broadcast onto an axis of x, so its common dims
+            // and axes both come from a copy rebased onto its inputs
+            auto x_desc = desc.rebase(dims2);
+            if(x_desc.empty())
+                return;
+            if(rebase)
+                desc = x_desc;
 
             // A pointwise expanding into ins is moved into the common dims,
             // where the next fusion absorbs it
@@ -453,11 +458,6 @@ struct rewrite_reshapes
                desc.elements() != (rebase ? elements(dims2) : x_ins->get_shape().elements()))
                 return;
 
-            // Rebasing can move a broadcast onto an axis of x, so the common
-            // dims and axes of x are both read from the rebased descriptor
-            auto x_desc = rebase ? desc : desc.rebase(dims2);
-            if(x_desc.empty())
-                return;
             auto x_axes_map = x_desc.common_axes_map_from_src();
             // cppcheck-suppress knownConditionTrueFalse
             if(not supports(x_ins, x_desc.common_dims(), x_axes_map))

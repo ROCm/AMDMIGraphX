@@ -219,8 +219,8 @@ TEST_CASE(rebase_unsqueeze_unit_axis)
     EXPECT(desc.to_dst_from_common().generate() == ops{make_op("squeeze", {{"axes", {1}}})});
 }
 
-// Rebasing a unit axis that an unsqueeze split as a broadcast keeps the
-// units after it, so the source is unsqueezed without a transpose
+// A broadcast rebase of an axis split into units keeps the units after it,
+// so the source is unsqueezed without a transpose
 TEST_CASE(rebase_broadcast_unsqueeze_unit_axis)
 {
     auto desc = make_simple_descriptor({2, 32, 1}, make_op("unsqueeze", {{"axes", {3, 4}}}))
@@ -233,8 +233,8 @@ TEST_CASE(rebase_broadcast_unsqueeze_unit_axis)
            ops{make_op("unsqueeze", {{"axes", {3, 4}}})});
 }
 
-// Two unit axes split as broadcasts of the same length each keep their own
-// broadcast, so the source isnt transposed
+// Two split unit axes rebased as broadcasts of the same length each keep
+// their own, so the source isnt transposed
 TEST_CASE(rebase_broadcast_unsqueeze_two_unit_axes)
 {
     auto desc = make_simple_descriptor({2, 1, 1},

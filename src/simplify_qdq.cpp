@@ -642,42 +642,6 @@ bool precedes(Iterator x, Iterator y, Iterator last)
     return any_of(iterator_for(r), [&](auto it) { return it == y; });
 }
 
-struct match_qlinear_reused
-{
-    auto matcher() const
-    {
-        return match::name("quantizelinear")(
-            match::used_once(), match::arg(0)(match::none_of(match::used_once()).bind("x")));
-    }
-
-    void apply(module& m, const match::matcher_result& r) const
-    {
-        auto ins   = r.result;
-        auto x_ins = r.instructions["x"];
-        assert(ins != x_ins);
-        // A pair kept by remove_qdq_pairs rounds only its own uses
-        if(ins->outputs().empty() or ins->outputs().front()->name() == "dequantizelinear")
-            return;
-
-        auto dq_inputs = ins->inputs();
-        dq_inputs[0]   = ins;
-        auto outputs   = x_ins->outputs();
-        if(outputs.size() != 2)
-            return;
-        for(auto output : outputs)
-        {
-            if(output->name() == "quantizelinear")
-                continue;
-            if(not output->get_operator().attributes().contains("pointwise"))
-                continue;
-            if(not precedes(ins, output, m.end()))
-                continue;
-            auto dq = m.insert_instruction(std::next(ins), make_op("dequantizelinear"), dq_inputs);
-            instruction::replace_argument(output, x_ins, dq);
-        }
-    }
-};
-
 struct match_concat_qlinear
 {
     auto matcher() const
@@ -894,7 +858,11 @@ struct remove_qdq_pairs
         const bool per_tensor = std::all_of(dq_ins->inputs().begin() + 1,
                                             dq_ins->inputs().end(),
                                             [](auto x) { return x->get_shape().scalar(); });
+        std::unordered_set<instruction_ref> visited;
         return fix<bool>([&](auto self, instruction_ref ins) -> bool {
+            // A failure anywhere fails the whole walk, so a revisit can pass
+            if(not visited.insert(ins).second)
+                return true;
             if(ins->outputs().empty())
                 return false;
             return std::all_of(ins->outputs().begin(), ins->outputs().end(), [&](auto out) {
@@ -909,9 +877,18 @@ struct remove_qdq_pairs
         })(dq_ins);
     }
 
+    // The data is input 0, or any input of a concat. Other inputs can be indices, a condition or an
+    // output buffer, and a pointwise op (where) selects with any of its inputs.
     static bool moves_data(instruction_ref ins, instruction_ref input)
     {
-        return ins->get_operator().attributes().get("moves_data", false) or
+        const auto& inputs    = ins->inputs();
+        const auto attributes = ins->get_operator().attributes();
+        if(attributes.contains("pointwise"))
+            return false;
+        if(ins->name() != "concat" and
+           (inputs.front() != input or std::count(inputs.begin(), inputs.end(), input) != 1))
+            return false;
+        return attributes.get("moves_data", false) or
                contains(instruction::get_output_alias(ins, true), input);
     }
 
@@ -1002,6 +979,51 @@ struct match_find_quantizable_pooling
         inputs[1]     = m.insert_instruction(
             q, make_op("multibroadcast", {{"out_lens", new_pool->get_shape().lens()}}), one);
         m.replace_instruction(q, m.insert_instruction(q, q->get_operator(), inputs));
+    }
+};
+
+struct match_qlinear_reused
+{
+    static bool feeds_dequantize(instruction_ref ins)
+    {
+        if(ins->outputs().size() != 1)
+            return false;
+        auto out = ins->outputs().front();
+        return out->name() == "dequantizelinear" or
+               (remove_qdq_pairs::is_skip_op(out) and feeds_dequantize(out));
+    }
+
+    auto matcher() const
+    {
+        return match::name("quantizelinear")(
+            match::used_once(), match::arg(0)(match::none_of(match::used_once()).bind("x")));
+    }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto ins   = r.result;
+        auto x_ins = r.instructions["x"];
+        assert(ins != x_ins);
+        // A pair kept by remove_qdq_pairs rounds only its own uses
+        if(feeds_dequantize(ins))
+            return;
+
+        auto dq_inputs = ins->inputs();
+        dq_inputs[0]   = ins;
+        auto outputs   = x_ins->outputs();
+        if(outputs.size() != 2)
+            return;
+        for(auto output : outputs)
+        {
+            if(output->name() == "quantizelinear")
+                continue;
+            if(not output->get_operator().attributes().contains("pointwise"))
+                continue;
+            if(not precedes(ins, output, m.end()))
+                continue;
+            auto dq = m.insert_instruction(std::next(ins), make_op("dequantizelinear"), dq_inputs);
+            instruction::replace_argument(output, x_ins, dq);
+        }
     }
 };
 

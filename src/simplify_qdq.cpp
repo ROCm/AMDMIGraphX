@@ -40,6 +40,7 @@
 #include <migraphx/op/concat.hpp>
 #include <migraphx/register_op.hpp>
 #include <migraphx/fp8_types.hpp>
+#include <migraphx/functional.hpp>
 #include <migraphx/match/dq_helpers.hpp>
 #include <migraphx/reshape_dims.hpp>
 #include <algorithm>
@@ -654,6 +655,9 @@ struct match_qlinear_reused
         auto ins   = r.result;
         auto x_ins = r.instructions["x"];
         assert(ins != x_ins);
+        // A pair kept by remove_qdq_pairs rounds only its own uses
+        if(ins->outputs().empty() or ins->outputs().front()->name() == "dequantizelinear")
+            return;
 
         auto dq_inputs = ins->inputs();
         dq_inputs[0]   = ins;
@@ -679,8 +683,10 @@ struct match_concat_qlinear
     auto matcher() const
     {
         auto any_pointwise_input = match::any_of[match::inputs()](match::pointwise());
-        return match::name("quantizelinear")(match::arg(0)(
-            match::name("concat")(match::used_once(), any_pointwise_input).bind("cat")));
+        return match::name("quantizelinear")(
+            match::nargs(3),
+            match::arg(0)(
+                match::name("concat")(match::used_once(), any_pointwise_input).bind("cat")));
     }
     auto get_slices(instruction_ref cat_ins) const
     {
@@ -877,77 +883,28 @@ struct remove_qdq_pairs
         return replacement;
     }
 
-    static bool is_uniform(instruction_ref ins)
-    {
-        if(contains({"broadcast", "multibroadcast"}, ins->name()))
-            ins = ins->inputs().front();
-        auto a = ins->eval();
-        if(a.empty())
-            return false;
-        bool result = false;
-        a.visit([&](auto t) {
-            result =
-                std::all_of(t.begin(), t.end(), [&](auto x) { return float_equal(x, t.front()); });
-        });
-        return result;
-    }
-
-    // Quantizing after these ops gives the same result whether or not their input is already
-    // quantized: they move or select values, or are monotonic and keep zero (relu, max pooling).
-    static bool commutes_with_quantize(instruction_ref ins)
-    {
-        if(ins->name() == "pooling")
-            return ins->get_operator().to_value().at("mode").to<op::pooling_mode>() ==
-                   op::pooling_mode::max;
-        return contains({"broadcast",
-                         "concat",
-                         "contiguous",
-                         "flatten",
-                         "multibroadcast",
-                         "relu",
-                         "reshape",
-                         "reshape_lazy",
-                         "slice",
-                         "squeeze",
-                         "transpose",
-                         "unsqueeze"},
-                        ins->name());
-    }
-
-    // Every use of dq_ins reaches a quantizelinear like q_ins through ops that commute with
-    // quantization. A per-channel scale only lines up with the downstream one through
-    // elementwise ops.
+    // Every use of dq_ins reaches a quantizelinear like q_ins through ops that only move data.
+    // A per-channel scale must reach it directly: moving data can change the channel axis.
     static bool is_requantized_on_all_uses(instruction_ref dq_ins, instruction_ref q_ins)
     {
-        const auto& dq_inputs = dq_ins->inputs();
-        const bool uniform    = std::all_of(
-            dq_inputs.begin() + 1, dq_inputs.end(), [](auto x) { return is_uniform(x); });
-        std::vector<instruction_ref> stack = {dq_ins};
-        std::unordered_set<instruction_ref> visited;
-        while(not stack.empty())
-        {
-            auto ins = stack.back();
-            stack.pop_back();
-            if(not visited.insert(ins).second)
-                continue;
-            for(auto out : ins->outputs())
-            {
+        const bool per_tensor = std::all_of(dq_ins->inputs().begin() + 1,
+                                            dq_ins->inputs().end(),
+                                            [](auto x) { return x->get_shape().scalar(); });
+        return fix<bool>([&](auto self, instruction_ref ins) -> bool {
+            return std::all_of(ins->outputs().begin(), ins->outputs().end(), [&](auto out) {
                 if(out->name() == "quantizelinear")
-                {
-                    if(out->inputs().front() != ins or
-                       out->get_shape().type() != q_ins->get_shape().type() or
-                       not is_same_scale_zero(dq_ins, out))
-                        return false;
-                    continue;
-                }
-                if(not commutes_with_quantize(out))
-                    return false;
-                if(not uniform and not contains({"contiguous", "relu"}, out->name()))
-                    return false;
-                stack.push_back(out);
-            }
-        }
-        return true;
+                    return out->inputs().front() == ins and
+                           out->get_shape().type() == q_ins->get_shape().type() and
+                           is_same_scale_zero(dq_ins, out);
+                return per_tensor and moves_data(out, ins) and self(out);
+            });
+        })(dq_ins);
+    }
+
+    static bool moves_data(instruction_ref ins, instruction_ref input)
+    {
+        return ins->get_operator().attributes().get("moves_data", false) or
+               contains(instruction::get_output_alias(ins, true), input);
     }
 
     auto matcher() const

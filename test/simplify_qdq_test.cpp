@@ -4177,17 +4177,10 @@ TEST_CASE(qdq_add_relu_keeps_pairs)
     EXPECT(m1 == m2);
 }
 
-TEST_CASE(qdq_max_pool_removes_pair)
+TEST_CASE(qdq_max_pool_keeps_pair)
 {
-    // The quantizelinear after the max pooling and relu applies the same rounding and clip
+    // Max pooling does more than move data, so the pair before it stays
     migraphx::shape s{migraphx::shape::float_type, {1, 4, 4, 4}};
-    auto pool_op = migraphx::make_op("pooling",
-                                     {{"mode", migraphx::op::pooling_mode::max},
-                                      {"padding", {0, 0, 0, 0}},
-                                      {"stride", {2, 2}},
-                                      {"lengths", {2, 2}},
-                                      {"dilations", {1, 1}}});
-
     migraphx::module m1;
     {
         auto x     = m1.add_parameter("x", s);
@@ -4195,25 +4188,18 @@ TEST_CASE(qdq_max_pool_removes_pair)
         auto zero  = m1.add_literal(std::int8_t{1});
         auto q1    = add_quantize_op(m1, "quantizelinear", x, scale, zero);
         auto d1    = add_quantize_op(m1, "dequantizelinear", q1, scale, zero);
-        auto pool  = m1.add_instruction(pool_op, d1);
-        auto relu  = m1.add_instruction(migraphx::make_op("relu"), pool);
-        auto q2    = add_quantize_op(m1, "quantizelinear", relu, scale, zero);
+        auto pool  = m1.add_instruction(migraphx::make_op("pooling",
+                                                          {{"mode", migraphx::op::pooling_mode::max},
+                                                           {"padding", {0, 0, 0, 0}},
+                                                           {"stride", {2, 2}},
+                                                           {"lengths", {2, 2}},
+                                                           {"dilations", {1, 1}}}),
+                                       d1);
+        auto q2    = add_quantize_op(m1, "quantizelinear", pool, scale, zero);
         auto d2    = add_quantize_op(m1, "dequantizelinear", q2, scale, zero);
         m1.add_return({d2});
     }
-
-    migraphx::module m2;
-    {
-        auto x     = m2.add_parameter("x", s);
-        auto scale = m2.add_literal(0.5f);
-        auto zero  = m2.add_literal(std::int8_t{1});
-        auto pool  = m2.add_instruction(pool_op, x);
-        auto relu  = m2.add_instruction(migraphx::make_op("relu"), pool);
-        auto q2    = add_quantize_op(m2, "quantizelinear", relu, scale, zero);
-        auto d2    = add_quantize_op(m2, "dequantizelinear", q2, scale, zero);
-        m2.add_return({d2});
-    }
-
+    migraphx::module m2 = m1;
     run_pass(m1);
     EXPECT(m1 == m2);
 }
@@ -4282,6 +4268,45 @@ TEST_CASE(qdq_per_channel_transpose_keeps_pair)
     }
     migraphx::module m2 = m1;
 
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(qdq_kept_pair_not_reused)
+{
+    // The returned pair is kept, and relu(x) must still read x unrounded
+    migraphx::shape s{migraphx::shape::float_type, {1, 4, 2, 2}};
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto scale = m1.add_literal(0.5f);
+        auto zero  = m1.add_literal(std::int8_t{1});
+        auto q     = add_quantize_op(m1, "quantizelinear", x, scale, zero);
+        auto d     = add_quantize_op(m1, "dequantizelinear", q, scale, zero);
+        auto relu  = m1.add_instruction(migraphx::make_op("relu"), x);
+        m1.add_return({d, relu});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(qdq_kept_concat_pair_no_zero_point)
+{
+    // The kept quantizelinear after the concat has no zero point
+    migraphx::shape s{migraphx::shape::float_type, {1, 4, 2, 2}};
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto y     = m1.add_parameter("y", s);
+        auto scale = m1.add_literal(0.5f);
+        auto relu  = m1.add_instruction(migraphx::make_op("relu"), y);
+        auto cat   = m1.add_instruction(migraphx::make_op("concat", {{"axis", 1}}), x, relu);
+        auto q     = add_quantize_op(m1, "quantizelinear", cat, scale);
+        auto d     = add_quantize_op(m1, "dequantizelinear", q, scale);
+        m1.add_return({d});
+    }
+    migraphx::module m2 = m1;
     run_pass(m1);
     EXPECT(m1 == m2);
 }

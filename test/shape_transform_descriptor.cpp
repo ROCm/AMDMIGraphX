@@ -233,6 +233,25 @@ TEST_CASE(rebase_broadcast_unsqueeze_unit_axis)
            ops{make_op("unsqueeze", {{"axes", {3, 4}}})});
 }
 
+// Two unit axes split as broadcasts of the same length each keep their own
+// broadcast, so the source isnt transposed
+TEST_CASE(rebase_broadcast_unsqueeze_two_unit_axes)
+{
+    auto desc = make_simple_descriptor({2, 1, 1},
+                                       make_op("unsqueeze", {{"axes", {3}}}),
+                                       make_op("transpose", {{"permutation", {0, 2, 3, 1}}}),
+                                       make_op("unsqueeze", {{"axes", {4}}}),
+                                       make_op("transpose", {{"permutation", {0, 3, 4, 1, 2}}}))
+                    .rebase({2, 4, 4}, true);
+    EXPECT(not desc.empty());
+    EXPECT(get_final_lens(desc) == final_lens{2, 4, 1, 4, 1});
+    EXPECT(desc.find_broadcasted_axes() == std::set<std::size_t>{1, 2});
+    EXPECT(desc.common_axes_map_from_src() == axes_map{{0}, {1, 2}, {3, 4}});
+    EXPECT(desc.common_dims({2, 4, 4}) == final_lens{2, 4, 1, 4, 1});
+    EXPECT(desc.to_common_from_src().generate({2, 4, 4}) ==
+           ops{make_op("unsqueeze", {{"axes", {2, 4}}})});
+}
+
 // A broadcast of the same length as the rebased axis takes that axis, so the
 // common dims follow the rebase instead of lengthening a unit of the axis
 TEST_CASE(common_dims_unsqueeze_unit_axis_broadcast)

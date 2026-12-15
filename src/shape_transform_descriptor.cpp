@@ -375,13 +375,15 @@ struct rebase_ambiguity_resolver
 
     private:
     // The unit subdimensions a split adds stay unit for any length of the
-    // axis, so only its other subdimensions take part in rebasing it
+    // axis, so only its other subdimensions take part in rebasing it. An axis
+    // of only units is kept whole for rebase_axis
     static void drop_unit_splits(axes_map_t& axes_map)
     {
         std::for_each(axes_map.begin(), axes_map.end(), [](auto& p) {
             auto& subs = p.second;
-            auto start = is_unit_split_axis(subs) ? std::next(subs.begin()) : subs.begin();
-            subs.erase(std::remove_if(start, subs.end(), &is_unit_split), subs.end());
+            if(is_unit_split_axis(subs))
+                return;
+            subs.erase(std::remove_if(subs.begin(), subs.end(), &is_unit_split), subs.end());
         });
     }
 
@@ -908,6 +910,18 @@ static bool rebase_axis(const std::vector<dimension::sub*>& subs, std::size_t di
             subs.front()->hide();
         else
             subs.front()->expose();
+    }
+    else if(is_unit_split_axis(subs))
+    {
+        // The first unit takes the length. As a broadcast the other units are
+        // hidden with it, otherwise simplify gives the axis to the visible
+        // units and the broadcast loses it
+        subs.front()->len = dim;
+        if(broadcast)
+        {
+            for(auto* sub : subs)
+                sub->hide();
+        }
     }
     else if(dim == visible_len(subs))
     {

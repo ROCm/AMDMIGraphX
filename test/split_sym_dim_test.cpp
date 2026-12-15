@@ -5283,16 +5283,16 @@ TEST_CASE(split_sym_dim_dyn_concat_count_root)
 TEST_CASE(split_sym_dim_static_code_after_block)
 {
     // The code after the block has fixed shapes: a weight broadcast to literal symbolic dims and
-    // transposed, and a parameter of fixed symbolic shape. It is re-emitted in static form, and
-    // the parameter, which cannot be, is copied to a static shape.
+    // transposed, and a bias broadcast along axis 1. The bias parameter is copied to a static
+    // shape before the broadcast.
     auto n = var("n", {1, 2}, {1, 2});
-    migraphx::shape fixed_shape{migraphx::shape::float_type, {dd{lit(1)}, dd{lit(4)}}};
+    migraphx::shape bias_shape{migraphx::shape::float_type, {dd{lit(4)}}};
     auto weight_dims = std::vector<dd>{dd{lit(4)}, dd{lit(4)}};
     migraphx::program p;
     auto& m = *p.get_main_module();
     auto x =
         m.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}});
-    auto b = m.add_parameter("b", fixed_shape);
+    auto b = m.add_parameter("b", bias_shape);
     auto w = m.add_literal(
         migraphx::generate_literal(migraphx::shape{migraphx::shape::float_type, {4, 4}}, 1));
     auto reduced = m.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), x);
@@ -5301,7 +5301,12 @@ TEST_CASE(split_sym_dim_static_code_after_block)
         w);
     auto wt   = m.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), wb);
     auto proj = m.add_instruction(migraphx::make_op("dot"), reduced, wt);
-    m.add_return({m.add_instruction(migraphx::make_op("add"), proj, b)});
+    auto bias = m.add_instruction(
+        migraphx::make_op(
+            "broadcast",
+            {{"axis", 1}, {"out_dyn_dims", migraphx::to_value(proj->get_shape().dyn_dims())}}),
+        b);
+    m.add_return({m.add_instruction(migraphx::make_op("add"), proj, bias)});
 
     run_pass(p);
 
@@ -5319,7 +5324,7 @@ TEST_CASE(split_sym_dim_static_code_after_block)
     auto& em     = *expected.get_main_module();
     auto expected_x =
         em.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}});
-    auto expected_b = em.add_parameter("b", fixed_shape);
+    auto expected_b = em.add_parameter("b", bias_shape);
     auto expected_w = em.add_literal(
         migraphx::generate_literal(migraphx::shape{migraphx::shape::float_type, {4, 4}}, 1));
     auto select = em.add_instruction(
@@ -5335,7 +5340,9 @@ TEST_CASE(split_sym_dim_static_code_after_block)
     auto ewt   = em.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), ewb);
     auto eproj = em.add_instruction(migraphx::make_op("dot"), out, ewt);
     auto eb    = em.add_instruction(migraphx::make_op("fixed_pad"), expected_b);
-    em.add_return({em.add_instruction(migraphx::make_op("add"), eproj, eb)});
+    auto ebias =
+        em.add_instruction(migraphx::make_op("broadcast", {{"axis", 1}, {"out_lens", {1, 4}}}), eb);
+    em.add_return({em.add_instruction(migraphx::make_op("add"), eproj, ebias)});
 
     EXPECT(matches_expected(p, expected));
 }

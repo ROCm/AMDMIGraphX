@@ -26,7 +26,13 @@
 #include <migraphx/instruction.hpp>
 #include <migraphx/builtin.hpp>
 #include <migraphx/module.hpp>
+#include <migraphx/op/if_op.hpp>
+#include <migraphx/pass_manager.hpp>
+#include <migraphx/iterator_for.hpp>
 #include <migraphx/ranges.hpp>
+#include <algorithm>
+#include <iterator>
+#include <utility>
 #include <map>
 #include <cmath>
 
@@ -50,6 +56,42 @@ void sort_params(std::vector<instruction_ref>& params)
                   const auto& param = any_cast<const builtin::param&>(ins->get_operator());
                   return param.parameter;
               }));
+}
+
+std::vector<if_call> get_if_calls(module_pass_manager& mpm)
+{
+    std::vector<if_call> calls;
+    auto* branch = &mpm.get_module();
+    for(auto* parent : mpm.get_parent_modules())
+    {
+        for(auto ins : iterator_for(*parent))
+        {
+            if(not contains(ins->module_inputs(), branch) or ins->name() != "if")
+                continue;
+            auto names       = op::if_op::get_parameter_names(ins->module_inputs());
+            const auto& args = ins->inputs();
+            if(names.size() + 1 != args.size())
+                MIGRAPHX_THROW("IF: parameter count does not match arguments");
+            auto& call = calls.emplace_back(if_call{parent, ins, {}});
+            std::transform(names.begin(),
+                           names.end(),
+                           std::next(args.begin()),
+                           std::inserter(call.args, call.args.end()),
+                           [](const auto& name, auto arg) { return std::make_pair(name, arg); });
+        }
+    }
+    return calls;
+}
+
+void if_call::update() const
+{
+    if(args.size() + 1 == ins->inputs().size())
+        return;
+    std::vector<instruction_ref> inputs{ins->inputs().front()};
+    std::transform(args.begin(), args.end(), std::back_inserter(inputs), [](const auto& entry) {
+        return entry.second;
+    });
+    parent->replace_instruction(ins, ins->get_operator(), inputs, ins->module_inputs());
 }
 
 template <class F>

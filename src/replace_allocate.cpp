@@ -37,7 +37,6 @@
 #include <migraphx/instruction_traversal.hpp>
 #include <migraphx/shape_transform_descriptor.hpp>
 #include <algorithm>
-#include <map>
 #include <numeric>
 
 namespace migraphx {
@@ -319,28 +318,6 @@ void insert_copy(module& m,
         m.replace_return(returns);
 }
 
-void insert_submod_allocations(instruction_ref ins, module& mod, const allocation_model& model)
-{
-    std::vector<instruction_ref> inputs = ins->inputs();
-    std::vector<module_ref> mod_args    = ins->module_inputs();
-
-    std::map<std::string, shape> name_shapes;
-    for(const auto& smod : mod_args)
-    {
-        auto ps = smod->get_parameter_shapes();
-        name_shapes.insert(ps.begin(), ps.end());
-    }
-
-    for(const auto& pn : name_shapes)
-    {
-        const auto& s = pn.second;
-        instruction_ref output{};
-        output = mod.insert_instruction(ins, model.allocate(s));
-        inputs.push_back(output);
-    }
-
-    mod.replace_instruction(ins, ins->get_operator(), inputs, mod_args);
-}
 } // namespace
 
 void replace_allocate::apply(module_pass_manager& mpm) const
@@ -349,17 +326,10 @@ void replace_allocate::apply(module_pass_manager& mpm) const
     module_ref root_module = mpm.get_root_module();
     bool is_root           = *root_module == m;
     bool root_offload_copy = is_root ? this->offload_copy : false;
-    // Adjust allocations before replacing
-    for(auto ins : iterator_for(m))
-    {
-        // check if allocations from submodules need to be inserted
-        // for now, only the "if" operator is affected
-        if(ins->name() != "if")
-            continue;
-        insert_submod_allocations(ins, m, model);
-    }
+    std::vector<if_call> calls;
     if(not root_offload_copy and model.needs_out_params())
     {
+        calls             = get_if_calls(mpm);
         bool output_bound = is_output_bound_module_input(root_module, &m);
         insert_copy(m, model, is_root or output_bound, not is_root and output_bound);
     }
@@ -374,6 +344,9 @@ void replace_allocate::apply(module_pass_manager& mpm) const
         if(not root_offload_copy and model.needs_out_params() and contains(mod_output_names, ins))
         {
             auto out_param = m.add_parameter(mod_output_names[ins], s);
+            for(auto& call : calls)
+                call.args.emplace(mod_output_names.at(ins),
+                                  call.parent->insert_instruction(call.ins, model.allocate(s)));
             if(contains(mod_output_debug_symbols, ins))
             {
                 m.add_debug_symbols(out_param, mod_output_debug_symbols[ins]);
@@ -386,6 +359,8 @@ void replace_allocate::apply(module_pass_manager& mpm) const
                                   make_op(model.name(), migraphx::value{{"shape", to_value(s)}}));
         }
     }
+    for(const auto& call : calls)
+        call.update();
 }
 
 } // namespace MIGRAPHX_INLINE_NS

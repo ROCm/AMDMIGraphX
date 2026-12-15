@@ -28,9 +28,10 @@
 #include <migraphx/make_op.hpp>
 #include <migraphx/module.hpp>
 #include <migraphx/operation.hpp>
-#include <migraphx/output_iterator.hpp>
 #include <migraphx/serialize.hpp>
 #include <migraphx/sym.hpp>
+#include <migraphx/pass_manager.hpp>
+#include <migraphx/param_utils.hpp>
 #include <migraphx/functional.hpp>
 
 #include <algorithm>
@@ -356,11 +357,64 @@ operation_replacement make_operation_replacement(const operation& op, const subs
     return result;
 }
 
+// An equality in one branch need not hold in the other. Give the branch its own
+// parameter and leave the enclosing value unchanged.
+void bind_branch_inputs(module_pass_manager& mpm,
+                        const std::vector<instruction_ref>& original,
+                        const substitutions& values,
+                        std::unordered_map<instruction_ref, instruction_ref>& replacements)
+{
+    auto calls = get_if_calls(mpm);
+    if(calls.empty())
+        return;
+
+    auto& m             = mpm.get_module();
+    const auto existing = m.get_parameter_names();
+    std::size_t next    = 0;
+    auto bind           = [&](instruction_ref arg) {
+        // Both branches can use the same argument if every call binds it.
+        for(const auto& [name, input] : calls.front().args)
+        {
+            if(input == arg and not contains(existing, name) and
+               all_of(calls, [&](const auto& call) {
+                   auto it = call.args.find(name);
+                   return it != call.args.end() and it->second == arg;
+               }))
+                return name;
+        }
+        while(
+            any_of(calls, [&](const auto& call) { return contains(call.args, param_name(next)); }))
+            ++next;
+        auto name = param_name(next++);
+        for(auto& call : calls)
+            call.args.emplace(name, arg);
+        return name;
+    };
+    for(auto ins : original)
+    {
+        for(auto arg : ins->inputs())
+        {
+            const auto& s = arg->get_shape();
+            if(not s.symbolic() or m.has_instruction(arg) or contains(replacements, arg))
+                continue;
+            auto canonical = substitute_shape(s, values);
+            if(canonical == s)
+                continue;
+            if(s.standard())
+                canonical = shape{canonical.type(), canonical.dyn_dims()};
+            replacements.emplace(arg, m.add_parameter(bind(arg), canonical));
+        }
+    }
+    for(const auto& call : calls)
+        call.update();
+}
+
 } // namespace
 
 // Unify mismatched symbolic dimensions that binary pointwise instructions require to be equal.
-void simplify_symbolic_dimensions::apply(module& m) const
+void simplify_symbolic_dimensions::apply(module_pass_manager& mpm) const
 {
+    auto& m = mpm.get_module();
     // Collect the required dimension relationships into equivalence sets before mutating the
     // module.
     expression_sets sets;
@@ -399,41 +453,7 @@ void simplify_symbolic_dimensions::apply(module& m) const
         if(contains({"@literal", "@param", "@outline", "@comment"}, ins->name()))
             replacements.emplace(ins, ins);
     }
-    // A submodule, such as a branch of an if, also reads values of its parent module. Equalities
-    // found here only hold in this module, so such a value keeps its shape in the parent and is
-    // read here as the canonical shape.
-    std::vector<instruction_ref> parent_values;
-    std::transform(original.begin(),
-                   original.end(),
-                   join_back_inserter(parent_values),
-                   [&](instruction_ref ins) {
-                       std::vector<instruction_ref> result;
-                       std::copy_if(ins->inputs().begin(),
-                                    ins->inputs().end(),
-                                    std::back_inserter(result),
-                                    [&](instruction_ref input) {
-                                        return not m.has_instruction(input) and
-                                               input->get_shape().symbolic();
-                                    });
-                       return result;
-                   });
-    for(auto input : parent_values)
-    {
-        const auto& s  = input->get_shape();
-        auto canonical = substitute_shape(s, values);
-        if(contains(replacements, input) or canonical == s)
-            continue;
-        auto pos  = m.begin();
-        auto read = input;
-        if(not s.standard())
-            read = m.insert_instruction(pos, make_op("contiguous"), read);
-        replacements.emplace(
-            input,
-            m.insert_instruction(
-                pos,
-                make_op("as_shape", {{"shape", to_value(shape{s.type(), canonical.dyn_dims()})}}),
-                read));
-    }
+    bind_branch_inputs(mpm, original, values, replacements);
     auto outputs = m.add_instructions(
         original,
         &replacements,

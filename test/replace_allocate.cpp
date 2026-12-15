@@ -240,6 +240,49 @@ TEST_CASE(if_allocate)
     }));
 }
 
+// The two output buffers sort on opposite sides of the argument bound by the caller.
+TEST_CASE(if_allocate_with_bound_argument)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    const migraphx::shape s{migraphx::shape::float_type, {5}};
+    auto cond  = mm->add_parameter("cond", migraphx::shape{migraphx::shape::bool_type});
+    auto data  = mm->add_parameter("data", s);
+    auto* left = p.create_module("a");
+    auto x     = left->add_parameter("middle", s);
+    auto first =
+        left->add_instruction(migraphx::make_op("allocate", {{"shape", migraphx::to_value(s)}}));
+    left->add_return({left->add_instruction(pass_op{}, first, x)});
+    auto* right = p.create_module("z");
+    auto y      = right->add_parameter("middle", s);
+    auto last =
+        right->add_instruction(migraphx::make_op("allocate", {{"shape", migraphx::to_value(s)}}));
+    right->add_return({right->add_instruction(pass_op{}, last, y)});
+    auto select = mm->add_instruction(migraphx::make_op("if"), {cond, data}, {left, right});
+    mm->add_return({select});
+
+    run_pass(p, allocation_with_out_model{}, true);
+
+    migraphx::program expected;
+    auto* main     = expected.get_main_module();
+    auto pred      = main->add_parameter("cond", migraphx::shape{migraphx::shape::bool_type});
+    auto value     = main->add_parameter("data", s);
+    auto* then_mod = expected.create_module("a");
+    auto lhs       = then_mod->add_parameter("middle", s);
+    auto out_a     = then_mod->add_parameter("a:#output_0", s);
+    then_mod->add_return({then_mod->add_instruction(pass_op{}, out_a, lhs)});
+    auto* else_mod = expected.create_module("z");
+    auto rhs       = else_mod->add_parameter("middle", s);
+    auto out_z     = else_mod->add_parameter("z:#output_0", s);
+    else_mod->add_return({else_mod->add_instruction(pass_op{}, out_z, rhs)});
+    auto buffer_z = main->add_instruction(allocation_with_out_model{}.allocate(s));
+    auto buffer_a = main->add_instruction(allocation_with_out_model{}.allocate(s));
+    auto result   = main->add_instruction(
+        migraphx::make_op("if"), {pred, buffer_a, value, buffer_z}, {then_mod, else_mod});
+    main->add_return({result});
+    EXPECT(p.sort() == expected.sort());
+}
+
 TEST_CASE(allocate_copy_with_out)
 {
     migraphx::shape s{migraphx::shape::float_type, {5}};

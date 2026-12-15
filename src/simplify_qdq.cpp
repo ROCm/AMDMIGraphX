@@ -850,11 +850,10 @@ struct remove_qdq_pairs
     }
 
     // Every use of dq_ins reaches a quantizelinear like q_ins through ops that only move data.
-    // A per-channel scale must reach it directly, on the same axis: is_same_scale_zero compares
-    // values only. An instruction without uses is an implicit module output.
+    // A per-channel scale or zero point must reach it directly, on the same axis:
+    // is_same_scale_zero compares values only. An instruction without uses is a module output.
     static bool is_requantized_on_all_uses(instruction_ref dq_ins, instruction_ref q_ins)
     {
-        const auto& scale     = dq_ins->inputs().at(1);
         const bool per_tensor = std::all_of(dq_ins->inputs().begin() + 1,
                                             dq_ins->inputs().end(),
                                             [](auto x) { return x->get_shape().scalar(); });
@@ -869,8 +868,13 @@ struct remove_qdq_pairs
                 if(out->name() == "quantizelinear")
                     return out->inputs().front() == ins and
                            out->get_shape().type() == q_ins->get_shape().type() and
-                           (per_tensor or
-                            out->inputs().at(1)->get_shape() == scale->get_shape()) and
+                           (per_tensor or std::equal(out->inputs().begin() + 1,
+                                                     out->inputs().end(),
+                                                     dq_ins->inputs().begin() + 1,
+                                                     dq_ins->inputs().end(),
+                                                     [](auto a, auto b) {
+                                                         return a->get_shape() == b->get_shape();
+                                                     })) and
                            is_same_scale_zero(dq_ins, out);
                 return per_tensor and moves_data(out, ins) and self(out);
             });
@@ -984,13 +988,18 @@ struct match_find_quantizable_pooling
 
 struct match_qlinear_reused
 {
+    // Any use of ins reaches a dequantizelinear through skip ops
     static bool feeds_dequantize(instruction_ref ins)
     {
-        if(ins->outputs().size() != 1)
-            return false;
-        auto out = ins->outputs().front();
-        return out->name() == "dequantizelinear" or
-               (remove_qdq_pairs::is_skip_op(out) and feeds_dequantize(out));
+        std::unordered_set<instruction_ref> visited;
+        return fix<bool>([&](auto self, instruction_ref i) -> bool {
+            if(not visited.insert(i).second)
+                return false;
+            return std::any_of(i->outputs().begin(), i->outputs().end(), [&](auto out) {
+                return out->name() == "dequantizelinear" or
+                       (remove_qdq_pairs::is_skip_op(out) and self(out));
+            });
+        })(ins);
     }
 
     auto matcher() const

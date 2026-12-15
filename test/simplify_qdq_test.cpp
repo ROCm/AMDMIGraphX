@@ -4412,6 +4412,63 @@ TEST_CASE(fp4x2_requantized_keeps_pair)
     EXPECT(m1 == m2);
 }
 
+TEST_CASE(qdq_zero_point_other_axis_keeps_pair)
+{
+    // The same zero point values on axis 1 and on axis 2 shift different elements
+    migraphx::shape s{migraphx::shape::float_type, {1, 2, 2}};
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto scale = m1.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), m1.add_literal(1.0f));
+        auto zero = m1.add_literal(migraphx::literal{{migraphx::shape::uint8_type, {2}}, {0, 100}});
+        auto zero1 = m1.add_instruction(
+            migraphx::make_op("broadcast", {{"axis", 1}, {"out_lens", s.lens()}}), zero);
+        auto zero2 = m1.add_instruction(
+            migraphx::make_op("broadcast", {{"axis", 2}, {"out_lens", s.lens()}}), zero);
+        auto q1 = m1.add_instruction(migraphx::make_op("quantizelinear"), x, scale, zero1);
+        auto d1 = m1.add_instruction(migraphx::make_op("dequantizelinear"), q1, scale, zero1);
+        auto q2 = m1.add_instruction(migraphx::make_op("quantizelinear"), d1, scale, zero2);
+        auto d2 = m1.add_instruction(migraphx::make_op("dequantizelinear"), q2, scale, zero2);
+        m1.add_return({d2});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(qdq_kept_split_pair_not_reused)
+{
+    // The kept pair's quantizelinear forks through skip ops to two dequantizelinears
+    migraphx::shape s{migraphx::shape::float_type, {1, 4, 2, 2}};
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto scale = m1.add_literal(1.0f);
+        auto zero  = m1.add_literal(std::int8_t{1});
+        auto q     = add_quantize_op(m1, "quantizelinear", x, scale, zero);
+        auto r     = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 16}}}), q);
+        std::vector<migraphx::instruction_ref> outs;
+        for(int i : {0, 8})
+        {
+            auto sl = m1.add_instruction(
+                migraphx::make_op("slice", {{"axes", {1}}, {"starts", {i}}, {"ends", {i + 8}}}), r);
+            outs.push_back(m1.add_instruction(
+                migraphx::make_op("dequantizelinear"),
+                sl,
+                m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {1, 8}}}),
+                                   scale),
+                m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {1, 8}}}),
+                                   zero)));
+        }
+        outs.push_back(m1.add_instruction(migraphx::make_op("relu"), x));
+        m1.add_return(outs);
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
 TEST_CASE(qdq_kept_reshaped_pair_not_reused)
 {
     // A reshape between the kept pair's quantizelinear and dequantizelinear

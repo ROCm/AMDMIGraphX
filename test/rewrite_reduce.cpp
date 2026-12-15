@@ -1994,4 +1994,48 @@ TEST_CASE(reduce_mean_sub_pow_half)
     EXPECT(m1.sort() == m2.sort());
 }
 
+TEST_CASE(sum_sub_square_where_half)
+{
+    migraphx::shape s{migraphx::shape::half_type, {2, 8}};
+    migraphx::shape bs{migraphx::shape::bool_type, {2, 8}};
+    migraphx::module m1;
+    {
+        auto x    = m1.add_parameter("x", s);
+        auto mask = m1.add_parameter("mask", bs);
+        auto zero = m1.add_literal(migraphx::literal{s.type(), {0}});
+        auto zerob =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), zero);
+        auto x2    = m1.add_instruction(migraphx::make_op("mul"), x, x);
+        auto a     = m1.add_instruction(migraphx::make_op("where"), mask, x2, zerob);
+        auto b     = m1.add_instruction(migraphx::make_op("where"), mask, x, zerob);
+        auto sum_a = m1.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), a);
+        auto sum_b = m1.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), b);
+        auto sum_b2 = m1.add_instruction(migraphx::make_op("mul"), sum_b, sum_b);
+        m1.add_return({m1.add_instruction(migraphx::make_op("sub"), sum_a, sum_b2)});
+    }
+    run_pass(m1);
+    migraphx::module m2;
+    {
+        auto x    = m2.add_parameter("x", s);
+        auto mask = m2.add_parameter("mask", bs);
+        auto zero = m2.add_literal(migraphx::literal{s.type(), {0}});
+        auto zerob =
+            m2.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), zero);
+        auto xf = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), x);
+        auto zerof = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), zerob);
+        auto x2     = m2.add_instruction(migraphx::make_op("mul"), xf, xf);
+        auto a      = m2.add_instruction(migraphx::make_op("where"), mask, x2, zerof);
+        auto b      = m2.add_instruction(migraphx::make_op("where"), mask, xf, zerof);
+        auto sum_a  = m2.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), a);
+        auto sum_b  = m2.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), b);
+        auto sum_b2 = m2.add_instruction(migraphx::make_op("mul"), sum_b, sum_b);
+        auto sub    = m2.add_instruction(migraphx::make_op("sub"), sum_a, sum_b2);
+        m2.add_return(
+            {m2.add_instruction(migraphx::make_op("convert", {{"target_type", s.type()}}), sub)});
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

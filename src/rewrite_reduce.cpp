@@ -835,14 +835,20 @@ struct find_low_precision_sum_sub_square
 
     void apply(module& m, const match::matcher_result& r) const
     {
-        auto ins  = r.result;
-        auto type = ins->get_shape().type();
-        if(contains({shape::float_type, shape::double_type}, type) or shape::is_integral(type))
+        auto ins   = r.result;
+        auto type  = ins->get_shape().type();
+        auto sum_a = r.instructions["sum_a"];
+        auto sum_b = r.instructions["sum_b"];
+        if(contains({shape::float_type, shape::double_type}, type) or shape::is_integral(type) or
+           sum_a == sum_b or shape::is_integral(sum_a->get_shape().type()) or
+           shape::is_integral(sum_b->get_shape().type()))
             return;
         // Each float instruction is inserted after the instruction that it replaces
         std::unordered_map<instruction_ref, instruction_ref> floats;
         std::function<instruction_ref(instruction_ref)> to_float = [&](instruction_ref i) {
-            if(i->get_shape().type() == shape::float_type)
+            // Bool and integral inputs (for example the condition of where) do not change
+            if(i->get_shape().type() == shape::float_type or
+               shape::is_integral(i->get_shape().type()))
                 return i;
             if(contains(floats, i))
                 return floats.at(i);
@@ -868,10 +874,10 @@ struct find_low_precision_sum_sub_square
                 sum, make_op("convert", {{"target_type", sum->get_shape().type()}}), sumf);
             return sumf;
         };
-        auto sum_a    = float_sum(r.instructions["sum_a"]);
-        auto sum_b    = float_sum(r.instructions["sum_b"]);
-        auto sum_b2   = m.insert_instruction(ins, make_op("mul"), sum_b, sum_b);
-        auto variance = m.insert_instruction(ins, make_op("sub"), sum_a, sum_b2);
+        auto sum_af   = float_sum(sum_a);
+        auto sum_bf   = float_sum(sum_b);
+        auto sum_b2   = m.insert_instruction(ins, make_op("mul"), sum_bf, sum_bf);
+        auto variance = m.insert_instruction(ins, make_op("sub"), sum_af, sum_b2);
         m.replace_instruction(ins, make_op("convert", {{"target_type", type}}), variance);
     }
 };

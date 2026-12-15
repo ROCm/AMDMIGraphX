@@ -128,6 +128,9 @@ struct backend_options
     std::vector<std::string> mlss_use_specific_ops = {};
     /// Where compiled kernels are cached between runs. Defaults to ``MIGRAPHX_BINARY_CACHE``.
     std::string binary_cache = binary_cache_settings{}.path;
+    /// A kernel cache searched after ``binary_cache`` and never written, such as one shipped
+    /// with an application.
+    std::string read_only_binary_cache = {};
     /// Compile even when a kernel could be reused, and fail if the two disagree.
     bool binary_cache_verify = false;
     // Enable the hipgraphify pass (wrap capturable runs in hip::graph ops).
@@ -168,6 +171,11 @@ struct backend_options
     bool hiprtc_disable_processes = false;
     // Fuse the concat_past_present kv-cache append into its producer kernel.
     bool eliminate_concat_past_present = true;
+    // Use the direct convolution kernel for every convolution it supports on any device,
+    // bypassing its profitability heuristic.
+    bool enable_direct_conv = false;
+    // Never use the direct convolution kernel.
+    bool disable_direct_conv = false;
     // Size cap, as a percentage of the GPU memory shortfall, up to which literals are staged
     // through scratch largest-first (fewest copies) rather than smallest-first (lowest peak).
     std::size_t literal_staging_peak_percent = 5;
@@ -192,6 +200,7 @@ struct backend_options
     {
         return pack(f(self.mlss_use_specific_ops, "mlss_use_specific_ops"),
                     f(self.binary_cache, "binary_cache"),
+                    f(self.read_only_binary_cache, "read_only_binary_cache"),
                     f(self.binary_cache_verify, "binary_cache_verify"),
                     f(self.mlir_use_specific_ops, "mlir_use_specific_ops"),
                     f(self.attn_max_head_dim, "attn_max_head_dim"),
@@ -205,6 +214,8 @@ struct backend_options
                     f(self.disable_range_based_splitting, "disable_range_based_splitting"),
                     f(self.hiprtc_disable_processes, "hiprtc_disable_processes"),
                     f(self.eliminate_concat_past_present, "eliminate_concat_past_present"),
+                    f(self.enable_direct_conv, "enable_direct_conv"),
+                    f(self.disable_direct_conv, "disable_direct_conv"),
                     f(self.literal_staging_peak_percent, "literal_staging_peak_percent"),
                     f(self.lds_carveout, "lds_carveout"),
                     f(self.mlir_num_ctas, "mlir_num_ctas"),
@@ -376,7 +387,9 @@ struct pipeline_factory
             dead_code_elimination{},
             enable_pass(disabled(MIGRAPHX_ENABLE_FULL_DYNAMIC{}), fuse_horizontal{}),
             dead_code_elimination{},
-            prefuse_ops{get_context()},
+            prefuse_ops{.ctx                 = get_context(),
+                        .enable_direct_conv  = backend_opts.enable_direct_conv,
+                        .disable_direct_conv = backend_opts.disable_direct_conv},
             dead_code_elimination{},
             dead_code_elimination{},
             rewrite_reduce{.enable_skinny_dot = backend_opts.enable_skinny_dot,
@@ -519,7 +532,9 @@ static void
 setup_context(context& ctx, const compile_options& options, const backend_options& backend_opts)
 {
     ctx.set_binary_cache(std::make_shared<binary_cache>(
-        binary_cache_settings{backend_opts.binary_cache, backend_opts.binary_cache_verify}));
+        binary_cache_settings{.path           = backend_opts.binary_cache,
+                              .verify         = backend_opts.binary_cache_verify,
+                              .read_only_path = backend_opts.read_only_binary_cache}));
     ctx.set_exhaustive_tune_flag(options.exhaustive_tune);
     ctx.set_disable_processes(backend_opts.hiprtc_disable_processes);
     ctx.set_mlir_float16_accumulation(backend_opts.mlir_float16_accumulation);

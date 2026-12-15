@@ -94,6 +94,7 @@ int main(int argc, const char* argv[])
          "test_fixed_pad_int64",
          "test_fixed_pad_max_shape",
          "test_flatten_symbolic",
+         "test_reshape_sym_transposed_output_buffer",
          "test_resize_dyn",
          "test_instancenorm_large_3d<migraphx::shape::float_type>",
          "test_instancenorm_large_3d<migraphx::shape::half_type>",

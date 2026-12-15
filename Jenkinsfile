@@ -345,7 +345,7 @@ def setupstaticdriver = {
     unstash 'migraphx-static-driver'
 }
 
-// ---- Fork PR approval gate ------------------------------------------------------------------
+// ---- PR approval gate: fork and Dependabot PRs ---------------------------------------------
 // A PR from a fork runs only after a maintainer has approved it on GitHub. It is the same
 // approval that lets the PR's GitHub Actions run, so one approval covers both CIs:
 //   - "Approve and run" on the PR's GitHub Actions run, when GitHub held it for approval, or
@@ -355,13 +355,16 @@ def setupstaticdriver = {
 // PRs from branches of this repository, and forks by org members and collaborators, run
 // without approval, as in GitHub Actions.
 //
+// Dependabot PRs come from branches of this repository but run only after an owner, member or
+// collaborator approves the PR in a review (see trustedApprover()).
+//
 // The gate always checks the commit this build checks out (the revision branch indexing pinned
 // it to), never the PR's current head, so approving a newer commit cannot release an older one.
 //
 // A waiting build holds no executor: every GATE_POLL_MINUTES it checks GitHub on any node for a
 // few seconds. It stops as NOT_BUILT when the PR is closed or gets a newer commit (Jenkins
-// builds that commit separately), and gives up after GATE_MAX_WAIT_HOURS. Fork PRs show the
-// gate's state in the "Jenkins - CI gate" commit status.
+// builds that commit separately), and gives up after GATE_MAX_WAIT_HOURS. Fork and Dependabot
+// PRs show the gate's state in the "Jenkins - CI gate" commit status.
 //
 // "Restart from Stage" skips the gate; see ciAllowed().
 GITHUB_REPO = 'ROCm/AMDMIGraphX'
@@ -369,6 +372,8 @@ GATE_NODE_LABEL = '(rocmtest || migraphx)'
 GATE_STATUS_CONTEXT = 'Jenkins - CI gate'
 GATE_POLL_MINUTES = 10
 GATE_MAX_WAIT_HOURS = 168
+TRUSTED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR']
+DEPENDABOT_LOGIN = 'dependabot[bot]'
 
 def githubGet(String path) {
     def response = ''
@@ -392,8 +397,22 @@ def parsePullRequest(String text) {
         headSha      : pr.head?.sha as String,
         headRepo     : pr.head?.repo?.full_name as String,  // null when the fork was deleted
         author       : pr.user?.login as String,
-        trustedAuthor: ['OWNER', 'MEMBER', 'COLLABORATOR'].contains(pr.author_association),
+        trustedAuthor: TRUSTED_ASSOCIATIONS.contains(pr.author_association),
     ]
+}
+
+// The owner, member or collaborator whose latest review approves the PR, or null. Comments
+// don't change a reviewer's state; a later "changes requested" or a dismissal does.
+@NonCPS
+def trustedApprover(String text) {
+    def latest = [:]
+    (new groovy.json.JsonSlurper().parseText(text) ?: []).each { review ->
+        if (TRUSTED_ASSOCIATIONS.contains(review.author_association) &&
+                ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].contains(review.state)) {
+            latest[review.user?.login as String] = review.state as String
+        }
+    }
+    return latest.find { it.value == 'APPROVED' }?.key
 }
 
 // The maintainer who approved or re-ran a GitHub Actions ci run of this commit from this fork,
@@ -409,26 +428,33 @@ def githubActionsApprover(String text, String author, String headRepo) {
     return approved?.triggering_actor?.login as String
 }
 
-// [action: 'run' | 'wait' | 'stop', fork: bool, reason: ...] for the PR build of commit `sha`.
+// [action: 'run' | 'wait' | 'stop', notify: bool, reason: ...] for the PR build of commit `sha`.
+// `notify` posts the decision as the "Jenkins - CI gate" commit status.
 def gateDecision(String sha) {
     def pr = parsePullRequest(githubGet("pulls/${env.CHANGE_ID}"))
     if (pr.state != 'open') {
-        return [action: 'stop', fork: false, reason: 'PR is closed']
+        return [action: 'stop', notify: false, reason: 'PR is closed']
     }
     if (pr.headSha != sha) {
-        return [action: 'stop', fork: false, reason: "PR has a newer commit ${pr.headSha}, built separately"]
+        return [action: 'stop', notify: false, reason: "PR has a newer commit ${pr.headSha}, built separately"]
+    }
+    if (pr.author == DEPENDABOT_LOGIN) {
+        def reviewer = trustedApprover(githubGet("pulls/${env.CHANGE_ID}/reviews?per_page=100"))
+        return reviewer
+            ? [action: 'run', notify: true, reason: "Dependabot PR approved by ${reviewer}"]
+            : [action: 'wait', notify: true, reason: 'Dependabot PR: waiting for a maintainer to approve the PR']
     }
     if (pr.headRepo == GITHUB_REPO) {
-        return [action: 'run', fork: false, reason: 'PR from a branch of this repository']
+        return [action: 'run', notify: false, reason: 'PR from a branch of this repository']
     }
     if (pr.trustedAuthor) {
-        return [action: 'run', fork: true, reason: 'Fork PR by an org member or collaborator']
+        return [action: 'run', notify: true, reason: 'Fork PR by an org member or collaborator']
     }
     def runs = githubGet("actions/workflows/ci.yaml/runs?event=pull_request&head_sha=${pr.headSha}&per_page=20")
     def approver = githubActionsApprover(runs, pr.author, pr.headRepo)
     return approver
-        ? [action: 'run', fork: true, reason: "Fork PR approved by ${approver}"]
-        : [action: 'wait', fork: true, reason: 'Fork PR: waiting for a maintainer to approve its GitHub Actions ci run']
+        ? [action: 'run', notify: true, reason: "Fork PR approved by ${approver}"]
+        : [action: 'wait', notify: true, reason: 'Fork PR: waiting for a maintainer to approve its GitHub Actions ci run']
 }
 
 // Whether the stages after the CI gate may run. "Restart from Stage" skips the gate, so CI_RUN
@@ -459,11 +485,11 @@ def ciGate() {
                 // returns the PR's current head, which may be a newer commit than the one built.
                 sha = sha ?: shaFromSCMRevisionAction()
                 if (!sha) {
-                    decision = [action: 'retry', fork: false, reason: 'Commit of this build not known yet']
+                    decision = [action: 'retry', notify: false, reason: 'Commit of this build not known yet']
                     return
                 }
                 decision = gateDecision(sha)
-                if (decision.fork && decision.reason != posted) {
+                if (decision.notify && decision.reason != posted) {
                     try {
                         setCommitStatus(sha, decision.action == 'run' ? 'success' : 'pending', GATE_STATUS_CONTEXT, decision.reason, true)
                         posted = decision.reason
@@ -478,7 +504,7 @@ def ciGate() {
             } catch (Exception ex) {
                 // A GitHub API error must neither fail nor start the build: check again soon.
                 echo "CI gate: could not check the PR: ${ex.message}"
-                decision = [action: 'retry', fork: false, reason: 'GitHub API error']
+                decision = [action: 'retry', notify: false, reason: 'GitHub API error']
             }
         }
         if (decision.action == 'run' || decision.action == 'stop') {

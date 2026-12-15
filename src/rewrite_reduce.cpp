@@ -40,7 +40,7 @@
 #include <migraphx/shape_transform_descriptor.hpp>
 #include <migraphx/unfold.hpp>
 #include <migraphx/dead_code_elimination.hpp>
-#include <functional>
+#include <migraphx/functional.hpp>
 #include <numeric>
 #include <unordered_map>
 #include <unordered_set>
@@ -815,10 +815,11 @@ struct find_reduce_mean
     }
 };
 
-// In a low precision type, a = x*x/n and sum(a) can overflow and sum(a) - sum(b)^2 loses
-// precision when the two terms are close, so calculate them in float:
-// convert(sum(float(a)) - sum(float(b))^2). The pointwise instructions that only calculate a or b
-// are done in float, and sum(b) is replaced with convert(sum(float(b))).
+// In a low precision type, sum(a) - sum(b)^2 (for example the variance mean(x*x) - mean(x)^2)
+// can overflow, and loses precision when the two terms are close, so calculate it in float:
+// convert(sum(float(a)) - sum(float(b))^2). When a sum is not already float, the pointwise
+// instructions that only calculate its input are done in float, and sum(b) is replaced with
+// convert(sum(float(b))).
 struct find_low_precision_sum_sub_square
 {
     auto matcher() const
@@ -839,32 +840,32 @@ struct find_low_precision_sum_sub_square
         auto type  = ins->get_shape().type();
         auto sum_a = r.instructions["sum_a"];
         auto sum_b = r.instructions["sum_b"];
+        // sum_a is replaced in place by float_sum, and skip(convert) can match an integral
+        // reduce_sum
         if(contains({shape::float_type, shape::double_type}, type) or shape::is_integral(type) or
            sum_a == sum_b or shape::is_integral(sum_a->get_shape().type()) or
            shape::is_integral(sum_b->get_shape().type()))
             return;
         // Each float instruction is inserted after the instruction that it replaces
         std::unordered_map<instruction_ref, instruction_ref> floats;
-        std::function<instruction_ref(instruction_ref)> to_float = [&](instruction_ref i) {
+        auto to_float  = fix<instruction_ref>([&](auto self, instruction_ref i) -> instruction_ref {
+            auto t = i->get_shape().type();
             // Bool and integral inputs (for example the condition of where) do not change
-            if(i->get_shape().type() == shape::float_type or
-               shape::is_integral(i->get_shape().type()))
+            if(t == shape::float_type or shape::is_integral(t))
                 return i;
             if(contains(floats, i))
                 return floats.at(i);
-            if(i->name() != "convert" and i->outputs().size() == 1 and
-               i->get_operator().attributes().get("pointwise", false))
-            {
-                std::vector<instruction_ref> inputs;
-                std::transform(
-                    i->inputs().begin(), i->inputs().end(), std::back_inserter(inputs), to_float);
-                auto f = m.insert_instruction(std::next(i), i->get_operator(), inputs);
-                if(f->get_shape().type() == shape::float_type)
-                    return floats[i] = f;
-            }
-            return floats[i] = m.insert_instruction(
-                       std::next(i), make_op("convert", {{"target_type", shape::float_type}}), i);
-        };
+            if(contains({"convert", "bit_cast"}, i->name()) or i->outputs().size() != 1 or
+               not i->get_operator().attributes().get("pointwise", false))
+                return floats[i] = m.insert_instruction(
+                           std::next(i),
+                           make_op("convert", {{"target_type", shape::float_type}}),
+                           i);
+            auto inputs = i->inputs();
+            std::transform(
+                inputs.begin(), inputs.end(), inputs.begin(), [&](auto in) { return self(in); });
+            return floats[i] = m.insert_instruction(std::next(i), i->get_operator(), inputs);
+        });
         auto float_sum = [&](instruction_ref sum) {
             if(sum->get_shape().type() == shape::float_type)
                 return sum;

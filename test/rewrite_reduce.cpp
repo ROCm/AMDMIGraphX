@@ -2038,4 +2038,69 @@ TEST_CASE(sum_sub_square_where_half)
     EXPECT(m1.sort() == m2.sort());
 }
 
+TEST_CASE(sum_sub_square_wide_half)
+{
+    // n is more than 16384, so find_reduce_mean already makes the sums float
+    migraphx::shape s{migraphx::shape::half_type, {1, 16385}};
+    migraphx::module m1;
+    {
+        auto x       = m1.add_parameter("x", s);
+        auto x2      = m1.add_instruction(migraphx::make_op("mul"), x, x);
+        auto mean_x2 = m1.add_instruction(migraphx::make_op("reduce_mean", {{"axes", {1}}}), x2);
+        auto mean    = m1.add_instruction(migraphx::make_op("reduce_mean", {{"axes", {1}}}), x);
+        auto mean2   = m1.add_instruction(migraphx::make_op("mul"), mean, mean);
+        m1.add_return({m1.add_instruction(migraphx::make_op("sub"), mean_x2, mean2)});
+    }
+    run_pass(m1);
+    migraphx::module m2;
+    {
+        auto x   = m2.add_parameter("x", s);
+        auto x2  = m2.add_instruction(migraphx::make_op("mul"), x, x);
+        auto x2f = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), x2);
+        auto mean_x2 = add_reduce_mean(m2, {1}, x2f);
+        auto xf      = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), x);
+        auto mean  = add_reduce_mean(m2, {1}, xf);
+        auto mean2 = m2.add_instruction(migraphx::make_op("mul"), mean, mean);
+        auto sub   = m2.add_instruction(migraphx::make_op("sub"), mean_x2, mean2);
+        m2.add_return(
+            {m2.add_instruction(migraphx::make_op("convert", {{"target_type", s.type()}}), sub)});
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
+TEST_CASE(sum_sub_square_shared_pointwise_half)
+{
+    // y has other outputs, so it stays half and is converted
+    migraphx::shape s{migraphx::shape::half_type, {2, 8}};
+    migraphx::module m1;
+    {
+        auto x      = m1.add_parameter("x", s);
+        auto y      = m1.add_instruction(migraphx::make_op("add"), x, x);
+        auto y2     = m1.add_instruction(migraphx::make_op("mul"), y, y);
+        auto sum_a  = m1.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), y2);
+        auto sum_b  = m1.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), y);
+        auto sum_b2 = m1.add_instruction(migraphx::make_op("mul"), sum_b, sum_b);
+        m1.add_return({m1.add_instruction(migraphx::make_op("sub"), sum_a, sum_b2), y});
+    }
+    run_pass(m1);
+    migraphx::module m2;
+    {
+        auto x  = m2.add_parameter("x", s);
+        auto y  = m2.add_instruction(migraphx::make_op("add"), x, x);
+        auto yf = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), y);
+        auto y2     = m2.add_instruction(migraphx::make_op("mul"), yf, yf);
+        auto sum_a  = m2.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), y2);
+        auto sum_b  = m2.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), yf);
+        auto sum_b2 = m2.add_instruction(migraphx::make_op("mul"), sum_b, sum_b);
+        auto sub    = m2.add_instruction(migraphx::make_op("sub"), sum_a, sum_b2);
+        m2.add_return(
+            {m2.add_instruction(migraphx::make_op("convert", {{"target_type", s.type()}}), sub),
+             y});
+    }
+    EXPECT(m1.sort() == m2.sort());
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

@@ -147,7 +147,7 @@ include(ROCMSetupVersion)
 
 option(BUILD_DEV "Build for development purpose only" OFF)
 
-rocm_setup_version(VERSION 2.20.0)
+rocm_setup_version(VERSION 2.21.0)
 math(EXPR MIGRAPHX_SO_MAJOR_VERSION "(${PROJECT_VERSION_MAJOR} * 1000 * 1000) + (${PROJECT_VERSION_MINOR} * 1000) + ${PROJECT_VERSION_PATCH}")
 set(MIGRAPHX_SO_VERSION ${MIGRAPHX_SO_MAJOR_VERSION}.0)
 
@@ -491,7 +491,10 @@ if(MIGRAPHX_PACKAGE_BACKEND STREQUAL "therock")
     #   Non-versioned (compat wrapper):        amdrocm-{component}[-{gpu_arch}]
     # We target versioned names to match what install_rocm_packages.sh actually installs.
     # See: https://github.com/ROCm/TheRock/blob/main/build_tools/packaging/linux/packaging_utils.py
-    set(_MGX_PKG_NAME "amdrocm-migraphx")
+    # MIGraphX itself is a ROCm extra, named amdrocm<ROCm major>-<project>
+    # (RFC0012-Repo-Structure, RFC0016). The major is the extras stream that
+    # also sets the /opt/rocm/extras-<major> install prefix.
+    set(_MGX_PKG_NAME "amdrocm${MIGRAPHX_THEROCK_EXTRAS_VERSION}-migraphx")
     set(MIGRAPHX_THEROCK_ROCM_VERSION "" CACHE STRING
         "TheRock ROCm major.minor version suffix for package dependencies (e.g. 7.13)")
     set(MIGRAPHX_THEROCK_GPU_ARCH "" CACHE STRING

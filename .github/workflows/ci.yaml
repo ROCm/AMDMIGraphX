@@ -263,14 +263,19 @@ jobs:
         docker-images: true
 
     - name: Check formatting
-      shell: bash -c "docker run -i -v=$GITHUB_WORKSPACE:/data -w /data $DOCKER_IMAGE_UBUNTU:$DOCKER_TAG_UBUNTU bash < {0}"
+      # Expressions go through env (forwarded into the container with -e)
+      # rather than being expanded into the script.
+      env:
+        BASE_REF: ${{ github.event_name == 'pull_request' && github.base_ref || 'develop' }}
+        SAME_REPO_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork != true }}
+      shell: bash -c "docker run -i -e BASE_REF -e SAME_REPO_PR -v=$GITHUB_WORKSPACE:/data -w /data $DOCKER_IMAGE_UBUNTU:$DOCKER_TAG_UBUNTU bash < {0}"
       run: |
         set -e
         git config --global --add safe.directory /data
-        if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.fork }}" != "true" ]; then
-          python3 tools/format.py -i --exit-zero origin/${{ github.base_ref }}
+        if [ "$SAME_REPO_PR" = "true" ]; then
+          python3 tools/format.py -i --exit-zero "origin/$BASE_REF"
         else
-          python3 tools/format.py origin/${{ github.event_name == 'pull_request' && github.base_ref || 'develop' }}
+          python3 tools/format.py "origin/$BASE_REF"
         fi
 
     - name: Fix file ownership
@@ -399,7 +404,9 @@ jobs:
       with:
         python-version: 3.12
     - name: Run License Check
-      run: python3 tools/check_stamped.py origin/${{ github.event_name == 'pull_request' && github.base_ref || 'develop' }}
+      env:
+        BASE_REF: ${{ github.event_name == 'pull_request' && github.base_ref || 'develop' }}
+      run: python3 tools/check_stamped.py "origin/$BASE_REF"
 
   linux:
 
@@ -457,7 +464,7 @@ jobs:
     - name: Cache dependencies
       # Ignore the failure of a step and avoid terminating the job.
       continue-on-error: true
-      uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0
+      uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0  # zizmor: ignore[cache-poisoning] dependency (cget) cache only; this job publishes nothing
       id: deps_cache
       with:
         # This path is specific to Ubuntu
@@ -577,7 +584,7 @@ jobs:
     - name: Cache dependencies
       # Ignore the failure of a step and avoid terminating the job.
       continue-on-error: true
-      uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0
+      uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0  # zizmor: ignore[cache-poisoning] dependency (cget) cache only; this job publishes nothing
       with:
         # This path is specific to Ubuntu
         path: ${{ github.workspace }}/cget

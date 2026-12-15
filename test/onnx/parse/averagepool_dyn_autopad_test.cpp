@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -27,11 +27,12 @@
 
 TEST_CASE(averagepool_dyn_autopad_test)
 {
-    // Pooling with dynamic input and auto padding. Default padding values will be overridden.
+    // Pooling with a dynamic spatial dimension and auto padding. Default padding values will be
+    // overridden.
     migraphx::program p;
     auto* mm = p.get_main_module();
     auto l0  = mm->add_parameter(
-        "0", {migraphx::shape::float_type, {{1, 4}, {3, 3}, {5, 5}, {5, 5}, {5, 5}}});
+        "0", {migraphx::shape::float_type, {{1, 4}, {3, 3}, {5, 6}, {5, 5}, {5, 5}}});
     auto ret = mm->add_instruction(
         migraphx::make_op("pooling",
                           {
@@ -46,7 +47,7 @@ TEST_CASE(averagepool_dyn_autopad_test)
     mm->add_return({ret});
 
     migraphx::onnx_options options;
-    options.default_dyn_dim_value = {1, 4};
-    auto prog                     = read_onnx("averagepool_dyn_autopad_test.onnx", options);
+    options.map_dyn_input_dims["0"] = {{1, 4}, {3, 3}, {5, 6}, {5, 5}, {5, 5}};
+    auto prog                       = read_onnx("averagepool_dyn_autopad_test.onnx", options);
     EXPECT(p == prog);
 }

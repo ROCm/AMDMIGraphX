@@ -2378,6 +2378,18 @@ struct clone_context
                        [&](const sliced_value& input) { return values->at(input); });
         if(clone_info != nullptr)
             apply_input_padding(source, *clone_info, padding_variant, variant_step, args);
+        else if(plan != nullptr and plan->info.supported and not plan->info.freezer)
+        {
+            // An absorbed operation outside every block, such as a gather of fixed rows along a
+            // variable axis, does not depend on the padded region of its inputs. Read the padded
+            // static value so the clone stays static. Freezers resolve runtime extents themselves.
+            std::transform(args.begin(), args.end(), args.begin(), [&](instruction_ref arg) {
+                const auto& s = arg->get_shape();
+                if(not s.dynamic() or s.type() == shape::tuple_type)
+                    return arg;
+                return get_or_add_pad(make_op("fixed_pad", {{"value", 0.0f}}), arg);
+            });
+        }
 
         op_freezer freezer;
         if(plan != nullptr)
@@ -2533,8 +2545,34 @@ struct block_frame
                     external_consumers.push_back(consumer);
         for(auto consumer : external_consumers)
             for(auto input : plans.clone_inputs_for(consumer, graph.is_planned(consumer)))
+            {
                 if(contains(planned_instructions, input.source))
                     add_required_output(plans, std::move(input));
+                else if(contains(body_instructions, input.source))
+                    add_planned_sources(plans, planned_instructions, body_instructions, input.source);
+            }
+    }
+
+    // An instruction outside every block (such as a fixed-shape gather of one row) can be
+    // absorbed into this block and also into a consumer block, which recomputes it from the full
+    // outputs of the planned instructions it reads. Expose those full outputs from this block.
+    void add_planned_sources(const symbolic_op_plans& plans,
+                             const std::unordered_set<instruction_ref>& planned_instructions,
+                             const std::unordered_set<instruction_ref>& body_instructions,
+                             instruction_ref absorbed)
+    {
+        std::unordered_set<instruction_ref> visited;
+        fix([&](auto self, instruction_ref ins) {
+            if(not visited.insert(ins).second)
+                return;
+            for(auto input : ins->inputs())
+            {
+                if(contains(planned_instructions, input))
+                    add_required_output(plans, {{}, input, {}});
+                else if(contains(body_instructions, input))
+                    self(input);
+            }
+        })(absorbed);
     }
 
     void add_root_inputs(const block_plan& block,

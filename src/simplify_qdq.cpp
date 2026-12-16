@@ -536,6 +536,21 @@ bool is_any_input_int4(instruction_ref a)
  */
 struct remove_qdq_pairs
 {
+    // Only remove MXFP4 chains (the ones that go through unpack_fp4).
+    bool fp4_only = false;
+
+    static bool has_unpack_fp4(instruction_ref dq_ins, instruction_ref q_ins)
+    {
+        auto i = dq_ins->inputs().front();
+        while(i != q_ins)
+        {
+            if(i->name() == "unpack_fp4")
+                return true;
+            i = i->inputs().front();
+        }
+        return false;
+    }
+
     auto matcher() const
     {
         // clang-format off
@@ -562,6 +577,8 @@ struct remove_qdq_pairs
         {
             return;
         }
+        if(fp4_only and not has_unpack_fp4(dq_ins, q_ins))
+            return;
         // Need to copy outputs since will be modifying dq_ins outputs
         std::vector<instruction_ref> dq_outputs = dq_ins->outputs();
         for(auto out : dq_outputs)
@@ -659,12 +676,22 @@ void simplify_qdq::apply(module& m) const
             match::find_matches(m, match_find_mx_quantizable_ops{});
             migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         }
-        match::find_matches(m, remove_qdq_pairs{});
+        // With keep_qdq_pairs, only the MXFP4 fake-quantization chains are removed, as before.
+        match::find_matches(m, remove_qdq_pairs{.fp4_only = keep_qdq_pairs});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
-        match::find_matches(m, match_qlinear_reused{});
-        migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
-        match::find_matches(m, match_concat_qlinear{});
-        migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
+        // Skipped with keep_qdq_pairs:
+        // - match_qlinear_reused adds a q->dq pair in front of a sibling consumer of x, which
+        //   changes that consumer's result.
+        // - match_concat_qlinear moves quantizelinear into each concat input. The result is the
+        //   same, but with the pairs kept it only splits the q->dq pair around the concat, which
+        //   made the fused kernels slower (about 5% on a measured int16 model).
+        if(not keep_qdq_pairs)
+        {
+            match::find_matches(m, match_qlinear_reused{});
+            migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
+            match::find_matches(m, match_concat_qlinear{});
+            migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
+        }
         remove_zero_point(m);
     }
 }

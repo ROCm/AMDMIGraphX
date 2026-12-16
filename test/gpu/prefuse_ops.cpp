@@ -363,6 +363,10 @@ static migraphx::shape nhwc(migraphx::shape::type_t t, const std::vector<std::si
 // instructions and fp16 has WMMA
 static migraphx::gpu::device_description gfx1201() { return {.arch = "gfx1201", .num_cu = 32}; }
 
+static migraphx::gpu::device_description gfx1100() { return {.arch = "gfx1100", .num_cu = 48}; }
+
+static migraphx::gpu::device_description gfx1151() { return {.arch = "gfx1151", .num_cu = 8}; }
+
 // 304 compute units with MFMA for fp32 and fp16
 static migraphx::gpu::device_description gfx942() { return {.arch = "gfx942", .num_cu = 304}; }
 
@@ -475,6 +479,7 @@ TEST_CASE(direct_conv_channel_run_weights_5x5)
         auto conv = m1.add_instruction(migraphx::make_op("convolution", attrs), x, w);
         m1.add_return({conv});
     }
+    const auto original = m1;
     migraphx::run_passes(m1,
                          {migraphx::gpu::prefuse_ops{.ctx = &ctx, .enable_direct_conv = true},
                           migraphx::dead_code_elimination{}});
@@ -487,6 +492,15 @@ TEST_CASE(direct_conv_channel_run_weights_5x5)
         m2.add_return({conv});
     }
     EXPECT(m1 == m2);
+
+    for(const auto& device : {gfx1100(), gfx1151()})
+    {
+        migraphx::gpu::context gpu_ctx{device};
+        auto m = original;
+        migraphx::run_passes(
+            m, {migraphx::gpu::prefuse_ops{.ctx = &gpu_ctx}, migraphx::dead_code_elimination{}});
+        EXPECT(m == m2);
+    }
 }
 
 // A 1x9 filter has as many taps as a 3x3 one and keeps its weights
@@ -709,10 +723,8 @@ TEST_CASE(direct_conv_heuristic_lane_copies)
         gfx1201(), {f16, {1, 12, 128, 128}}, {f16, {3, 12, 5, 5}}, {{"padding", {2, 2}}}));
 }
 
-TEST_CASE(prefuse_stride2_gfx1151)
+TEST_CASE(prefuse_stride2_gfx11)
 {
-    const migraphx::gpu::device_description device{.arch = "gfx1151", .num_cu = 8};
-    migraphx::gpu::context ctx{device};
     const migraphx::shape xs{migraphx::shape::float_type, {1, 64, 20, 20}};
     const migraphx::shape ws{migraphx::shape::float_type, {128, 64, 3, 3}};
     const migraphx::value attrs = {
@@ -725,10 +737,6 @@ TEST_CASE(prefuse_stride2_gfx1151)
         original.add_return(
             {original.add_instruction(migraphx::make_op("convolution", attrs), x, w)});
     }
-    auto m = original;
-    migraphx::run_passes(
-        m, {migraphx::gpu::prefuse_ops{.ctx = &ctx}, migraphx::dead_code_elimination{}});
-
     auto packed = migraphx::literal::from_standard_buffer(
         migraphx::shape::from_permutation(ws.type(), ws.lens(), {1, 2, 3, 0}),
         weights.data(),
@@ -740,13 +748,20 @@ TEST_CASE(prefuse_stride2_gfx1151)
         expected.add_return(
             {expected.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w)});
     }
-    EXPECT(m == expected);
+    for(const auto& device : {gfx1100(), gfx1151()})
+    {
+        migraphx::gpu::context ctx{device};
+        auto m = original;
+        migraphx::run_passes(
+            m, {migraphx::gpu::prefuse_ops{.ctx = &ctx}, migraphx::dead_code_elimination{}});
+        EXPECT(m == expected);
 
-    auto disabled = original;
-    migraphx::run_passes(disabled,
-                         {migraphx::gpu::prefuse_ops{.ctx = &ctx, .disable_direct_conv = true},
-                          migraphx::dead_code_elimination{}});
-    EXPECT(disabled == original);
+        auto disabled = original;
+        migraphx::run_passes(disabled,
+                             {migraphx::gpu::prefuse_ops{.ctx = &ctx, .disable_direct_conv = true},
+                              migraphx::dead_code_elimination{}});
+        EXPECT(disabled == original);
+    }
 
     migraphx::gpu::context gfx12{gfx1201()};
     auto fallback = original;

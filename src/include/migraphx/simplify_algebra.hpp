@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2023 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -38,6 +38,18 @@ struct module;
 struct MIGRAPHX_EXPORT simplify_algebra
 {
     std::string name() const { return "simplify_algebra"; }
+    void apply(module& m) const;
+};
+
+/**
+ * Merge a clip that follows another clip, or a relu that follows a clip, into one clip, when the
+ * bounds are constant and each holds a single value. simplify_algebra already does this; the pass
+ * is separate for passes that cannot run all of simplify_algebra, such as gpu::prepare_mlir, where
+ * the clips can first become adjacent after fusion.
+ */
+struct MIGRAPHX_EXPORT merge_clips
+{
+    std::string name() const { return "merge_clips"; }
     void apply(module& m) const;
 };
 

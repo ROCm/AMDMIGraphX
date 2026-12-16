@@ -41,7 +41,11 @@
 
 #include <migraphx/algorithm.hpp>
 #include <migraphx/output_iterator.hpp>
+#include <algorithm>
+#include <cmath>
+#include <optional>
 #include <unordered_set>
+#include <utility>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -2898,6 +2902,104 @@ struct find_pow2
     }
 };
 
+// The value of a clip bound that is a constant holding one value: a literal with one element,
+// possibly broadcast. Only the literal is read, not the broadcast view. 64-bit integer bounds are
+// skipped because the merged bounds are computed in double, and NaN bounds because clip(x, NaN, ..)
+// has no single merged equivalent.
+static std::optional<double> scalar_bound(instruction_ref ins)
+{
+    while(contains({"broadcast", "multibroadcast"}, ins->name()))
+        ins = ins->inputs().front();
+    if(ins->name() != "@literal")
+        return std::nullopt;
+    const auto& lit = ins->get_literal();
+    if(lit.get_shape().elements() != 1 or
+       contains({shape::int64_type, shape::uint64_type}, lit.get_shape().type()))
+        return std::nullopt;
+    double result = 0;
+    lit.visit([&](auto v) { result = static_cast<double>(v.front()); });
+    if(std::isnan(result))
+        return std::nullopt;
+    return result;
+}
+
+// Bounds {lo, hi} of a clip whose min and max are scalar constants with lo <= hi.
+static std::optional<std::pair<double, double>> constant_clip_bounds(instruction_ref clip)
+{
+    if(clip->inputs().size() != 3)
+        return std::nullopt;
+    auto lo = scalar_bound(clip->inputs()[1]);
+    auto hi = scalar_bound(clip->inputs()[2]);
+    if(not lo or not hi or *lo > *hi)
+        return std::nullopt;
+    return std::make_pair(*lo, *hi);
+}
+
+MIGRAPHX_PRED_MATCHER(constant_clip, instruction_ref ins)
+{
+    return ins->name() == "clip" and constant_clip_bounds(ins).has_value();
+}
+
+static void
+replace_with_constant_clip(module& m, instruction_ref ins, instruction_ref x, double lo, double hi)
+{
+    auto t      = x->get_shape().type();
+    auto lo_lit = m.add_literal(literal{shape{t}, {lo}});
+    auto hi_lit = m.add_literal(literal{shape{t}, {hi}});
+    m.replace_instruction(ins, insert_common_op(m, ins, make_op("clip"), {x, lo_lit, hi_lit}));
+}
+
+static auto constant_clip_input()
+{
+    return match::arg(0)(
+        constant_clip(match::arg(0)(match::not_dynamic_shape().bind("x"))).bind("inner"));
+}
+
+// clip(clip(x, a, b), c, d) -> clip(x, clamp(a, c, d), clamp(b, c, d)).
+//
+// Clamping is monotonic, so this holds for any two ranges, including disjoint ones (the result is
+// then the constant c or d). Back-to-back clips appear when simplify_qdq turns quantizelinear /
+// dequantizelinear pairs into clips. One clip is cheaper, and it avoids an alternating max/min
+// chain that some rocMLIR versions fail to compile. The inner clip is merged even when it has other
+// users: inside a fused MLIR module the chain would otherwise remain.
+struct find_clip_clip
+{
+    auto matcher() const { return constant_clip(constant_clip_input()); }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto [a, b] = constant_clip_bounds(r.instructions["inner"]).value();
+        auto [c, d] = constant_clip_bounds(r.result).value();
+        replace_with_constant_clip(
+            m, r.result, r.instructions["x"], std::clamp(a, c, d), std::clamp(b, c, d));
+    }
+};
+
+// relu(clip(x, a, b)) -> clip(x, max(a, 0), max(b, 0)).
+//
+// Only when x already has relu's output shape: relu packs a broadcast or sliced input, clip keeps
+// x's strides. The bounds are written as +0.0 when not positive, as relu returns +0.0.
+struct find_relu_clip
+{
+    auto matcher() const { return match::name("relu")(constant_clip_input()); }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto x = r.instructions["x"];
+        if(x->get_shape() != r.result->get_shape())
+            return;
+        auto [a, b]   = constant_clip_bounds(r.instructions["inner"]).value();
+        auto positive = [](double v) { return v > 0 ? v : 0.0; };
+        replace_with_constant_clip(m, r.result, x, positive(a), positive(b));
+    }
+};
+
+void merge_clips::apply(module& m) const
+{
+    match::find_matches(m, find_clip_clip{}, find_relu_clip{});
+    dead_code_elimination{}.apply(m);
+}
+
 void simplify_algebra::apply(module& m) const
 {
     // Run simplifications multiple times
@@ -2936,7 +3038,9 @@ void simplify_algebra::apply(module& m) const
                             find_splits{},
                             find_split_reshape{},
                             find_split_transpose{},
-                            find_pow2{});
+                            find_pow2{},
+                            find_clip_clip{},
+                            find_relu_clip{});
 
         dead_code_elimination{}.apply(m);
     });

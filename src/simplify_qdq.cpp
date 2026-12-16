@@ -647,8 +647,8 @@ fp4_operand get_fp4_operand(instruction_ref x, const std::vector<instruction_ref
         {
             auto perm = op.to_value()["permutation"].to_vector<int64_t>();
             auto it   = std::find(perm.begin(), perm.end(), *packed);
-            packed    = it == perm.end() ? std::nullopt
-                                         : std::optional<std::size_t>(it - perm.begin());
+            packed =
+                it == perm.end() ? std::nullopt : std::optional<std::size_t>(it - perm.begin());
         }
         else
         {

@@ -2848,11 +2848,11 @@ TEST_CASE(fp4x2_quant_dot_a_packed_along_m)
         auto sb = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), scale_b);
         sb =
             m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {8, 2, 32}}}), sb);
-        sb           = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {8, 64}}}), sb);
-        auto dq_a    = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, sa);
-        auto dq_b    = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, sb);
-        auto trans_b = m1.add_instruction(
-            migraphx::make_op("transpose", {{"permutation", {1, 0}}}), dq_b);
+        sb        = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {8, 64}}}), sb);
+        auto dq_a = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, sa);
+        auto dq_b = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, sb);
+        auto trans_b =
+            m1.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), dq_b);
         auto dot = m1.add_instruction(migraphx::make_op("dot"), dq_a, trans_b);
         m1.add_return({dot});
     }
@@ -2879,11 +2879,10 @@ TEST_CASE(fp4x2_quant_dot_a_packed_along_m)
             m2.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), unpack_b);
         auto t_scale_b =
             m2.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), sb);
-        auto a = m2.add_instruction(migraphx::make_op("contiguous"), unpack_a);
-        a      = m2.add_instruction(migraphx::make_op("pack_fp4", {{"axis", 1}}), a);
-        a      = m2.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), a);
-        auto quant_dot =
-            m2.add_instruction(migraphx::make_op("quant_dot"), a, b, sa, t_scale_b);
+        auto a         = m2.add_instruction(migraphx::make_op("contiguous"), unpack_a);
+        a              = m2.add_instruction(migraphx::make_op("pack_fp4", {{"axis", 1}}), a);
+        a              = m2.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), a);
+        auto quant_dot = m2.add_instruction(migraphx::make_op("quant_dot"), a, b, sa, t_scale_b);
         m2.add_return({quant_dot});
     }
 
@@ -2914,11 +2913,11 @@ TEST_CASE(fp4x2_quant_dot_a_packed_along_m_through_transpose)
         auto sb = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), scale_b);
         sb =
             m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {8, 2, 32}}}), sb);
-        sb           = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {8, 64}}}), sb);
-        auto dq_a    = m1.add_instruction(migraphx::make_op("dequantizelinear"), a, sa);
-        auto dq_b    = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, sb);
-        auto trans_b = m1.add_instruction(
-            migraphx::make_op("transpose", {{"permutation", {1, 0}}}), dq_b);
+        sb        = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {8, 64}}}), sb);
+        auto dq_a = m1.add_instruction(migraphx::make_op("dequantizelinear"), a, sa);
+        auto dq_b = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, sb);
+        auto trans_b =
+            m1.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), dq_b);
         auto dot = m1.add_instruction(migraphx::make_op("dot"), dq_a, trans_b);
         m1.add_return({dot});
     }
@@ -2946,11 +2945,10 @@ TEST_CASE(fp4x2_quant_dot_a_packed_along_m_through_transpose)
             m2.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), unpack_b);
         auto t_scale_b =
             m2.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), sb);
-        a = m2.add_instruction(migraphx::make_op("contiguous"), a);
-        a = m2.add_instruction(migraphx::make_op("pack_fp4", {{"axis", 1}}), a);
-        a = m2.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), a);
-        auto quant_dot =
-            m2.add_instruction(migraphx::make_op("quant_dot"), a, b, sa, t_scale_b);
+        a              = m2.add_instruction(migraphx::make_op("contiguous"), a);
+        a              = m2.add_instruction(migraphx::make_op("pack_fp4", {{"axis", 1}}), a);
+        a              = m2.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), a);
+        auto quant_dot = m2.add_instruction(migraphx::make_op("quant_dot"), a, b, sa, t_scale_b);
         m2.add_return({quant_dot});
     }
 
@@ -3002,18 +3000,19 @@ TEST_CASE(fp4x2_quant_dot_batch_broadcast_scale)
         auto unpack_a = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
         auto unpack_b = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
         auto sa = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {3}}}), scale_a);
-        sa      = m1.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_lens", {1, 8, 2, 32}}}), sa);
+        sa = m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {1, 8, 2, 32}}}),
+                                sa);
         sa = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 8, 64}}}), sa);
-        sa = m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 8, 64}}}), sa);
+        sa =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 8, 64}}}), sa);
         auto sb = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {3}}}), scale_b);
-        sb      = m1.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_lens", {2, 8, 2, 32}}}), sb);
-        sb           = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {2, 8, 64}}}), sb);
-        auto dq_a    = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, sa);
-        auto dq_b    = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, sb);
-        auto trans_b = m1.add_instruction(
-            migraphx::make_op("transpose", {{"permutation", {0, 2, 1}}}), dq_b);
+        sb = m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 8, 2, 32}}}),
+                                sb);
+        sb = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {2, 8, 64}}}), sb);
+        auto dq_a = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_a, sa);
+        auto dq_b = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack_b, sb);
+        auto trans_b =
+            m1.add_instruction(migraphx::make_op("transpose", {{"permutation", {0, 2, 1}}}), dq_b);
         auto dot = m1.add_instruction(migraphx::make_op("dot"), dq_a, trans_b);
         m1.add_return({dot});
     }
@@ -3038,11 +3037,11 @@ TEST_CASE(fp4x2_quant_dot_scale_transposed_contiguous_reshape_lazy)
 
         auto unpack_a = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_a);
         auto unpack_b = m1.add_instruction(migraphx::make_op("unpack_fp4"), packed_b);
-        auto sa       = m1.add_instruction(
-            migraphx::make_op("transpose", {{"permutation", {1, 0, 2}}}), scale_a);
-        sa = m1.add_instruction(migraphx::make_op("contiguous"), sa);
-        sa = m1.add_instruction(migraphx::make_op("reshape_lazy", {{"dims", {4, 2}}}), sa);
-        sa = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), sa);
+        auto sa = m1.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0, 2}}}),
+                                     scale_a);
+        sa      = m1.add_instruction(migraphx::make_op("contiguous"), sa);
+        sa      = m1.add_instruction(migraphx::make_op("reshape_lazy", {{"dims", {4, 2}}}), sa);
+        sa      = m1.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), sa);
         sa =
             m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {4, 2, 32}}}), sa);
         sa      = m1.add_instruction(migraphx::make_op("reshape", {{"dims", {4, 64}}}), sa);

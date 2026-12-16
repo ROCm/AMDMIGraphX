@@ -686,7 +686,7 @@ struct direct_conv_solutions
         }
     }
 
-    // On gfx1151 use eight output channels per lane for packed fp32 3x3 stride 2.
+    // On gfx1100 and gfx1151 use eight output channels per lane for packed fp32 3x3 stride 2.
     // Four-row runs that fit in one wave can split the reduction over up to eight waves.
     void add_stride2_channel_runs()
     {
@@ -713,7 +713,7 @@ struct direct_conv_solutions
     void add_default(const context& ctx)
     {
         const auto& device = ctx.get_current_device();
-        if(device.get_gfx_name() == "gfx1151" and
+        if(contains({"gfx1100", "gfx1151"}, device.get_gfx_name()) and
            problem.stride == std::vector<std::size_t>{2, 2} and problem.row_taps() == 3 and
            problem.taps() == 9 and problem.inputs[1].strides().front() == 1 and
            problem.inputs.front().standard() and problem.dilation == std::vector<std::size_t>{1, 1})

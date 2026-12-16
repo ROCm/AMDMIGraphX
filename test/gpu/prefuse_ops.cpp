@@ -709,7 +709,7 @@ TEST_CASE(direct_conv_heuristic_lane_copies)
         gfx1201(), {f16, {1, 12, 128, 128}}, {f16, {3, 12, 5, 5}}, {{"padding", {2, 2}}}));
 }
 
-TEST_CASE(prefuse_stride2_gfx1151)
+TEST_CASE(prefuse_stride2_gfx11)
 {
     const migraphx::gpu::device_description device{.arch = "gfx1151", .num_cu = 8};
     migraphx::gpu::context ctx{device};
@@ -741,6 +741,26 @@ TEST_CASE(prefuse_stride2_gfx1151)
             {expected.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w)});
     }
     EXPECT(m == expected);
+
+    const migraphx::gpu::device_description gfx1100{.arch = "gfx1100", .num_cu = 48};
+    migraphx::gpu::context navi31{gfx1100};
+    auto m1100 = original;
+    migraphx::run_passes(
+        m1100, {migraphx::gpu::prefuse_ops{.ctx = &navi31}, migraphx::dead_code_elimination{}});
+    EXPECT(m1100 == expected);
+
+    // Keep stride 1 on the regular lowering even when the weights can be packed.
+    migraphx::module stride1;
+    {
+        auto x    = stride1.add_parameter("x", xs);
+        auto w    = stride1.add_literal(weights);
+        auto conv = migraphx::make_op("convolution", {{"padding", {1, 1}}});
+        stride1.add_return({stride1.add_instruction(conv, x, w)});
+    }
+    auto unchanged = stride1;
+    migraphx::run_passes(
+        stride1, {migraphx::gpu::prefuse_ops{.ctx = &navi31}, migraphx::dead_code_elimination{}});
+    EXPECT(stride1 == unchanged);
 
     auto disabled = original;
     migraphx::run_passes(disabled,

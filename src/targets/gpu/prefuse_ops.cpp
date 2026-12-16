@@ -647,6 +647,12 @@ bool direct_conv_profitable(instruction_ref ins,
     p.direct_input     = direct_conv_reads_input(gfx_name, x_shape, w_shape);
     p.channel_runs =
         direct_conv_wants_channel_runs(gfx_name, ins->inputs().front(), ins->inputs().back());
+    // On gfx1100 use the packed stride-2 configuration. Searching the general
+    // candidates for other filters adds substantial compile time.
+    if(gfx_name == "gfx1100" and
+       (not p.channel_runs or p.dilated or
+        v.at("stride").to_vector<std::size_t>() != std::vector<std::size_t>{2, 2}))
+        return false;
     if(p.taps == 1)
         return false;
     if(output_collapses(ins))

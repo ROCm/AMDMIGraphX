@@ -141,6 +141,37 @@ TEST_CASE(program_with_module)
     EXPECT(p1.sort() == p2.sort());
 }
 
+TEST_CASE(program_with_shared_module)
+{
+    migraphx::program p1;
+    auto* mm = p1.get_main_module();
+    migraphx::shape sd{migraphx::shape::float_type, {2, 3}};
+    auto x = mm->add_parameter("x", sd);
+
+    auto* then_smod = p1.create_module("then_smod");
+    auto l1 = then_smod->add_literal(migraphx::literal{sd, std::vector<float>(sd.elements(), 1)});
+    auto r1 = then_smod->add_instruction(migraphx::make_op("add"), x, l1);
+    then_smod->add_return({r1});
+
+    auto* else_smod = p1.create_module("else_smod");
+    auto l2 = else_smod->add_literal(migraphx::literal{sd, std::vector<float>(sd.elements(), 2)});
+    auto r2 = else_smod->add_instruction(migraphx::make_op("mul"), x, l2);
+    else_smod->add_return({r2});
+
+    migraphx::shape s_cond{migraphx::shape::bool_type, {1}};
+    auto cond1 = mm->add_parameter("cond1", s_cond);
+    auto cond2 = mm->add_parameter("cond2", s_cond);
+    auto ret1  = mm->add_instruction(migraphx::make_op("if"), {cond1}, {then_smod, else_smod});
+    auto ret2  = mm->add_instruction(migraphx::make_op("if"), {cond2}, {then_smod, else_smod});
+    mm->add_return({ret1, ret2});
+
+    migraphx::program p2;
+    p2.from_value(p1.to_value());
+    EXPECT(p2.get_module("then_smod")->size() == then_smod->size());
+    EXPECT(p2.get_module("else_smod")->size() == else_smod->size());
+    EXPECT(p1.sort() == p2.sort());
+}
+
 TEST_CASE(parameter_order_roundtrip)
 {
     migraphx::program p1;

@@ -902,16 +902,16 @@ value program::to_value(const serialize_context& sctx) const
                 {
                     node["debug_symbols"] = migraphx::to_value(ins->get_debug_symbols());
                 }
-                nodes.push_back(node);
+                nodes.push_back(std::move(node));
             },
             names);
-        mod_val["nodes"] = nodes;
+        mod_val["nodes"] = std::move(nodes);
         if(mod->bypass())
             mod_val["bypass"] = true;
-        module_vals[mod->name()] = mod_val;
+        module_vals[mod->name()] = std::move(mod_val);
     }
 
-    result["modules"] = module_vals;
+    result["modules"] = std::move(module_vals);
 
     return result;
 }
@@ -920,6 +920,7 @@ static void mod_from_val(module_ref mod,
                          const value& v,
                          std::unordered_map<std::string, instruction_ref>& instructions,
                          const std::unordered_map<std::string, module_ref>& map_mods,
+                         std::unordered_set<module_ref>& loaded,
                          const serialize_context& sctx)
 {
     const auto& module_val = v.at(mod->name());
@@ -970,9 +971,11 @@ static void mod_from_val(module_ref mod,
                                std::back_inserter(module_inputs),
                                [&](const value& i) { return map_mods.at(i.to<std::string>()); });
 
+                // A module shared by several instructions is saved once, so it is loaded once
                 for(const auto& smod : module_inputs)
                 {
-                    mod_from_val(smod, v, instructions, map_mods, sctx);
+                    if(loaded.insert(smod).second)
+                        mod_from_val(smod, v, instructions, map_mods, loaded, sctx);
                 }
             }
 
@@ -1039,7 +1042,7 @@ void program::from_value(const value& v, bool finalize, const serialize_context&
             this->impl->contexts[i].from_value(ctx_vals[i]);
     }
 
-    auto module_vals = v.at("modules");
+    const auto& module_vals = v.at("modules");
     for(const auto& vv : module_vals)
     {
         const auto& name = vv.get_key();
@@ -1061,7 +1064,8 @@ void program::from_value(const value& v, bool finalize, const serialize_context&
 
     std::unordered_map<std::string, instruction_ref> map_insts;
     auto* mm = get_main_module();
-    mod_from_val(mm, module_vals, map_insts, map_mods, sctx);
+    std::unordered_set<module_ref> loaded{mm};
+    mod_from_val(mm, module_vals, map_insts, map_mods, loaded, sctx);
 
     // Finalize a compiled model
     if(finalize and not this->impl->contexts.empty())

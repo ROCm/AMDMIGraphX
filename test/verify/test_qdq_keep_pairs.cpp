@@ -58,7 +58,12 @@ struct test_qdq_keep_pairs : verify_program<test_qdq_keep_pairs<QType>>
         };
 
         auto dot = mm->add_instruction(migraphx::make_op("dot"), qdq(a, 0.01f), qdq(b, 0.01f));
-        auto out = qdq(dot, 0.001f);
+        // The dot is an exact multiple of 1e-4 (0.01 * 0.01). For int16 an output step of 1e-3
+        // makes some outputs exact rounding ties (odd multiples of 5e-4), and targets that sum
+        // in a different order round them differently. A step of 3e-5 puts every multiple of
+        // 1e-4 at least 1/6 of a step away from a tie, and int16 still saturates near +-0.98.
+        auto out_scale = QType == migraphx::shape::int16_type ? 3e-5f : 0.001f;
+        auto out       = qdq(dot, out_scale);
         mm->add_return({mm->add_instruction(migraphx::make_op("relu"), out)});
         return p;
     }

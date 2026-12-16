@@ -1564,7 +1564,7 @@ void module::print_graph(std::ostream& os, bool brief) const
     os << "digraph {" << std::endl;
     os << "\trankdir=LR;" << std::endl;
 
-    this->print([&](auto ins, auto ins_names) {
+    this->print([&](auto ins, const auto& ins_names) {
         std::string label;
         if(brief)
             label = ins->name();
@@ -1763,7 +1763,7 @@ module::print_py(std::ostream& os,
     unsigned long seed = names.size();
     auto last          = std::prev(this->end());
     names              = this->print(
-        [&](auto ins, auto ins_names) {
+        [&](auto ins, const auto& ins_names) {
             std::vector<std::string> input_vars;
             std::transform(ins->inputs().begin(),
                            ins->inputs().end(),
@@ -1812,7 +1812,7 @@ module::print_cpp(std::ostream& os,
     unsigned long seed = names.size();
     auto last          = std::prev(this->end());
     names              = this->print(
-        [&](auto ins, auto ins_names) {
+        [&](auto ins, const auto& ins_names) {
             std::vector<std::string> input_vars;
             std::transform(ins->inputs().begin(),
                            ins->inputs().end(),

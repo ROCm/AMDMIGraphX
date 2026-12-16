@@ -41,6 +41,7 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX `Tile` of an input with symbolic dimensions, which failed with "lens() called on a dynamic shape" even with constant repeats (#5574).
 * Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
 * Fixed fp16 attention blocks that `fuse_attention` leaves unfused, such as a decode step with a kv cache built by `Concat`, giving `NaN`: q.k^T was written as fp16 before the scale and could overflow. When MLIR takes the `dot`, the convert to float that a promoted softmax starts with is now fused into it, so it writes the float result (#5583).
+* Fixed symbolic compilation (`--enable-symbolic`) of models where a fixed-shape value, such as one row gathered along a variable axis, is used by two specialized blocks. `split_sym_dim` failed with "was not specialized before consumer block", the GPU compile of a block could fail with "No valid tuned compilation for gather" because the gathered input kept a dynamic shape, and `simplify_reshapes` failed with "lens() called on a dynamic shape" on a gather whose output is static but whose data is dynamic.
 
 ### Optimized
 

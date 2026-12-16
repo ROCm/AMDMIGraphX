@@ -2447,8 +2447,7 @@ TEST_CASE(fp4x2_even_remove_qdq)
         m2.add_return({add});
     }
 
-    // remove_qdq_only drops the pair even though its user is not quantized
-    migraphx::run_passes(m1, {migraphx::simplify_qdq{.remove_qdq_only = true}});
+    run_pass(m1);
     EXPECT(m1 == m2);
 }
 
@@ -2485,8 +2484,7 @@ TEST_CASE(fp4x2_odd_remove_qdq)
         m2.add_return({add});
     }
 
-    // remove_qdq_only drops the pair even though its user is not quantized
-    migraphx::run_passes(m1, {migraphx::simplify_qdq{.remove_qdq_only = true}});
+    run_pass(m1);
     EXPECT(m1 == m2);
 }
 
@@ -4383,32 +4381,6 @@ TEST_CASE(qdq_per_channel_other_axis_keeps_pair)
     }
     migraphx::module m2 = m1;
     run_pass(m1);
-    EXPECT(m1 == m2);
-}
-
-TEST_CASE(fp4x2_requantized_keeps_pair)
-{
-    // pack_fp4 rounds; the float quantizelinear after the pair does not
-    migraphx::shape s{migraphx::shape::float_type, {8, 8}};
-    migraphx::module m1;
-    {
-        auto a     = m1.add_parameter("a", s);
-        auto scale = m1.add_instruction(migraphx::make_op("abs"), a);
-        auto q1    = m1.add_instruction(
-            migraphx::make_op("quantizelinear", {{"out_type", migraphx::shape::float_type}}),
-            a,
-            scale);
-        auto pack   = m1.add_instruction(migraphx::make_op("pack_fp4"), q1);
-        auto unpack = m1.add_instruction(migraphx::make_op("unpack_fp4"), pack);
-        auto d1     = m1.add_instruction(migraphx::make_op("dequantizelinear"), unpack, scale);
-        auto q2     = m1.add_instruction(
-            migraphx::make_op("quantizelinear", {{"out_type", migraphx::shape::float_type}}),
-            d1,
-            scale);
-        m1.add_return({q2});
-    }
-    migraphx::module m2 = m1;
-    migraphx::run_passes(m1, {migraphx::simplify_qdq{}, migraphx::dead_code_elimination{}});
     EXPECT(m1 == m2);
 }
 

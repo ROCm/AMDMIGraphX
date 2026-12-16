@@ -769,7 +769,8 @@ bool is_any_input_int4(instruction_ref a)
  *  Use this after selected quantizations have been made into real quantized instructions.
  *
  *  With only_exact, a pair is removed only when a quantizelinear downstream applies the same
- *  rounding and clipping again, so the removal does not change any value.
+ *  rounding and clipping again, so the removal does not change any value. MXFP4 pairs are
+ *  always removed, as a kept pair would be fused into an fp4 dot that needs MX support.
  */
 struct remove_qdq_pairs
 {
@@ -916,8 +917,8 @@ struct remove_qdq_pairs
         {
             return;
         }
-        // pack_fp4 does the rounding, which a downstream quantizelinear does not repeat
-        if(only_exact and (replacement->pack_fp4 or not is_requantized_on_all_uses(dq_ins, q_ins)))
+        if(only_exact and not replacement->pack_fp4 and
+           not is_requantized_on_all_uses(dq_ins, q_ins))
         {
             return;
         }

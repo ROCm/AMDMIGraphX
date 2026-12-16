@@ -870,7 +870,7 @@ value program::to_value(const serialize_context& sctx) const
         value nodes;
         mod_val["name"] = mod->name();
         names           = mod->print(
-            [&](auto ins, auto ins_names) {
+            [&](auto ins, const auto& ins_names) {
                 value node;
                 node["output"]     = ins_names.at(ins);
                 node["name"]       = ins->name();
@@ -1310,7 +1310,7 @@ void program::print_graph(std::ostream& os, bool brief) const
 
     os << "digraph {\n\tperipheries=0;\n";
 
-    mm->print([&](auto ins, auto ins_names) {
+    mm->print([&](auto ins, const auto& ins_names) {
         const auto& ins_name = graphviz::enclose_name(ins_names.at(ins));
 
         os << "\t" << ins_name << "[";

@@ -902,16 +902,16 @@ value program::to_value(const serialize_context& sctx) const
                 {
                     node["debug_symbols"] = migraphx::to_value(ins->get_debug_symbols());
                 }
-                nodes.push_back(node);
+                nodes.push_back(std::move(node));
             },
             names);
-        mod_val["nodes"] = nodes;
+        mod_val["nodes"] = std::move(nodes);
         if(mod->bypass())
             mod_val["bypass"] = true;
-        module_vals[mod->name()] = mod_val;
+        module_vals[mod->name()] = std::move(mod_val);
     }
 
-    result["modules"] = module_vals;
+    result["modules"] = std::move(module_vals);
 
     return result;
 }
@@ -1039,7 +1039,7 @@ void program::from_value(const value& v, bool finalize, const serialize_context&
             this->impl->contexts[i].from_value(ctx_vals[i]);
     }
 
-    auto module_vals = v.at("modules");
+    const auto& module_vals = v.at("modules");
     for(const auto& vv : module_vals)
     {
         const auto& name = vv.get_key();

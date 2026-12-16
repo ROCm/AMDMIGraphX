@@ -33,6 +33,7 @@
 #include <migraphx/argument.hpp>
 #include <migraphx/op/normalize_attribute.hpp>
 #include <migraphx/shape_for_each.hpp>
+#include <migraphx/sym_argument.hpp>
 #include <migraphx/value.hpp>
 
 namespace migraphx {
@@ -63,6 +64,19 @@ struct reverse
     {
         check_shapes{inputs, *this}.has(1);
         return inputs[0].with_lens(inputs[0].lens());
+    }
+
+    sym_argument symbolic_compute(const shape& output_shape,
+                                  const std::vector<sym_argument>& args) const
+    {
+        if(args.size() != 1 or args[0].empty() or output_shape.dynamic() or
+           args[0].get_shape() != output_shape)
+            return {};
+        if(std::any_of(axes.begin(), axes.end(), [&](std::size_t axis) {
+               return axis >= output_shape.ndim() or output_shape.lens()[axis] != 1;
+           }))
+            return {};
+        return args[0];
     }
 
     argument compute(const shape& s, std::vector<argument> args) const

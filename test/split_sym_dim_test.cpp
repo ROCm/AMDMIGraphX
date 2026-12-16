@@ -2778,6 +2778,53 @@ TEST_CASE(split_sym_dim_orders_merged_blocks_by_dependencies)
     EXPECT(matches_expected(p, expected));
 }
 
+TEST_CASE(split_sym_dim_exposes_sources_of_value_absorbed_by_two_blocks)
+{
+    // row has a fixed shape, so both blocks absorb it. The second block recomputes it from
+    // producer, which must therefore be exposed by the first block even though producer has no
+    // direct use outside that block.
+    auto n = var("n", {1, 4}, {2});
+    auto k = var("k", {1, 4}, {2});
+    migraphx::program p;
+    auto& m = *p.get_main_module();
+    auto x =
+        m.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}});
+    auto y =
+        m.add_parameter("y", migraphx::shape{migraphx::shape::float_type, {dd{k}, dd{lit(4)}}});
+    auto index = m.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {0}});
+
+    auto producer = m.add_instruction(migraphx::make_op("relu"), y);
+    auto row      = m.add_instruction(migraphx::make_op("gather", {{"axis", 0}}), producer, index);
+    auto row2d    = m.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), row);
+    auto local    = m.add_instruction(
+        migraphx::make_op("multibroadcast",
+                          {{"out_dyn_dims", migraphx::to_value(std::vector<dd>{dd{k}, dd{lit(4)}})}}),
+        std::vector<migraphx::instruction_ref>{row2d, producer});
+    auto same     = m.add_instruction(migraphx::make_op("equal"), producer, local);
+    auto consumer = m.add_instruction(
+        migraphx::make_op("multibroadcast",
+                          {{"out_dyn_dims", migraphx::to_value(std::vector<dd>{dd{n}, dd{lit(4)}})}}),
+        std::vector<migraphx::instruction_ref>{row2d, x});
+    auto shifted = m.add_instruction(migraphx::make_op("add"), x, consumer);
+    m.add_return({same, shifted});
+
+    run_pass(p, 3);
+
+    std::vector<migraphx::instruction_ref> selects;
+    for(auto ins : migraphx::iterator_for(m))
+        if(ins->name() == "select_module")
+            selects.push_back(ins);
+    EXPECT(selects.size() == 2);
+    // The first block also exposes producer, which the second block reads.
+    EXPECT(selects.front()->get_shape().sub_shapes().size() == 2);
+    EXPECT(std::any_of(selects.back()->inputs().begin(),
+                       selects.back()->inputs().end(),
+                       [&](auto input) {
+                           return input->name() == "get_tuple_elem" and
+                                  input->inputs().front() == selects.front();
+                       }));
+}
+
 TEST_CASE(split_sym_dim_rejects_cyclic_residual_merge)
 {
     migraphx::program p;

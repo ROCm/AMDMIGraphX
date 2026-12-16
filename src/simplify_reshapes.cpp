@@ -1784,6 +1784,9 @@ struct find_gather
         auto ins          = r.result;
         auto indices_ins  = r.instructions["indices"];
         auto data_ins     = r.instructions["data"];
+        // The index arithmetic below needs fixed data and output lengths.
+        if(data_ins->get_shape().dynamic() or ins->get_shape().dynamic())
+            return;
         auto gather_op    = any_cast<op::gather>(ins->get_operator());
         const auto& dlens = data_ins->get_shape().lens();
         if(dlens.empty())
@@ -1882,6 +1885,8 @@ struct find_gather_scalar
         auto ins         = r.result;
         auto indices_ins = r.instructions["indices"];
         auto data_ins    = r.instructions["data"];
+        if(ins->get_shape().dynamic())
+            return;
 
         auto new_indices =
             m.insert_instruction(ins, make_op("unsqueeze", {{"axes", {0}}}), indices_ins);

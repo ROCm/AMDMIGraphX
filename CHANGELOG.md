@@ -40,7 +40,7 @@ Full documentation for MIGraphX is available at
 
 ### Optimized
 
-* Enabled the direct convolution kernel by default on gfx1100 and gfx1151 and tuned it for FP32 3x3 convolutions with stride 2.
+* Enabled direct convolution by default on gfx1100 and gfx1151. Tuned FP32 3x3 stride-2 convolutions on gfx1100, gfx1151 and gfx1201.
 * Improved convolution performance on large inputs by having the default `channels_auto` value of the `convolution_layout` backend option weigh each layout and contiguous copy by the bytes it moves instead of counting copies, so full-resolution activation copies no longer make it pick `channels_last` over a faster `channels_first`. This applies on gfx11 and gfx12; other GPUs keep counting copies (#5503).
 * Changed GPU tuning to time candidates as HIP graphs when every candidate for a problem launches only kernels. This removes host launch gaps from the measurements of kernels that run for a few microseconds, so tuning picks faster solutions (#5485).
 

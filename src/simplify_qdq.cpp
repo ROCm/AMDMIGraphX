@@ -561,11 +561,6 @@ inline auto block_dq(const std::string& scale)
     // clang-format on
 }
 
-bool is_shape_preserving(const operation& op)
-{
-    return contains({"contiguous", "convert"}, op.name());
-}
-
 // The number of consecutive values along `axis` that share one scale, or 0 when the scales do
 // not repeat in blocks along it. `ins_between` are the instructions between the
 // dequantizelinear and the quantized op, which are replayed on the scale.
@@ -589,7 +584,12 @@ std::size_t get_scale_block_size(instruction_ref scale,
                    ins_between.rend(),
                    std::back_inserter(ops),
                    [](instruction_ref ins) { return ins->get_operator(); });
-    ops.erase(std::remove_if(ops.begin(), ops.end(), &is_shape_preserving), ops.end());
+    // shape_transform_descriptor rejects convert, which keeps the lens and strides. Keep
+    // contiguous, since a later reshape_lazy relies on the layout it makes.
+    ops.erase(std::remove_if(ops.begin(),
+                             ops.end(),
+                             [](const operation& op) { return op.name() == "convert"; }),
+              ops.end());
     if(root->get_shape().dynamic())
         return 0;
     auto desc = shape_transform_descriptor::create(root->get_shape().lens(), ops);
@@ -607,14 +607,63 @@ std::size_t get_scale_block_size(instruction_ref scale,
     });
 }
 
+// An operand made of unpack_fp4 values: whether it is one, and the axis of the unpacked tensor
+// that holds the two values of each packed byte, when that axis can be followed through the views.
+struct fp4_operand
+{
+    bool is_fp4 = false;
+    std::optional<std::size_t> packed_axis;
+};
+
+// `x` is the input of a dequantizelinear and `after` the instructions between it and the operand
+fp4_operand get_fp4_operand(instruction_ref x, const std::vector<instruction_ref>& after)
+{
+    auto [root, ops] = get_input_ops_if(x, [](instruction_ref ins) {
+        return contains({"transpose",
+                         "contiguous",
+                         "convert",
+                         "broadcast",
+                         "multibroadcast",
+                         "unsqueeze",
+                         "squeeze",
+                         "reshape",
+                         "reshape_lazy"},
+                        ins->name());
+    });
+    if(root->name() != "unpack_fp4")
+        return {};
+    std::transform(after.rbegin(), after.rend(), std::back_inserter(ops), [](instruction_ref ins) {
+        return ins->get_operator();
+    });
+    auto axis = root->get_operator().to_value()["axis"].to<int64_t>();
+    if(axis < 0)
+        axis += root->get_shape().ndim();
+    std::optional<std::size_t> packed = axis;
+    for(const auto& op : ops)
+    {
+        if(not packed.has_value() or contains({"contiguous", "convert"}, op.name()))
+            continue;
+        if(op.name() == "transpose")
+        {
+            auto perm = op.to_value()["permutation"].to_vector<int64_t>();
+            auto it   = std::find(perm.begin(), perm.end(), *packed);
+            packed    = it == perm.end() ? std::nullopt
+                                         : std::optional<std::size_t>(it - perm.begin());
+        }
+        else
+        {
+            packed = std::nullopt;
+        }
+    }
+    return {true, packed};
+}
+
 // The fp4 values x with the same contents but packed along k_axis: moved to the last axis, packed
 // there, unpacked and moved back. mlir tells rocMLIR the axis with stride 1 is the packed one.
 instruction_ref
 pack_fp4_along_k(module& m, instruction_ref pos, instruction_ref x, std::size_t k_axis)
 {
     const auto& s = x->get_shape();
-    if(s.strides().at(k_axis) == 1)
-        return x;
     std::vector<int64_t> perm(s.ndim());
     std::iota(perm.begin(), perm.end(), 0);
     std::rotate(perm.begin() + k_axis, perm.begin() + k_axis + 1, perm.end());
@@ -667,8 +716,9 @@ struct match_find_mx_quantizable_ops
         auto qop    = r.result;
         auto dq1    = r.instructions["dq1"];
         auto dq2    = r.instructions["dq2"];
-        auto scale1 = r.instructions["scale1"];
-        auto scale2 = r.instructions["scale2"];
+        // The scale the dequantizelinear reads, with the broadcasts the matcher skipped
+        auto scale1 = dq1->inputs().at(1);
+        auto scale2 = dq2->inputs().at(1);
 
         // Propagate q1 and q2 through any broadcasts and transposes before qop
         // Construct 4 arguments for block quantized op
@@ -687,6 +737,11 @@ struct match_find_mx_quantizable_ops
         if(not is_supported_block(scale1, qop_between_arg0, ndim - 1) or
            not is_supported_block(scale2, qop_between_arg1, ndim - 2))
             return;
+        // The scaled quant_dot takes fp4 operands only
+        auto fp4_1 = get_fp4_operand(dq1->inputs().front(), qop_between_arg0);
+        auto fp4_2 = get_fp4_operand(dq2->inputs().front(), qop_between_arg1);
+        if(not fp4_1.is_fp4 or not fp4_2.is_fp4)
+            return;
         qop_args.at(0) =
             propagate_quantized_ins(m, dq1, dq1->inputs().front(), qop_between_arg0, is_fp16_model);
         qop_args.at(1) =
@@ -703,12 +758,13 @@ struct match_find_mx_quantizable_ops
         }
         else if(qop->name() == "dot")
         {
-            // For constant operands the repack is folded at compile time
+            // For constant operands the repack is folded at compile time. An operand is repacked
+            // unless its packed axis is known to be K.
             if(pack_along_k)
             {
-                if(dq1->inputs().front()->name() == "unpack_fp4")
+                if(fp4_1.packed_axis != ndim - 1)
                     qop_args[0] = pack_fp4_along_k(m, qop, qop_args[0], ndim - 1);
-                if(dq2->inputs().front()->name() == "unpack_fp4")
+                if(fp4_2.packed_axis != ndim - 2)
                     qop_args[1] = pack_fp4_along_k(m, qop, qop_args[1], ndim - 2);
             }
             m.replace_instruction(qop, migraphx::make_op("quant_dot"), qop_args);

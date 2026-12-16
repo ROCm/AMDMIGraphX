@@ -37,6 +37,7 @@
 #include <migraphx/value.hpp>
 #include <test.hpp>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -2718,6 +2719,8 @@ TEST_CASE(split_sym_dim_orders_merged_blocks_by_dependencies)
 
     migraphx::program expected;
     std::vector<clone_spec> clones = {{1, 1}, {2, 2}, {3, 4}};
+    // The reduction masks the padded rows of the producer, so it joins the producer's block and
+    // only its scalar result crosses to the consumer's block
     auto producer_modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
         auto clone_k = var("k", {clone.min, clone.max});
         auto clone_y =
@@ -2725,22 +2728,27 @@ TEST_CASE(split_sym_dim_orders_merged_blocks_by_dependencies)
         auto padded_y =
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_y);
         auto clone_producer = sm.add_instruction(migraphx::make_op("relu"), padded_y);
-        sm.add_return({clone_producer});
+        std::vector<int64_t> indices_data(clone.max);
+        std::iota(indices_data.begin(), indices_data.end(), 0);
+        auto indices = sm.add_literal(migraphx::literal{
+            migraphx::shape{migraphx::shape::int64_type, {clone.max}}, indices_data});
+        auto extent = add_expected_clone_extent(sm, k, k, clone, clone_y);
+        auto zero   = sm.add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::float_type, {1}}, {0.0f}});
+        auto masked        = add_mask(sm, clone_producer, indices, extent, zero, 0);
+        auto clone_reduced = sm.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), masked);
+        sm.add_return({clone_producer, clone_reduced});
     });
     auto consumer_modules = add_clones(expected, 1, clones, [&](auto& sm, const auto& clone) {
         auto clone_n = var("n", {clone.min, clone.max});
         auto clone_x =
             sm.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{clone_n}}});
-        auto clone_producer = sm.add_parameter(
-            "#split_sym_dim_input_1_0", migraphx::shape{migraphx::shape::float_type, {dd{k}}});
+        auto clone_reduced = sm.add_parameter(
+            "#split_sym_dim_input_1_0", migraphx::shape{migraphx::shape::float_type, {1}});
         auto padded_x =
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_x);
         auto clone_independent = sm.add_instruction(migraphx::make_op("relu"), padded_x);
-        auto padded_producer =
-            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_producer);
-        auto clone_reduced =
-            sm.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), padded_producer);
-        auto clone_consumer = sm.add_instruction(
+        auto clone_consumer    = sm.add_instruction(
             migraphx::make_op("multibroadcast", {{"out_lens", {clone.max}}}), clone_reduced);
         sm.add_return({clone_independent, clone_consumer});
     });
@@ -2755,11 +2763,14 @@ TEST_CASE(split_sym_dim_orders_merged_blocks_by_dependencies)
             "select_module",
             {{"output_dyn_shapes",
               migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
-                  migraphx::shape{migraphx::shape::float_type, {dd{k}}, {lit(1)}}}})}}),
+                  migraphx::shape{migraphx::shape::float_type, {dd{k}}, {lit(1)}},
+                  migraphx::shape{migraphx::shape::float_type, {1}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_y},
         producer_modules);
     auto expected_producer = expected_main.add_instruction(
         migraphx::make_op("get_tuple_elem", {{"index", 0}}), producer_select);
+    auto expected_reduced = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 1}}), producer_select);
     auto output_shapes = std::vector<migraphx::shape>{
         migraphx::shape{migraphx::shape::float_type, {dd{n}}, {lit(1)}},
         migraphx::shape{migraphx::shape::float_type, {dd{n}}, {lit(0)}}};
@@ -2767,7 +2778,7 @@ TEST_CASE(split_sym_dim_orders_merged_blocks_by_dependencies)
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes", migraphx::to_value(migraphx::shape{output_shapes})}}),
-        std::vector<migraphx::instruction_ref>{expected_producer, expected_x},
+        std::vector<migraphx::instruction_ref>{expected_reduced, expected_x},
         consumer_modules);
     auto expected_independent = expected_main.add_instruction(
         migraphx::make_op("get_tuple_elem", {{"index", 0}}), consumer_select);
@@ -5904,8 +5915,10 @@ TEST_CASE(split_sym_dim_accepts_derived_parameter_dimension)
     EXPECT(p.sort() == expected.sort());
 }
 
-TEST_CASE(split_sym_dim_does_not_propagate_broadcast_padding_to_unmapped_axis)
+TEST_CASE(split_sym_dim_masks_reduce_of_broadcast_on_unmapped_axis)
 {
+    // The broadcast cannot carry the reduction padding to the unmapped axis of data, so the
+    // reduction masks the padded rows in the same block
     auto n = var("n", {1, 2});
     migraphx::program p;
     auto& m = *p.get_main_module();
@@ -5925,28 +5938,23 @@ TEST_CASE(split_sym_dim_does_not_propagate_broadcast_padding_to_unmapped_axis)
 
     migraphx::program expected;
     std::vector<clone_spec> clones = {{1, 1}, {2, 2}};
-    auto broadcast_modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+    auto modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
         auto clone_n    = var("n", {clone.min, clone.max});
         auto clone_data = sm.add_parameter(
             "data", migraphx::shape{migraphx::shape::float_type, {dd{lit(1)}, dd{clone_n}}});
-        clone_data =
+        auto padded =
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_data);
-        auto clone_output = sm.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_lens", {clone.max, clone.max}}}),
-            clone_data);
-        sm.add_return({clone_output});
-    });
-    auto reduce_modules    = add_clones(expected, 1, clones, [&](auto& sm, const auto& clone) {
-        auto clone_n = var("n", {clone.min, clone.max});
-        sm.add_parameter("data",
-                         migraphx::shape{migraphx::shape::float_type, {dd{lit(1)}, dd{clone_n}}});
-        auto clone_input = sm.add_parameter(
-            "#split_sym_dim_input_1_0",
-            migraphx::shape{migraphx::shape::float_type, {clone.max, clone.max}, {0, 1}});
-        clone_input =
-            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_input);
-        auto clone_output =
-            sm.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), clone_input);
+        auto clone_broadcast = sm.add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {clone.max, clone.max}}}), padded);
+        std::vector<int64_t> indices_data(clone.max);
+        std::iota(indices_data.begin(), indices_data.end(), 0);
+        auto indices = sm.add_literal(migraphx::literal{
+            migraphx::shape{migraphx::shape::int64_type, {clone.max}}, indices_data});
+        auto extent = add_expected_clone_extent(sm, n, n, clone, clone_data);
+        auto zero   = sm.add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::float_type, {1}}, {0.0f}});
+        auto masked       = add_mask(sm, clone_broadcast, indices, extent, zero, 0);
+        auto clone_output = sm.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), masked);
         sm.add_return({clone_output});
     });
 
@@ -5956,27 +5964,16 @@ TEST_CASE(split_sym_dim_does_not_propagate_broadcast_padding_to_unmapped_axis)
     expected_main.add_parameter("dims",
                                 migraphx::shape{migraphx::shape::int64_type, {std::size_t{2}}});
     auto target_n = var("split_sym_dim_n_target", {1, 2}, {1, 2});
-    migraphx::shape broadcast_output_shape{
-        migraphx::shape::float_type, {dd{n}, dd{target_n}}, {lit(0), lit(1)}};
-    auto broadcast_select = expected_main.add_instruction(
-        migraphx::make_op("select_module",
-                          {{"output_dyn_shapes",
-                            migraphx::to_value(migraphx::shape{
-                                std::vector<migraphx::shape>{broadcast_output_shape}})}}),
-        std::vector<migraphx::instruction_ref>{expected_data},
-        broadcast_modules);
-    auto broadcast_output = expected_main.add_instruction(
-        migraphx::make_op("get_tuple_elem", {{"index", 0}}), broadcast_select);
-    auto reduce_select = expected_main.add_instruction(
+    auto select   = expected_main.add_instruction(
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes",
               migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{migraphx::shape{
                   migraphx::shape::float_type, {dd{lit(1)}, dd{n}}, {target_n, lit(1)}}}})}}),
-        std::vector<migraphx::instruction_ref>{broadcast_output, expected_data},
-        reduce_modules);
-    auto expected_output = expected_main.add_instruction(
-        migraphx::make_op("get_tuple_elem", {{"index", 0}}), reduce_select);
+        std::vector<migraphx::instruction_ref>{expected_data},
+        modules);
+    auto expected_output =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
     expected_main.add_return({expected_output});
 
     EXPECT(p.sort() == expected.sort());
@@ -6372,8 +6369,10 @@ TEST_CASE(split_sym_dim_propagates_sum_padding_through_exp)
     EXPECT(p.sort() == expected.sort());
 }
 
-TEST_CASE(split_sym_dim_reapplies_propagated_padding_axis_at_boundary)
+TEST_CASE(split_sym_dim_masks_reductions_with_conflicting_fills_on_two_axes)
 {
+    // The products need a one fill and the sums a zero fill from the same exp on both axes, so
+    // every reduction masks the padded region in one block instead of repadding at a boundary
     auto s = var("s", {1, 4});
     auto t = var("t", {1, 4});
     migraphx::program p;
@@ -6402,41 +6401,61 @@ TEST_CASE(split_sym_dim_reapplies_propagated_padding_axis_at_boundary)
     std::vector<repad_clone_spec> clones = {{1, 1, 1, 1}, {2, 4, 1, 1}, {1, 1, 2, 4}, {2, 4, 2, 4}};
 
     migraphx::program expected;
-    auto first_modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+    auto modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
         auto clone_s     = var("s", {clone.s_min, clone.s_max});
         auto clone_t     = var("t", {clone.t_min, clone.t_max});
+        auto zero        = sm.add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::float_type, {1}}, {0.0f}});
+        auto one = sm.add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::float_type, {1}}, {1.0f}});
+        std::map<std::size_t, migraphx::instruction_ref> index_literals;
+        auto indices = [&](std::size_t len) {
+            if(index_literals.count(len) == 0)
+            {
+                std::vector<int64_t> data(len);
+                std::iota(data.begin(), data.end(), 0);
+                index_literals[len] = sm.add_literal(
+                    migraphx::literal{migraphx::shape{migraphx::shape::int64_type, {len}}, data});
+            }
+            return index_literals.at(len);
+        };
+        indices(clone.s_max);
+        indices(clone.t_max);
         auto clone_input = sm.add_parameter(
             "input", migraphx::shape{migraphx::shape::float_type, {dd{clone_s}, dd{clone_t}}});
+        auto extent = [&](const se& root, std::size_t min, std::size_t max) {
+            if(min != max)
+                return sm.add_instruction(
+                    migraphx::make_op("eval_expr_from_shape",
+                                      {{"expressions", migraphx::to_value(std::vector<se>{root})}}),
+                    clone_input);
+            return sm.add_literal(migraphx::literal{
+                migraphx::shape{migraphx::shape::int64_type, {1}}, {int64_t(min)}});
+        };
         auto pad =
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_input);
-        auto exp    = sm.add_instruction(migraphx::make_op("exp"), pad);
-        auto row    = sm.add_instruction(migraphx::make_op("reduce_prod", {{"axes", {0}}}), exp);
-        auto column = sm.add_instruction(migraphx::make_op("reduce_prod", {{"axes", {1}}}), exp);
-        sm.add_return({row, column, exp});
+        auto exp      = sm.add_instruction(migraphx::make_op("exp"), pad);
+        auto s_extent = extent(s, clone.s_min, clone.s_max);
+        auto row      = sm.add_instruction(
+            migraphx::make_op("reduce_prod", {{"axes", {0}}}),
+            add_mask(sm, exp, indices(clone.s_max), s_extent, one, 0));
+        auto t_extent = extent(t, clone.t_min, clone.t_max);
+        auto column   = sm.add_instruction(
+            migraphx::make_op("reduce_prod", {{"axes", {1}}}),
+            add_mask(sm, exp, indices(clone.t_max), t_extent, one, 1));
+        auto inner = sm.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}),
+                                        add_mask(sm, exp, indices(clone.t_max), t_extent, zero, 1));
+        auto outer = sm.add_instruction(
+            migraphx::make_op("reduce_sum", {{"axes", {0}}}),
+            add_mask(sm, inner, indices(clone.s_max), s_extent, zero, 0));
+        sm.add_return({row, column, outer});
     });
 
     auto target_t       = var("split_sym_dim_t_target", {1, 4}, {1, 4});
-    auto second_modules = add_clones(expected, 1, clones, [&](auto& sm, const auto& clone) {
-        auto clone_s = var("s", {clone.s_min, clone.s_max});
-        auto clone_t = var("t", {clone.t_min, clone.t_max});
-        sm.add_parameter("input",
-                         migraphx::shape{migraphx::shape::float_type, {dd{clone_s}, dd{clone_t}}});
-        auto boundary =
-            sm.add_parameter("#split_sym_dim_input_1_0",
-                             migraphx::shape{migraphx::shape::float_type,
-                                             {dd{migraphx::sym::min(clone_s, lit(clone.s_max))},
-                                              dd{migraphx::sym::min(clone_t, lit(clone.t_max))}},
-                                             {target_t, lit(1)}});
-        auto pad = sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), boundary);
-        auto inner = sm.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), pad);
-        auto outer = sm.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), inner);
-        sm.add_return({outer});
-    });
-
     auto& expected_main = *expected.get_main_module();
     auto expected_input = expected_main.add_parameter(
         "input", migraphx::shape{migraphx::shape::float_type, {dd{s}, dd{t}}});
-    auto first_select = expected_main.add_instruction(
+    auto select = expected_main.add_instruction(
         migraphx::make_op(
             "select_module",
             {{"output_dyn_shapes",
@@ -6445,37 +6464,24 @@ TEST_CASE(split_sym_dim_reapplies_propagated_padding_axis_at_boundary)
                       migraphx::shape::float_type, {dd{lit(1)}, dd{t}}, {target_t, lit(1)}},
                   migraphx::shape{
                       migraphx::shape::float_type, {dd{s}, dd{lit(1)}}, {lit(1), lit(1)}},
-                  migraphx::shape{
-                      migraphx::shape::float_type, {dd{s}, dd{t}}, {target_t, lit(1)}}}})}}),
-        std::vector<migraphx::instruction_ref>{expected_input},
-        first_modules);
-
-    auto expected_row = expected_main.add_instruction(
-        migraphx::make_op("get_tuple_elem", {{"index", 0}}), first_select);
-
-    auto expected_column = expected_main.add_instruction(
-        migraphx::make_op("get_tuple_elem", {{"index", 1}}), first_select);
-
-    auto expected_exp = expected_main.add_instruction(
-        migraphx::make_op("get_tuple_elem", {{"index", 2}}), first_select);
-
-    auto second_select = expected_main.add_instruction(
-        migraphx::make_op(
-            "select_module",
-            {{"output_dyn_shapes",
-              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                   migraphx::shape{migraphx::shape::float_type, {dd{lit(1)}, dd{lit(1)}}}}})}}),
-        std::vector<migraphx::instruction_ref>{expected_exp, expected_input},
-        second_modules);
-    auto expected_sum = expected_main.add_instruction(
-        migraphx::make_op("get_tuple_elem", {{"index", 0}}), second_select);
+        std::vector<migraphx::instruction_ref>{expected_input},
+        modules);
+    auto expected_row =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
+    auto expected_column =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), select);
+    auto expected_sum =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 2}}), select);
     expected_main.add_return({expected_row, expected_column, expected_sum});
 
     EXPECT(p.sort() == expected.sort());
 }
 
-TEST_CASE(split_sym_dim_refuses_conflicting_padding_propagation)
+TEST_CASE(split_sym_dim_masks_conflicting_padding_requirements)
 {
+    // The sum needs a zero fill and the product a one fill from the same exp, which no padding
+    // of x provides, so both reductions mask the padded region in one block
     auto n = var("n", {1, 2});
     migraphx::program p;
     auto& m   = *p.get_main_module();
@@ -6489,59 +6495,52 @@ TEST_CASE(split_sym_dim_refuses_conflicting_padding_propagation)
 
     migraphx::program expected;
     std::vector<clone_spec> clones = {{1, 1}, {2, 2}};
-    auto sum_modules     = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+    auto modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+        std::vector<int64_t> indices_data(clone.max);
+        std::iota(indices_data.begin(), indices_data.end(), 0);
+        auto indices = sm.add_literal(migraphx::literal{
+            migraphx::shape{migraphx::shape::int64_type, {clone.max}}, indices_data});
         auto clone_x =
             sm.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {clone.max}});
-        clone_x = sm.add_instruction(
-            migraphx::make_op("fixed_pad", {{"value", -std::numeric_limits<float>::infinity()}}),
-            clone_x);
-        auto clone_exp = sm.add_instruction(migraphx::make_op("exp"), clone_x);
-        auto clone_sum =
-            sm.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), clone_exp);
-        sm.add_return({clone_sum, clone_exp});
-    });
-    auto product_modules = add_clones(expected, 1, clones, [&](auto& sm, const auto& clone) {
-        sm.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {clone.max}});
-        auto clone_input = sm.add_parameter(
-            "#split_sym_dim_input_1_0", migraphx::shape{migraphx::shape::float_type, {clone.max}});
-        clone_input =
-            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 1.0f}}), clone_input);
-        auto clone_output =
-            sm.add_instruction(migraphx::make_op("reduce_prod", {{"axes", {0}}}), clone_input);
-        sm.add_return({clone_output});
+        auto extent = add_expected_clone_extent(sm, n, n, clone, clone_x);
+        auto padded =
+            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_x);
+        auto clone_exp = sm.add_instruction(migraphx::make_op("exp"), padded);
+        auto zero      = sm.add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::float_type, {1}}, {0.0f}});
+        auto one = sm.add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::float_type, {1}}, {1.0f}});
+        auto clone_sum = sm.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}),
+                                            add_mask(sm, clone_exp, indices, extent, zero, 0));
+        auto clone_prod = sm.add_instruction(migraphx::make_op("reduce_prod", {{"axes", {0}}}),
+                                             add_mask(sm, clone_exp, indices, extent, one, 0));
+        sm.add_return({clone_sum, clone_prod});
     });
 
     auto& expected_main = *expected.get_main_module();
     auto expected_x =
         expected_main.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}}});
-    auto sum_select = expected_main.add_instruction(
+    auto select = expected_main.add_instruction(
         migraphx::make_op("select_module",
                           {{"output_dyn_shapes",
                             migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type, {1}},
-                                migraphx::shape{migraphx::shape::float_type, {dd{n}}}}})}}),
-        std::vector<migraphx::instruction_ref>{expected_x},
-        sum_modules);
-    auto expected_sum = expected_main.add_instruction(
-        migraphx::make_op("get_tuple_elem", {{"index", 0}}), sum_select);
-    auto expected_exp = expected_main.add_instruction(
-        migraphx::make_op("get_tuple_elem", {{"index", 1}}), sum_select);
-    auto product_select = expected_main.add_instruction(
-        migraphx::make_op("select_module",
-                          {{"output_dyn_shapes",
-                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type, {1}}}})}}),
-        std::vector<migraphx::instruction_ref>{expected_exp, expected_x},
-        product_modules);
-    auto expected_product = expected_main.add_instruction(
-        migraphx::make_op("get_tuple_elem", {{"index", 0}}), product_select);
-    expected_main.add_return({expected_sum, expected_product});
+        std::vector<migraphx::instruction_ref>{expected_x},
+        modules);
+    auto expected_sum =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
+    auto expected_prod =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), select);
+    expected_main.add_return({expected_sum, expected_prod});
 
     EXPECT(p.sort() == expected.sort());
 }
 
-TEST_CASE(split_sym_dim_refuses_exclusive_prefix_scan_padding_propagation)
+TEST_CASE(split_sym_dim_masks_reduce_after_exclusive_prefix_scan)
 {
+    // The scan cannot supply the reduction's padding, so the reduction masks the padded region
+    // in the same block instead of starting a new one
     auto n = var("n", {1, 2});
     migraphx::program p;
     auto& m = *p.get_main_module();
@@ -6555,47 +6554,37 @@ TEST_CASE(split_sym_dim_refuses_exclusive_prefix_scan_padding_propagation)
 
     migraphx::program expected;
     std::vector<clone_spec> clones = {{1, 1}, {2, 2}};
-    auto scan_modules   = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+    auto modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
         auto clone_x =
             sm.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {clone.max}});
-        clone_x = sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_x);
-        auto clone_output = sm.add_instruction(
-            migraphx::make_op("prefix_scan_sum", {{"axis", 0}, {"exclusive", true}}), clone_x);
-        sm.add_return({clone_output});
-    });
-    auto reduce_modules = add_clones(expected, 1, clones, [&](auto& sm, const auto& clone) {
-        sm.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {clone.max}});
-        auto clone_input = sm.add_parameter(
-            "#split_sym_dim_input_1_0", migraphx::shape{migraphx::shape::float_type, {clone.max}});
-        clone_input = sm.add_instruction(
-            migraphx::make_op("fixed_pad", {{"value", std::numeric_limits<float>::lowest()}}),
-            clone_input);
-        auto clone_output =
-            sm.add_instruction(migraphx::make_op("reduce_max", {{"axes", {0}}}), clone_input);
+        auto padded =
+            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_x);
+        auto scan = sm.add_instruction(
+            migraphx::make_op("prefix_scan_sum", {{"axis", 0}, {"exclusive", true}}), padded);
+        std::vector<int64_t> indices_data(clone.max);
+        std::iota(indices_data.begin(), indices_data.end(), 0);
+        auto indices = sm.add_literal(migraphx::literal{
+            migraphx::shape{migraphx::shape::int64_type, {clone.max}}, indices_data});
+        auto extent = add_expected_clone_extent(sm, n, n, clone, clone_x);
+        auto fill   = sm.add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::float_type, {1}}, {std::numeric_limits<float>::lowest()}});
+        auto masked       = add_mask(sm, scan, indices, extent, fill, 0);
+        auto clone_output = sm.add_instruction(migraphx::make_op("reduce_max", {{"axes", {0}}}), masked);
         sm.add_return({clone_output});
     });
 
     auto& expected_main = *expected.get_main_module();
     auto expected_x =
         expected_main.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}}});
-    auto scan_select = expected_main.add_instruction(
-        migraphx::make_op("select_module",
-                          {{"output_dyn_shapes",
-                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
-                                migraphx::shape{migraphx::shape::float_type, {dd{n}}}}})}}),
-        std::vector<migraphx::instruction_ref>{expected_x},
-        scan_modules);
-    auto scan_output = expected_main.add_instruction(
-        migraphx::make_op("get_tuple_elem", {{"index", 0}}), scan_select);
-    auto reduce_select = expected_main.add_instruction(
+    auto select = expected_main.add_instruction(
         migraphx::make_op("select_module",
                           {{"output_dyn_shapes",
                             migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type, {1}}}})}}),
-        std::vector<migraphx::instruction_ref>{scan_output, expected_x},
-        reduce_modules);
-    auto expected_output = expected_main.add_instruction(
-        migraphx::make_op("get_tuple_elem", {{"index", 0}}), reduce_select);
+        std::vector<migraphx::instruction_ref>{expected_x},
+        modules);
+    auto expected_output =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
     expected_main.add_return({expected_output});
 
     EXPECT(p.sort() == expected.sort());
@@ -6680,8 +6669,10 @@ TEST_CASE(split_sym_dim_refuses_integer_subtraction_padding_propagation)
     check_type(migraphx::shape::uint64_type, uint64_t{1}, "reduce_min");
 }
 
-TEST_CASE(split_sym_dim_refuses_reverse_prefix_scan_padding_propagation)
+TEST_CASE(split_sym_dim_masks_reduce_after_reverse_prefix_scan)
 {
+    // The scan cannot supply the reduction's padding, so the reduction masks the padded region
+    // in the same block instead of starting a new one
     auto n = var("n", {1, 2});
     migraphx::program p;
     auto& m = *p.get_main_module();
@@ -6695,46 +6686,37 @@ TEST_CASE(split_sym_dim_refuses_reverse_prefix_scan_padding_propagation)
 
     migraphx::program expected;
     std::vector<clone_spec> clones = {{1, 1}, {2, 2}};
-    auto scan_modules   = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+    auto modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
         auto clone_x =
             sm.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {clone.max}});
-        clone_x = sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_x);
-        auto clone_output = sm.add_instruction(
-            migraphx::make_op("prefix_scan_sum", {{"axis", 0}, {"reverse", true}}), clone_x);
-        sm.add_return({clone_output});
-    });
-    auto reduce_modules = add_clones(expected, 1, clones, [&](auto& sm, const auto& clone) {
-        sm.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {clone.max}});
-        auto clone_input = sm.add_parameter(
-            "#split_sym_dim_input_1_0", migraphx::shape{migraphx::shape::float_type, {clone.max}});
-        clone_input =
-            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_input);
-        auto clone_output =
-            sm.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), clone_input);
+        auto padded =
+            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_x);
+        auto scan = sm.add_instruction(
+            migraphx::make_op("prefix_scan_sum", {{"axis", 0}, {"reverse", true}}), padded);
+        std::vector<int64_t> indices_data(clone.max);
+        std::iota(indices_data.begin(), indices_data.end(), 0);
+        auto indices = sm.add_literal(migraphx::literal{
+            migraphx::shape{migraphx::shape::int64_type, {clone.max}}, indices_data});
+        auto extent = add_expected_clone_extent(sm, n, n, clone, clone_x);
+        auto fill   = sm.add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::float_type, {1}}, {0.0f}});
+        auto masked       = add_mask(sm, scan, indices, extent, fill, 0);
+        auto clone_output = sm.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), masked);
         sm.add_return({clone_output});
     });
 
     auto& expected_main = *expected.get_main_module();
     auto expected_x =
         expected_main.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}}});
-    auto scan_select = expected_main.add_instruction(
-        migraphx::make_op("select_module",
-                          {{"output_dyn_shapes",
-                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
-                                migraphx::shape{migraphx::shape::float_type, {dd{n}}}}})}}),
-        std::vector<migraphx::instruction_ref>{expected_x},
-        scan_modules);
-    auto scan_output = expected_main.add_instruction(
-        migraphx::make_op("get_tuple_elem", {{"index", 0}}), scan_select);
-    auto reduce_select = expected_main.add_instruction(
+    auto select = expected_main.add_instruction(
         migraphx::make_op("select_module",
                           {{"output_dyn_shapes",
                             migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
                                 migraphx::shape{migraphx::shape::float_type, {1}}}})}}),
-        std::vector<migraphx::instruction_ref>{scan_output, expected_x},
-        reduce_modules);
-    auto expected_output = expected_main.add_instruction(
-        migraphx::make_op("get_tuple_elem", {{"index", 0}}), reduce_select);
+        std::vector<migraphx::instruction_ref>{expected_x},
+        modules);
+    auto expected_output =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
     expected_main.add_return({expected_output});
 
     EXPECT(p.sort() == expected.sort());

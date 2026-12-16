@@ -79,7 +79,11 @@ struct analyze_reduce : analyzer<analyze_reduce>
         auto result   = analyze_axes(ins, [&](std::size_t, std::size_t axis) {
             if(not contains(*axes, axis))
                 return parallel_axis();
-            return identity.has_value() ? contracted_axis(*identity) : axis_desc{};
+            if(not identity.has_value())
+                return axis_desc{};
+            auto desc          = contracted_axis(*identity);
+            desc.mask_fallback = true;
+            return desc;
         });
         if(identity.has_value() and result.supported)
         {

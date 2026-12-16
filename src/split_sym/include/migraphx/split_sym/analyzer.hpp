@@ -93,6 +93,9 @@ struct axis_desc
     bool coalesce_safe          = false;
     mask_role role              = mask_role::contracted;
     padding_semantics semantics = padding_semantics::exact;
+    // A padded axis that can instead be masked inside the clone when its producer cannot supply
+    // the required fill, which keeps the operation in its producer's block
+    bool mask_fallback = false;
 };
 
 axis_desc padded_axis(fill_kind fill, bool coalesce_safe);
@@ -146,6 +149,8 @@ struct operand_plan
     // Runtime masks applied inside the clone instead of relying on the pad fill.
     std::vector<axis_mask> masks;
     std::vector<padding_requirement> padding_requirements;
+    // Masks that replace padding_requirements when the block cannot meet them
+    std::vector<axis_mask> fallback_masks;
 
     bool zeros_contracted_region(const axis_mask& consumer) const
     {
@@ -322,6 +327,9 @@ symbolic_op_info analyze_axes(instruction_ref ins,
                 continue;
             operand.padding_requirements.push_back(
                 {axis, dimension.sym_expr, {desc.fill}, desc.semantics});
+            if(desc.mask_fallback and supports_mask(input.type(), desc.fill))
+                operand.fallback_masks.push_back(
+                    {axis, dimension.sym_expr, desc.fill, mask_role::contracted});
             if(fill != fill_kind::dont_care and fill != desc.fill)
                 MIGRAPHX_THROW("SPLIT_SYM_DIM: conflicting padding fills on one operand");
             fill = desc.fill;

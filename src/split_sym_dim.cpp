@@ -162,6 +162,8 @@ struct resolved_input_padding_plan
     std::optional<fill_kind> fill;
     std::optional<resolved_padding_variant_plan> variant;
     std::vector<std::size_t> repad_axes;
+    // Masks applied in the clone in place of the operand's padding requirements
+    std::vector<axis_mask> masks;
 };
 
 struct clone_input_plan
@@ -953,6 +955,49 @@ struct padding_resolution
     std::unordered_map<instruction_ref, std::vector<resolved_input_padding_plan>> resolved_inputs;
     std::unordered_set<instruction_ref> included;
     std::unordered_map<instruction_ref, std::vector<padding_use>> propagated;
+    // Operands whose padding requirements are replaced by their fallback masks
+    bool use_fallback_masks = false;
+    std::vector<std::pair<instruction_ref, std::size_t>> masked_operands;
+
+    const operand_plan* fallback_operand(const padding_use& use) const
+    {
+        if(not use_fallback_masks)
+            return nullptr;
+        const auto* plan = plans->find(use.consumer);
+        if(plan == nullptr or use.propagated.input >= plan->info.operands.size())
+            return nullptr;
+        const auto& operand = plan->info.operands.at(use.propagated.input);
+        if(operand.fallback_masks.empty() or
+           not contains(included, use.consumer->inputs().at(use.propagated.input)))
+            return nullptr;
+        // Every padded axis of the operand needs a mask, otherwise the padding is still required
+        if(not all_of(operand.padding_requirements, [&](const auto& requirement) {
+               return any_of(operand.fallback_masks,
+                             [&](const auto& mask) { return mask.axis == requirement.axis; });
+           }))
+            return nullptr;
+        return &operand;
+    }
+
+    // Replace the requirements of operands that can be masked by those masks
+    void apply_fallback_masks()
+    {
+        masked_operands.clear();
+        if(not use_fallback_masks)
+            return;
+        requirements.erase(std::remove_if(requirements.begin(),
+                                          requirements.end(),
+                                          [&](const padding_use& use) {
+                                              if(fallback_operand(use) == nullptr)
+                                                  return false;
+                                              std::pair<instruction_ref, std::size_t> key{
+                                                  use.consumer, use.propagated.input};
+                                              if(not contains(masked_operands, key))
+                                                  masked_operands.push_back(key);
+                                              return true;
+                                          }),
+                           requirements.end());
+    }
 
     bool collect_internal_requirements()
     {
@@ -1210,6 +1255,26 @@ struct padding_resolution
         return true;
     }
 
+    bool resolve_with_requirements()
+    {
+        if(not collect_internal_requirements())
+            return false;
+        apply_fallback_masks();
+        resolved_inputs.clear();
+        propagated.clear();
+        for(const auto& requirement : requirements)
+            add_propagated(requirement);
+        if(not propagate_internal() or not resolve_boundaries())
+            return false;
+        for(const auto& [consumer, input] : masked_operands)
+        {
+            auto& inputs =
+                resolved_inputs.try_emplace(consumer, consumer->inputs().size()).first->second;
+            inputs.at(input).masks = plans->at(consumer).info.operands.at(input).fallback_masks;
+        }
+        return true;
+    }
+
     bool resolve()
     {
         assert(plans != nullptr);
@@ -1217,13 +1282,19 @@ struct padding_resolution
                        ops.end(),
                        std::inserter(included, included.end()),
                        [](const auto* plan) { return plan->info.ins; });
-        if(not collect_internal_requirements())
+        auto initial = requirements;
+        if(resolve_with_requirements())
+            return true;
+        // Exact padding cannot be met inside the block; mask the operands that allow it instead
+        // of splitting the block, and retry
+        if(none_of(ops, [](const auto* plan) {
+               return any_of(plan->info.operands,
+                             [](const auto& operand) { return not operand.fallback_masks.empty(); });
+           }))
             return false;
-        resolved_inputs.clear();
-        propagated.clear();
-        for(const auto& requirement : requirements)
-            add_propagated(requirement);
-        return propagate_internal() and resolve_boundaries();
+        requirements       = std::move(initial);
+        use_fallback_masks = true;
+        return resolve_with_requirements();
     }
 };
 
@@ -1898,6 +1969,8 @@ struct block_dependency_graph
                         padding_variant = resolved->variant->plan;
                     if(resolved->fill.has_value())
                         operand.pad_value = fill_value(*resolved->fill);
+                    operand.masks.insert(
+                        operand.masks.end(), resolved->masks.begin(), resolved->masks.end());
                 }
 
                 auto source = args.at(input_index);

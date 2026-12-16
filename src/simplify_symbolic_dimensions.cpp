@@ -373,9 +373,10 @@ void bind_branch_inputs(module_pass_manager& mpm,
     std::size_t next    = 0;
     auto bind           = [&](instruction_ref arg) {
         // Both branches can use the same argument if every call binds it.
-        for(const auto& [name, input] : calls.front().args)
+        for(const auto& binding : calls.front().args)
         {
-            if(input == arg and not contains(existing, name) and
+            const auto& name = binding.first;
+            if(binding.second == arg and not contains(existing, name) and
                all_of(calls, [&](const auto& call) {
                    auto it = call.args.find(name);
                    return it != call.args.end() and it->second == arg;

@@ -30,7 +30,6 @@
 #include <migraphx/instruction_traversal.hpp>
 #include <migraphx/ranges.hpp>
 #include <algorithm>
-#include <iterator>
 #include <limits>
 #include <optional>
 #include <unordered_map>
@@ -361,29 +360,13 @@ select_module::runtime_symbol_values(const std::vector<argument>& args) const
         MIGRAPHX_THROW("SELECT_MODULE: runtime input does not match symbolic input shape");
     std::unordered_map<sym::expr, std::size_t> values;
     if(not std::all_of(symbol_bindings.begin(), symbol_bindings.end(), [&](const auto& binding) {
-           auto len               = args[binding.input_index].get_shape().lens().at(binding.axis);
+           auto len = args[binding.input_index].get_shape().lens().at(binding.axis);
+           if(binding.has_derived and binding.symbol.eval_uint(values) != len)
+               return false;
            auto [found, inserted] = values.emplace(binding.symbol, len);
            return inserted or found->second == len;
        }))
-        MIGRAPHX_THROW("SELECT_MODULE: repeated expression has inconsistent runtime dimensions");
-    // A dim such as n + 1 agrees with the value of n that another dim gives
-    std::unordered_map<sym::expr, std::size_t> variables;
-    std::copy_if(values.begin(),
-                 values.end(),
-                 std::inserter(variables, variables.end()),
-                 [](const auto& value) { return value.first.name() == "variable"; });
-    if(not std::all_of(values.begin(), values.end(), [&](const auto& value) {
-           const auto& [expression, len] = value;
-           if(expression.name() == "variable")
-               return true;
-           auto names = sym::find_variables(expression);
-           if(names.empty() or not std::all_of(names.begin(), names.end(), [&](const auto& v) {
-                  return variables.count(v) > 0;
-              }))
-               return true;
-           return expression.eval_uint(variables) == len;
-       }))
-        MIGRAPHX_THROW("SELECT_MODULE: derived expression has inconsistent runtime dimensions");
+        MIGRAPHX_THROW("SELECT_MODULE: inconsistent runtime dimensions");
     return values;
 }
 

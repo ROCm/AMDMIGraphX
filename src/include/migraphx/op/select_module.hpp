@@ -35,8 +35,10 @@
 #include <algorithm>
 #include <cassert>
 #include <functional>
+#include <iterator>
 #include <numeric>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace migraphx {
@@ -85,6 +87,7 @@ struct select_module
         std::size_t input_index;
         std::size_t axis;
         sym::expr symbol;
+        bool has_derived = false;
     };
 
     // Built from the instruction's fixed submodule list during finalization. Candidate indices
@@ -159,6 +162,20 @@ struct select_module
                                            {input_index, axis, sym::as_symbol(dim.sym_expr)});
                                    });
                            });
+        auto first_derived =
+            std::stable_partition(symbol_bindings.begin(),
+                                  symbol_bindings.end(),
+                                  [](const auto& b) { return b.symbol.name() == "variable"; });
+        std::unordered_set<sym::expr> variables;
+        std::transform(symbol_bindings.begin(),
+                       first_derived,
+                       std::inserter(variables, variables.end()),
+                       [](const auto& b) { return b.symbol; });
+        std::transform(first_derived, symbol_bindings.end(), first_derived, [&](auto b) {
+            b.has_derived = all_of(sym::find_variables(b.symbol),
+                                   [&](const auto& v) { return contains(variables, v); });
+            return b;
+        });
     }
 
     std::vector<std::string> get_input_parameter_names(const_module_ref mod) const

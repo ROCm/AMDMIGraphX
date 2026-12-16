@@ -364,8 +364,7 @@ operation_replacement make_operation_replacement(const operation& op, const subs
 
 } // namespace
 
-// Unify mismatched symbolic dimensions that the inputs of a pointwise instruction require to be
-// equal.
+// Unify symbolic dimensions that pointwise and multibroadcast instructions require to be equal.
 void simplify_symbolic_dimensions::apply(module& m) const
 {
     // Collect the required dimension relationships into equivalence sets before mutating the
@@ -374,21 +373,27 @@ void simplify_symbolic_dimensions::apply(module& m) const
     for(auto ins : iterator_for(m))
     {
         const auto& inputs = ins->inputs();
-        if(inputs.size() < 2 or not ins->get_operator().attributes().contains("pointwise"))
+        if(inputs.size() < 2)
             continue;
-        const auto& x = inputs.front()->get_shape();
+        const bool broadcast = ins->name() == "multibroadcast";
+        if(not broadcast and not ins->get_operator().attributes().contains("pointwise"))
+            continue;
+        const auto& x = broadcast ? ins->get_shape() : inputs.front()->get_shape();
         if(not x.symbolic())
             continue;
-        std::for_each(std::next(inputs.begin()), inputs.end(), [&](auto input) {
+        // Broadcast inputs align with the trailing output dimensions. A unit axis may expand.
+        auto first = broadcast ? inputs.begin() : std::next(inputs.begin());
+        std::for_each(first, inputs.end(), [&](auto input) {
             const auto& y = input->get_shape();
-            if(not y.symbolic() or x.ndim() != y.ndim())
+            if(not y.symbolic() or (broadcast ? y.ndim() > x.ndim() : y.ndim() != x.ndim()))
                 return;
-            migraphx::for_each(x.dyn_dims().begin(),
+            migraphx::for_each(x.dyn_dims().end() - y.ndim(),
                                x.dyn_dims().end(),
                                y.dyn_dims().begin(),
                                [&](const auto& a, const auto& b) {
-                                   if(a.sym_expr != b.sym_expr)
-                                       sets.merge(a.sym_expr, b.sym_expr);
+                                   if(a.sym_expr == b.sym_expr or (broadcast and b == 1))
+                                       return;
+                                   sets.merge(a.sym_expr, b.sym_expr);
                                });
         });
     }

@@ -810,10 +810,12 @@ TEST_CASE(simplify_symbolic_dimensions_mask_parameter)
     const auto n = var("n", {1, 8});
     for(bool mask_first : {false, true})
     {
+        auto mask_dims = [&](const auto& length) {
+            return mask_first ? dims{{lit(1)}, {lit(1)}, {length}} : dims{{length}};
+        };
         migraphx::module m1;
         {
-            auto mask = m1.add_parameter(
-                "mask", {migraphx::shape::float_type, dims{{lit(1)}, {lit(1)}, {m}}});
+            auto mask   = m1.add_parameter("mask", {migraphx::shape::float_type, mask_dims(m)});
             auto scores = m1.add_parameter(
                 "scores", {migraphx::shape::float_type, dims{{lit(1)}, {lit(12)}, {n + lit(1)}}});
             std::vector<migraphx::instruction_ref> args{scores, mask};
@@ -827,15 +829,15 @@ TEST_CASE(simplify_symbolic_dimensions_mask_parameter)
         auto kept = n + lit(1);
         migraphx::module m2;
         {
-            auto mask = m2.add_parameter(
-                "mask", {migraphx::shape::float_type, dims{{lit(1)}, {lit(1)}, {kept}}});
+            auto mask   = m2.add_parameter("mask", {migraphx::shape::float_type, mask_dims(kept)});
             auto scores = m2.add_parameter(
                 "scores", {migraphx::shape::float_type, dims{{lit(1)}, {lit(12)}, {kept}}});
             auto bcast = m2.add_instruction(
                 migraphx::make_op(
                     "multibroadcast",
                     {{"out_dyn_dims", migraphx::to_value(dims{{lit(1)}, {lit(12)}, {kept}})}}),
-                mask);
+                mask,
+                scores);
             std::vector<migraphx::instruction_ref> args{scores, bcast};
             if(mask_first)
                 std::swap(args.front(), args.back());

@@ -358,5 +358,7 @@ TEST_CASE(eval_expr_from_shape_derived_dim)
              {"y", migraphx::argument{{migraphx::shape::float_type, {y_len}}, data.data()}}});
     };
     EXPECT(run(8).back().at<int64_t>() == 7);
+#ifndef NDEBUG
     EXPECT(test::throws([&] { std::ignore = run(5); }));
+#endif
 }

@@ -31,7 +31,7 @@
 
 // The mask, of length attention_mask_sequence_length, is added to the scores of the past keys
 // and the new key, of length past_sequence_length + 1, as in a decoder with a KV cache
-static void run_symbolic_mask_add(const std::string& name)
+static void run_symbolic_mask_add(const std::string& name, bool split)
 {
     migraphx::onnx_options options;
     options.use_symbolic_shapes = true;
@@ -39,11 +39,12 @@ static void run_symbolic_mask_add(const std::string& name)
                                    {"attention_mask_sequence_length", {2, 65}},
                                    {"total_sequence_length", {2, 65}}};
     auto p                      = read_onnx(name, options);
-    migraphx::run_passes(p,
-                         {migraphx::simplify_symbolic_dimensions{},
-                          migraphx::dead_code_elimination{},
-                          migraphx::split_sym_dim{},
-                          migraphx::dead_code_elimination{}});
+    if(split)
+        migraphx::run_passes(p,
+                             {migraphx::simplify_symbolic_dimensions{},
+                              migraphx::dead_code_elimination{},
+                              migraphx::split_sym_dim{},
+                              migraphx::dead_code_elimination{}});
     p.compile(migraphx::make_target("ref"));
 
     const std::size_t heads    = 2;
@@ -100,9 +101,14 @@ static void run_symbolic_mask_add(const std::string& name)
     }
 }
 
-TEST_CASE(symbolic_mask_add_test) { run_symbolic_mask_add("symbolic_mask_add_test.onnx"); }
+TEST_CASE(symbolic_mask_add_test)
+{
+    for(bool split : {false, true})
+        run_symbolic_mask_add("symbolic_mask_add_test.onnx", split);
+}
 
 TEST_CASE(symbolic_mask_add_mask_first_test)
 {
-    run_symbolic_mask_add("symbolic_mask_add_mask_first_test.onnx");
+    for(bool split : {false, true})
+        run_symbolic_mask_add("symbolic_mask_add_mask_first_test.onnx", split);
 }

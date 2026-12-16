@@ -120,9 +120,8 @@ TEST_CASE(symbolic_range_common_dims_mismatch)
         test::throws([&] { migraphx::compute_broadcasted_dyn_dims(range_dims, symbolic_dims); }));
 }
 
-// A mask of length m added to scores of length n + 1 keeps m in either operand order; only the
-// axis of length 1 is broadcast
-TEST_CASE(symbolic_binary_own_symbol_either_order)
+// The mask uses the scores as a second input so its broadcast shape is known at run time.
+TEST_CASE(symbolic_binary_broadcast_either_order)
 {
     using migraphx::sym::lit;
     using migraphx::sym::var;
@@ -148,9 +147,11 @@ TEST_CASE(symbolic_binary_own_symbol_either_order)
             auto mask   = m2.add_parameter("mask", {migraphx::shape::float_type, mask_dims});
             auto scores = m2.add_parameter("scores", {migraphx::shape::float_type, scores_dims});
             auto bcast  = m2.add_instruction(
-                migraphx::make_op("multibroadcast",
-                                  {{"out_dyn_dims", migraphx::to_value(bcast_dims)}}),
-                mask);
+                migraphx::make_op(
+                    "multibroadcast",
+                    {{"out_dyn_dims", migraphx::to_value(mask_first ? bcast_dims : scores_dims)}}),
+                mask,
+                scores);
             std::vector<migraphx::instruction_ref> args{scores, bcast};
             if(mask_first)
                 std::swap(args.front(), args.back());
@@ -160,8 +161,8 @@ TEST_CASE(symbolic_binary_own_symbol_either_order)
     }
 }
 
-// Each input broadcasts the other's axis of length 1, and keeps its own symbol on the last axis
-TEST_CASE(symbolic_binary_mutual_broadcast_own_symbols)
+// Both inputs broadcast to the same dimensions, with the first providing the shape for the second
+TEST_CASE(symbolic_binary_mutual_broadcast)
 {
     using migraphx::sym::lit;
     using migraphx::sym::var;
@@ -172,7 +173,6 @@ TEST_CASE(symbolic_binary_mutual_broadcast_own_symbols)
     std::vector<migraphx::shape::dynamic_dimension> x_dims{{b}, {lit(1)}, {m}};
     std::vector<migraphx::shape::dynamic_dimension> y_dims{{lit(1)}, {lit(12)}, {n}};
     std::vector<migraphx::shape::dynamic_dimension> x_out{{b}, {lit(12)}, {m}};
-    std::vector<migraphx::shape::dynamic_dimension> y_out{{b}, {lit(12)}, {n}};
     migraphx::module m1;
     {
         auto x = m1.add_parameter("x", {migraphx::shape::float_type, x_dims});
@@ -184,9 +184,13 @@ TEST_CASE(symbolic_binary_mutual_broadcast_own_symbols)
         auto x  = m2.add_parameter("x", {migraphx::shape::float_type, x_dims});
         auto y  = m2.add_parameter("y", {migraphx::shape::float_type, y_dims});
         auto bx = m2.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_dyn_dims", migraphx::to_value(x_out)}}), x);
+            migraphx::make_op("multibroadcast", {{"out_dyn_dims", migraphx::to_value(x_out)}}),
+            x,
+            y);
         auto by = m2.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_dyn_dims", migraphx::to_value(y_out)}}), y);
+            migraphx::make_op("multibroadcast", {{"out_dyn_dims", migraphx::to_value(x_out)}}),
+            y,
+            bx);
         m2.add_return({m2.add_instruction(migraphx::make_op("add"), bx, by)});
     }
     EXPECT(m1 == m2);

@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -26,7 +26,6 @@
 #include <migraphx/make_op.hpp>
 #include <migraphx/matcher.hpp>
 #include <migraphx/common.hpp>
-#include <migraphx/ranges.hpp>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -56,12 +55,6 @@ struct find_pow2_div
         auto x   = r.instructions["x"];
 
         if(x->get_shape().type() != migraphx::shape::half_type)
-            return;
-        // When the result is only converted to float, propagate_precision calculates it in float
-        if(not ins->outputs().empty() and all_of(ins->outputs(), [](instruction_ref output) {
-               return output->name() == "convert" and
-                      output->get_shape().type() == migraphx::shape::float_type;
-           }))
             return;
         auto x_div_n = m.insert_instruction(ins, make_op("div"), {x, n});
         auto mul     = m.insert_instruction(ins, make_op("mul"), {x_div_n, x});

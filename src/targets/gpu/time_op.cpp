@@ -46,6 +46,15 @@ namespace gpu {
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_BENCHMARKING_BUNDLE);
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_BENCHMARKING_NRUNS);
 
+// Smallest share of a loop's wall time that event times are trusted at. On some devices the
+// events do not wait for the kernels between them, and the fastest candidate would be
+// whichever was mistimed. gfx1151 reports at most 5% of the wall time for single runs and 20%
+// for bundles this way. On gfx1201, where the events time the kernels, loops of several
+// single runs report at least 20%, the rest being the launches and the final wait, and
+// bundles at least 77%.
+static constexpr double min_event_fraction         = 0.1;
+static constexpr double min_bundled_event_fraction = 0.5;
+
 static std::vector<argument> generate_arguments(const std::vector<shape>& shapes,
                                                 unsigned long seed = 0,
                                                 random_mode rm     = random_mode::random)
@@ -101,22 +110,32 @@ double time_loop(migraphx::gpu::context& gctx,
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_start)
             .count();
     std::transform(events.begin(), events.end(), std::back_inserter(times), [&](const auto& p) {
-        return context::get_elapsed_ms(p.first.get(), p.second.get()) / bundle;
+        return context::get_elapsed_ms(p.first.get(), p.second.get());
     });
-    // On some platforms (e.g. certain APUs) hipEventElapsedTime reports ~0 for
-    // any span, which would make every candidate tie and the tuner always pick
-    // the first solution. If the event-measured total is implausibly small
-    // compared to the wall clock for the same loop, fall back to the
-    // wall-clock average.
-    const double event_total_ms = std::accumulate(times.begin(), times.end(), 0.0) * bundle;
-    if(event_total_ms < wall_ms * 0.01)
-        return wall_ms / (static_cast<double>(nruns) * bundle);
-    std::sort(times.begin(), times.end());
+    return time_per_run(std::move(times), bundle, wall_ms);
+}
 
+double time_per_run(std::vector<double> bundle_ms, int bundle, double wall_ms)
+{
+    if(bundle_ms.empty() or bundle <= 0)
+        MIGRAPHX_THROW("Timing bundle and runs must be greater than zero");
+    const double wall_run_ms = wall_ms / (static_cast<double>(bundle_ms.size()) * bundle);
+    // An event without a timestamp makes its bundle negative or longer than the loop
+    bundle_ms.erase(std::remove_if(bundle_ms.begin(),
+                                   bundle_ms.end(),
+                                   [&](double t) { return t < 0 or t > wall_ms; }),
+                    bundle_ms.end());
+    if(bundle_ms.empty())
+        return wall_run_ms;
+    std::sort(bundle_ms.begin(), bundle_ms.end());
     // compute common average by removing top and bottom 25% of values
-    std::size_t quarters = times.size() / 4;
-    double total         = std::accumulate(times.begin() + quarters, times.end() - quarters, 0.0);
-    return total / std::distance(times.begin() + quarters, times.end() - quarters);
+    std::size_t quarters = bundle_ms.size() / 4;
+    auto first           = bundle_ms.begin() + quarters;
+    auto last            = bundle_ms.end() - quarters;
+    const double run_ms  = std::accumulate(first, last, 0.0) / std::distance(first, last) / bundle;
+    if(run_ms < wall_run_ms * (bundle > 1 ? min_bundled_event_fraction : min_event_fraction))
+        return wall_run_ms;
+    return run_ms;
 }
 
 double

@@ -377,4 +377,63 @@ TEST_CASE(time_loop_runs_the_bundle_and_runs_of_each_call)
     }
 }
 
+TEST_CASE(time_per_run_averages_the_middle_half_of_the_bundles)
+{
+    // Sorted the bundles are 1 to 8ms, so the middle half is 3, 4, 5 and 6ms
+    EXPECT(test::within_abs(migraphx::gpu::time_per_run({8, 1, 7, 2, 6, 3, 5, 4}, 2, 40), 2.25));
+}
+
+TEST_CASE(time_per_run_keeps_event_times_of_a_kernel_shorter_than_its_launch)
+{
+    EXPECT(test::within_abs(migraphx::gpu::time_per_run({0.003, 0.003, 0.003, 0.003}, 1, 0.05),
+                            0.003));
+}
+
+TEST_CASE(time_per_run_uses_the_wall_time_when_the_events_are_near_zero)
+{
+    // What gfx1151 reports for four runs of a 14us kernel
+    EXPECT(test::within_abs(
+        migraphx::gpu::time_per_run({0.00022, 0.00016, 0.00016, 0.00013}, 1, 0.056), 0.014));
+}
+
+TEST_CASE(time_per_run_uses_the_wall_time_when_most_bundles_are_zero)
+{
+    EXPECT(test::within_abs(migraphx::gpu::time_per_run({0, 0, 0.006, 0, 0, 0, 0.006, 0}, 50, 6.0),
+                            0.015));
+}
+
+TEST_CASE(time_per_run_uses_the_wall_time_when_bundled_events_miss_most_of_it)
+{
+    // What gfx1151 reports for bundles of 100 runs of a 3.8us kernel
+    EXPECT(
+        test::within_abs(migraphx::gpu::time_per_run(
+                             {0.047, 0.043, 0.033, 0.036, 0.035, 0.059, 0.032, 0.028, 0.038, 2.809,
+                              0.007, 0.007, 0.007, 0.008, 0.007, 0.007, 0.007, 0.007, 0.007, 0.099},
+                             100,
+                             7.6),
+                         0.0038));
+}
+
+TEST_CASE(time_per_run_keeps_bundled_event_times_under_the_wall_time)
+{
+    EXPECT(
+        test::within_abs(migraphx::gpu::time_per_run({0.33, 0.33, 0.33, 0.33}, 100, 1.7), 0.0033));
+}
+
+TEST_CASE(time_per_run_drops_bundles_without_a_timestamp)
+{
+    // An event without a timestamp puts its bundle off by the uptime of the device
+    EXPECT(test::within_abs(migraphx::gpu::time_per_run({5, -2.8e9, 6, 2.8e9, 7}, 1, 40), 6.0));
+}
+
+TEST_CASE(time_per_run_uses_the_wall_time_when_no_bundle_has_a_timestamp)
+{
+    EXPECT(test::within_abs(migraphx::gpu::time_per_run({-2.8e9, 2.8e9}, 4, 16), 2.0));
+}
+
+TEST_CASE(time_per_run_no_bundles_throws)
+{
+    EXPECT(test::throws([&] { (void)migraphx::gpu::time_per_run({}, 1, 1.0); }));
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

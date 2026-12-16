@@ -99,6 +99,11 @@ time_op(const context& ictx, operation op, int bundle = 1, int nruns = 100);
 MIGRAPHX_GPU_EXPORT double
 time_loop(migraphx::gpu::context& gctx, int bundle, int nruns, const std::function<void()>& f);
 
+// The time of one run in ms of a timing loop, from the event time of each of its bundles of runs
+// and the wall time of the whole loop. Falls back to the wall time per run when the event
+// times cannot be the time of the runs.
+MIGRAPHX_GPU_EXPORT double time_per_run(std::vector<double> bundle_ms, int bundle, double wall_ms);
+
 // warmup=false skips the untimed launch. Use it only when f has already been run on this
 // stream, such as the second coarse measurement after the estimate.
 MIGRAPHX_GPU_EXPORT double time_loop(migraphx::gpu::context& gctx,

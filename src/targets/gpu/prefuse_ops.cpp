@@ -489,7 +489,10 @@ bool direct_conv_beats_fma(const direct_conv_traits& p)
 //   - Large inputs: strided filters lose from 33MB (128->128 3x3 stride 2 at 256x256 0.80x,
 //     64->64 at 512x512 0.70x, 64->128 at 800x800 0.47x) and win to 16MB (64->64 at 256x256
 //     1.19x, 256->256 at 128x128 1.04x). Unit strides win to 32MB (128->128 3x3 at 256x256
-//     1.08x, 32->32 at 512x512 1.33x) and tie past it (64->64 at 512x512 1.04x). With
+//     1.08x, 32->32 at 512x512 1.33x) and tie past it (64->64 at 512x512 1.04x). Strided
+//     filters of at least 25 taps with up to 4 output channels win to 32MB too (48->3 5x5
+//     stride 2: gfx1201 27MB 1.94x, gfx1151 24MB 1.42x; on gfx1201 alone 48MB 1.35x and
+//     64->4 at 64MB 1.13x). With
 //     lanes of 16 output channels (direct_conv_wants_channel_runs) and blocks ordered by
 //     tile, both win against the kernels alone at every size measured, to 201MB: stride 2
 //     128->128 at 256x256 1.31x, 64->64 at 512x512 1.30x, 128->256 at 400x400 1.26x, 64->128
@@ -506,8 +509,9 @@ bool direct_input_beats_fma(const direct_conv_traits& p)
         return false;
     if(p.out_channels > 8 and p.taps > 37)
         return false;
-    const std::size_t max_shift       = p.channel_runs ? 28 : (p.unit_stride ? 25 : 24);
-    const std::size_t max_input_bytes = std::size_t{1} << max_shift;
+    const bool few_large              = p.taps >= 25 and p.out_channels <= 4;
+    const std::size_t max_shift       = (p.unit_stride or few_large) ? 25 : 24;
+    const std::size_t max_input_bytes = std::size_t{1} << (p.channel_runs ? 28 : max_shift);
     if(p.input_bytes > max_input_bytes)
         return false;
     const bool small_filter = p.taps < 16 and p.unit_stride and not p.dilated;
@@ -524,11 +528,31 @@ bool direct_input_beats_fma(const direct_conv_traits& p)
 // do fewer than 16 input channels (8->3 5x5 0.98x). Fewer positions tie or lose (48->3 5x5
 // at 32x32 1.2x, 47->3 5x5 at 64x64 0.95x), and 3x3 filters lose (48->12 0.88x, 64->64
 // 0.86x). Strides win with up to 4 output channels (48->3 5x5 stride 2 1.3x, 64->4 1.3x)
-// and lose with 8 (64->8 7x7 stride 2 0.85x).
+// and lose with 8 (64->8 7x7 stride 2 0.85x). gfx1151 wins on the same convolutions by
+// more (48->3 5x5 2.0-2.6x, 64->6 7x7 1.8-2.2x, 48->8 5x5 1.4-1.5x, 48->3 5x5 stride 2
+// 1.5-1.9x). Two more cases win from 256 positions per compute unit on both:
+//   - Unit-stride dilated filters with 8 lane copies, 3x3 included, with up to 4 output
+//     channels (gfx1201 48->3 5x5 dilation 2 1.39x; 3x3 dilation 2 48->3 1.07-1.29x, 64->3
+//     1.15-1.29x, 16->3 1.04-1.21x; gfx1151 48->3 5x5 dilation 2 1.58x, 3x3 dilation 2
+//     1.45-1.59x). 2 and 4 copies tie (gfx1201 18->3 1.02x, 20->3 1.01x), and 8 output
+//     channels are measured for 3x3 on gfx1201 alone (64->8 1.11-1.20x).
+//   - Unit-stride 5x5 filters without lane copies with up to 4 output channels over at
+//     least 39 input channels (gfx1201 47->3 1.30-1.56x, 47->4 1.29x, 39->3 1.16x; gfx1151
+//     47->3 1.72x). Fewer input channels tie (gfx1201 33->3 1.03x, 23->3 and 17->3 0.97x),
+//     and more output channels and 7x7 filters lose (gfx1201 at 128x128: 47->8 5x5 0.72x,
+//     47->16 5x5 0.88x, 63->3 7x7 0.93x).
 bool direct_input_beats_fp16_mma(const direct_conv_traits& p)
 {
-    if(p.taps < 25 or p.dilated or p.in_channels < 16)
+    if(p.in_channels < 16)
         return false;
+    if(p.dilated)
+        return p.unit_stride and p.lane_copies == 8 and p.taps >= 9 and p.out_channels <= 4 and
+               p.positions_per_cu >= 256;
+    if(p.taps < 25)
+        return false;
+    const bool no_copies = p.lane_copies == 1 and p.unit_stride and p.taps < 49;
+    if(no_copies and p.in_channels >= 39 and p.out_channels <= 4 and p.positions_per_cu >= 256)
+        return true;
     if(p.positions_per_cu < direct_conv_min_positions(p, 512))
         return false;
     return p.out_channels <= (p.unit_stride ? 8 : 4);
@@ -660,10 +684,11 @@ bool output_collapses(instruction_ref ins)
 // tuned convolutions with few output channels, each with a bias + relu between two
 // depthwise convs; fp32 channels-first 48->8 5x5 loses just under the positions it needs
 // (0.58x at 60 per compute unit). The rules for reading the input, which decide the
-// channels-first convolutions ahead of those, are measured on gfx1201. Speedups are kernel
-// times with the conv between a conv producer and a bias + relu epilogue unless marked
-// alone, which can overstate the kernel (gfx942 fp16 16->1 3x3 2.2x alone, 1.2x in the
-// pipeline).
+// channels-first convolutions ahead of those, are measured on gfx1201 and checked on gfx1151,
+// where they take 102 wins of 1.12-6.5x and no tie or loss among 130 tuned channels-first
+// convolutions up to 156MB. Speedups are kernel times with the conv between a conv producer
+// and a bias + relu epilogue unless marked alone, which can overstate the kernel (gfx942
+// fp16 16->1 3x3 2.2x alone, 1.2x in the pipeline).
 // 1x1 and 1-D convolutions are mixed or lose, so they stay with the default lowering.
 // With direct_input_only, only the convolutions that win by reading the input from global
 // memory are profitable. Those also beat the winograd kernel, so they are picked ahead of it.

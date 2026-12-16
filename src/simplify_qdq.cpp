@@ -38,6 +38,8 @@
 #include <migraphx/register_op.hpp>
 #include <migraphx/fp8_types.hpp>
 #include <migraphx/match/dq_helpers.hpp>
+#include <migraphx/ranges.hpp>
+#include <optional>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -533,9 +535,125 @@ bool is_any_input_int4(instruction_ref a)
  *  Doesn't match the pack/unpack and reshapes explicitly, instead skips instructions
  *  that match the name with one input recursively.
  *  Use this after selected quantizations have been made into real quantized instructions.
+ *
+ *  A quantizelinear -> dequantizelinear pair is not an identity: quantizelinear saturates to the
+ *  range of the quantized type. Calibrated models can rely on that saturation (e.g. A16W8 models
+ *  whose activation ranges clip), so for integral quantized types the pair is replaced by a clip
+ *  of the input to the dequantized range of the quantized type instead of being dropped. The
+ *  rounding to the quantization grid is still dropped. If the scale or zero point is not a
+ *  constant the clip bounds can be computed from, the pair is kept.
  */
 struct remove_qdq_pairs
 {
+    // A constant scale or zero point, split into the evaluable constant before broadcasting and
+    // the (optional) single-input broadcast that expands it to the quantized tensor's shape.
+    struct constant_operand
+    {
+        instruction_ref base;
+        std::optional<operation> bcast;
+    };
+
+    static std::optional<constant_operand> get_constant_operand(instruction_ref ins)
+    {
+        if(contains({"broadcast", "multibroadcast"}, ins->name()) and ins->inputs().size() == 1 and
+           ins->inputs().front()->can_eval())
+            return constant_operand{ins->inputs().front(), ins->get_operator()};
+        if(ins->can_eval())
+            return constant_operand{ins, std::nullopt};
+        return std::nullopt;
+    }
+
+    // Clip `x` (the quantizelinear input) to [(qmin - zp) * scale, (qmax - zp) * scale], which is
+    // the range quantizelinear saturates to. The bounds are computed here from the constant scale
+    // and zero point, at the scale's pre-broadcast size (one value per tensor or per channel), and
+    // broadcast like the scale, so no large literal and no runtime op is added. Returns nullopt
+    // when the scale or zero point is not a constant this can handle.
+    static std::optional<instruction_ref> saturate(module& m, instruction_ref q_ins)
+    {
+        auto scale = get_constant_operand(q_ins->inputs().at(1));
+        if(not scale)
+            return std::nullopt;
+        auto s = scale->base->eval();
+        std::vector<double> zps(s.get_shape().elements(), 0.0);
+        if(q_ins->inputs().size() == 3)
+        {
+            auto zp = get_constant_operand(q_ins->inputs().at(2));
+            if(not zp)
+                return std::nullopt;
+            std::vector<double> z;
+            zp->base->eval().visit([&](auto v) { z.assign(v.begin(), v.end()); });
+            // Same pre-broadcast lens and same broadcast strides: element i of the zero point
+            // pairs with element i of the scale, however each was broadcast.
+            const bool aligned = zp->base->get_shape().lens() == scale->base->get_shape().lens() and
+                                 q_ins->inputs().at(2)->get_shape().strides() ==
+                                     q_ins->inputs().at(1)->get_shape().strides();
+            if(z.size() == 1)
+                std::fill(zps.begin(), zps.end(), z.front());
+            else if(aligned)
+                zps = std::move(z);
+            else
+                return std::nullopt;
+        }
+        double qmin = 0;
+        double qmax = 0;
+        q_ins->get_shape().visit_type([&](auto as) {
+            qmin = as.min();
+            qmax = as.max();
+        });
+        auto bounds_for = [&](double q) {
+            std::vector<double> values;
+            s.visit([&](auto sv) {
+                std::transform(sv.begin(),
+                               sv.end(),
+                               zps.begin(),
+                               std::back_inserter(values),
+                               [&](double sc, double zp) { return (q - zp) * sc; });
+            });
+            return values;
+        };
+        auto lo_values = bounds_for(qmin);
+        auto hi_values = bounds_for(qmax);
+
+        // Back-to-back pairs (e.g. requantization) would give clip(clip(x)). For per-tensor bounds
+        // fold them into one clip with the intersected range, when that range is not empty.
+        auto x = q_ins->inputs().front();
+        if(x->name() == "clip" and lo_values.size() == 1)
+        {
+            auto prev_lo = scalar_constant(x->inputs().at(1));
+            auto prev_hi = scalar_constant(x->inputs().at(2));
+            if(prev_lo and prev_hi and
+               std::max(*prev_lo, lo_values.front()) <= std::min(*prev_hi, hi_values.front()))
+            {
+                lo_values.front() = std::max(*prev_lo, lo_values.front());
+                hi_values.front() = std::min(*prev_hi, hi_values.front());
+                x                 = x->inputs().front();
+            }
+        }
+
+        const shape bound_shape = s.get_shape().scalar()
+                                      ? shape{s.get_shape().type()}
+                                      : shape{s.get_shape().type(), s.get_shape().lens()};
+        auto add_bound          = [&](const std::vector<double>& values) {
+            auto bound = m.add_literal(literal{bound_shape, values});
+            return scale->bcast ? m.insert_instruction(q_ins, *scale->bcast, bound) : bound;
+        };
+        auto lo = add_bound(lo_values);
+        auto hi = add_bound(hi_values);
+        return m.insert_instruction(q_ins, make_op("clip"), x, lo, hi);
+    }
+
+    // The value of a single-element constant, possibly broadcast (e.g. a per-tensor clip bound).
+    static std::optional<double> scalar_constant(instruction_ref ins)
+    {
+        if(contains({"broadcast", "multibroadcast"}, ins->name()) and ins->inputs().size() == 1)
+            ins = ins->inputs().front();
+        if(not ins->can_eval() or ins->get_shape().elements() != 1)
+            return std::nullopt;
+        double value = 0;
+        ins->eval().visit([&](auto v) { value = v.front(); });
+        return value;
+    }
+
     auto matcher() const
     {
         // clang-format off
@@ -554,7 +672,7 @@ struct remove_qdq_pairs
         return match::name("dequantizelinear")(match::arg(0)(q_ins));
     }
 
-    auto apply(module&, const match::matcher_result& r) const
+    auto apply(module& m, const match::matcher_result& r) const
     {
         auto dq_ins = r.result;
         auto q_ins  = r.instructions["q_ins"];
@@ -562,11 +680,20 @@ struct remove_qdq_pairs
         {
             return;
         }
+        auto replacement = q_ins->inputs().front();
+        if(shape::is_integral(q_ins->get_shape().type()))
+        {
+            auto saturated = saturate(m, q_ins);
+            // Keep the pair if its saturation cannot be expressed as a constant clip.
+            if(not saturated)
+                return;
+            replacement = *saturated;
+        }
         // Need to copy outputs since will be modifying dq_ins outputs
         std::vector<instruction_ref> dq_outputs = dq_ins->outputs();
         for(auto out : dq_outputs)
         {
-            instruction::replace_argument(out, dq_ins, q_ins->inputs().front());
+            instruction::replace_argument(out, dq_ins, replacement);
         }
     }
 };

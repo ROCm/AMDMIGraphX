@@ -32,6 +32,7 @@
 #include <migraphx/ranges.hpp>
 #include <migraphx/shape_transform_descriptor.hpp>
 #include <migraphx/gpu/prefuse_ops.hpp>
+#include <migraphx/gpu/device_name.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/gpu/gemm_softmax_gemm.hpp>
 #include <migraphx/register_op.hpp>
@@ -374,14 +375,14 @@ struct direct_conv_traits
 };
 
 // The kernel reads a standard-layout input from global memory on devices whose buffer loads
-// return zero out of range in the format it builds, which gfx12 has, when its 32-bit padding
-// offsets cover the input. Standard fp32 weights are then read from global memory too.
+// return zero out of range and whose 32-bit padding offsets cover the input.
+// Standard fp32 weights are then read from global memory too.
 bool direct_conv_reads_input(const std::string& gfx_name,
                              const shape& x_shape,
                              const shape& w_shape)
 {
-    return starts_with(gfx_name, "gfx12") and x_shape.standard() and w_shape.standard() and
-           x_shape.bytes() <= (std::size_t{1} << 30);
+    return supports_direct_conv_buffer_loads(gfx_name) and x_shape.standard() and
+           w_shape.standard() and x_shape.bytes() <= (std::size_t{1} << 30);
 }
 
 // Where the kernel reads constant fp32 3x3 weights from global memory, its lanes compute 16
@@ -1413,15 +1414,10 @@ void inline_group_sub_module(module_pass_manager& mpm)
 void prefuse_ops::apply(module_pass_manager& mpm) const
 {
     const auto& device_name = ctx == nullptr ? "" : ctx->get_current_device().get_gfx_name();
-    const bool is_navi = starts_with(device_name, "gfx11") or starts_with(device_name, "gfx12");
-    // The F(2,3) winograd kernel uses gfx12 wave32 WMMA + the gfx12 buffer SRD
-    // format, so it is gfx12-only. On gfx12 it is enabled by default and the
-    // matcher's perf heuristic decides per-shape; MIGRAPHX_ENABLE_WINOGRAD
-    // forces it on for every eligible shape (heuristic bypass). Running here
-    // (after layout_convolution) means winograd inherits the layout that pass
-    // chose and replaces the convolution in place via its layout-matching
-    // compute_shape.
-    const bool supports_winograd = device_name == "gfx1151" or starts_with(device_name, "gfx12");
+    const bool is_gfx12     = starts_with(device_name, "gfx12");
+    const bool is_navi      = starts_with(device_name, "gfx11") or is_gfx12;
+    // Run Winograd after layout_convolution so it inherits the selected layout.
+    const bool supports_winograd = device_name == "gfx1151" or is_gfx12;
     match::find_matches(mpm, find_gemm_softmax_gemm{enable_attention});
     // On gfx9 the depthwise convolutions would otherwise run on MLIR, which is several times slower
     // for channels-last
@@ -1431,14 +1427,12 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
             mpm.get_module(),
             find_channelwise_convolution{
                 .max_lds_bytes = ctx->get_current_device().get_max_shared_memory_per_block()});
-    // The direct kernel's heuristics are measured on gfx12 and gfx94x; other devices run it
-    // only when forced on. A forced kernel takes every convolution it supports ahead of
-    // winograd. Otherwise only the convolutions it reads from global memory go ahead of
-    // winograd, which it beats there; winograd then keeps the 3x3 convolutions its heuristic
-    // picks, which the staged kernel only ties.
-    const bool direct_conv_enabled = ctx != nullptr and not disable_direct_conv and
-                                     (enable_direct_conv or starts_with(device_name, "gfx12") or
-                                      starts_with(device_name, "gfx94"));
+    // A forced kernel takes every supported convolution. Otherwise the direct kernel
+    // gets first pick only when it can read the input from global memory.
+    const bool direct_conv_enabled =
+        ctx != nullptr and not disable_direct_conv and
+        (enable_direct_conv or supports_direct_conv_buffer_loads(device_name) or
+         starts_with(device_name, "gfx94"));
     if(direct_conv_enabled)
         find_direct_convolutions(mpm,
                                  *ctx,
@@ -1447,7 +1441,8 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
     if(supports_winograd)
     {
         match::find_matches(mpm.get_module(), find_winograd_f23{});
-        match::find_matches(mpm.get_module(), find_conv3x3s2{});
+        if(is_gfx12)
+            match::find_matches(mpm.get_module(), find_conv3x3s2{});
         mpm.run_pass(dead_code_elimination{});
     }
     if(direct_conv_enabled and not enable_direct_conv)

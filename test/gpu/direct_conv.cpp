@@ -35,7 +35,7 @@
 #include <migraphx/value.hpp>
 #include <migraphx/dead_code_elimination.hpp>
 #include <migraphx/pass_manager.hpp>
-#include <migraphx/stringutils.hpp>
+#include <migraphx/gpu/device_name.hpp>
 #include <numeric>
 #include <test.hpp>
 
@@ -371,12 +371,12 @@ TEST_CASE(direct_conv_channel_split_partials)
                            config(4, 16, 2, 2, 4, 4, 1, 8)));
 }
 
-// The lanes read the input from global memory instead of a shared-memory halo, which only
-// gfx12 devices support
+// The lanes read the input from global memory instead of a shared-memory halo.
 static bool supports_direct_input()
 {
     migraphx::gpu::context ctx;
-    return migraphx::starts_with(ctx.get_current_device().get_gfx_name(), "gfx12");
+    return migraphx::gpu::supports_direct_conv_buffer_loads(
+        ctx.get_current_device().get_gfx_name());
 }
 
 static migraphx::value direct_input(migraphx::value solution)
@@ -653,6 +653,17 @@ TEST_CASE(direct_conv_scalar_weights_channel_runs_split)
                            w_shape,
                            {{1, 1, 1, 1}, {2, 2}},
                            scalar_weights(config(2, 32, 1, 2, 8, 8, 4, 4))));
+}
+
+// Ten input channels can be split across two waves but not four.
+TEST_CASE(direct_conv_default_stride2_channel_runs)
+{
+    if(not supports_direct_input())
+        test::skip("Direct input needs out-of-range buffer loads to return zero");
+    migraphx::shape x_shape{migraphx::shape::float_type, {1, 10, 17, 19}};
+    auto w_shape = channel_runs(migraphx::shape::float_type, {16, 10, 3, 3});
+    EXPECT(verify_solution(
+        "direct_conv_default_stride2_channel_runs", x_shape, w_shape, {{1, 1, 1, 1}, {2, 2}}, {}));
 }
 
 // Staged weights copy from any layout

@@ -709,6 +709,61 @@ TEST_CASE(direct_conv_heuristic_lane_copies)
         gfx1201(), {f16, {1, 12, 128, 128}}, {f16, {3, 12, 5, 5}}, {{"padding", {2, 2}}}));
 }
 
+TEST_CASE(prefuse_stride2_gfx1151)
+{
+    const migraphx::gpu::device_description device{.arch = "gfx1151", .num_cu = 8};
+    migraphx::gpu::context ctx{device};
+    const migraphx::shape xs{migraphx::shape::float_type, {1, 64, 20, 20}};
+    const migraphx::shape ws{migraphx::shape::float_type, {128, 64, 3, 3}};
+    const migraphx::value attrs = {
+        {"padding", {1, 1, 1, 1}}, {"stride", {2, 2}}, {"dilation", {1, 1}}};
+    auto weights = migraphx::generate_literal(ws, 1);
+    migraphx::module original;
+    {
+        auto x = original.add_parameter("x", xs);
+        auto w = original.add_literal(weights);
+        original.add_return(
+            {original.add_instruction(migraphx::make_op("convolution", attrs), x, w)});
+    }
+    auto m = original;
+    migraphx::run_passes(
+        m, {migraphx::gpu::prefuse_ops{.ctx = &ctx}, migraphx::dead_code_elimination{}});
+
+    auto packed = migraphx::literal::from_standard_buffer(
+        migraphx::shape::from_permutation(ws.type(), ws.lens(), {1, 2, 3, 0}),
+        weights.data(),
+        ws.bytes());
+    migraphx::module expected;
+    {
+        auto x = expected.add_parameter("x", xs);
+        auto w = expected.add_literal(packed);
+        expected.add_return(
+            {expected.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w)});
+    }
+    EXPECT(m == expected);
+
+    auto disabled = original;
+    migraphx::run_passes(disabled,
+                         {migraphx::gpu::prefuse_ops{.ctx = &ctx, .disable_direct_conv = true},
+                          migraphx::dead_code_elimination{}});
+    EXPECT(disabled == original);
+
+    migraphx::gpu::context gfx12{gfx1201()};
+    auto fallback = original;
+    migraphx::run_passes(fallback,
+                         {migraphx::gpu::prefuse_ops{.ctx = &gfx12, .disable_direct_conv = true},
+                          migraphx::dead_code_elimination{}});
+    migraphx::module specialized;
+    {
+        auto x    = specialized.add_parameter("x", xs);
+        auto w    = specialized.add_literal(migraphx::literal::from_standard_buffer(
+            {ws.type(), {64, 9, 128}}, packed.data(), ws.bytes()));
+        auto conv = migraphx::make_op("gpu::conv3x3s2", {{"out_channels", 128}});
+        specialized.add_return({specialized.add_instruction(conv, x, w)});
+    }
+    EXPECT(fallback == specialized);
+}
+
 // Without a matrix instruction the kernel takes channels-first convolutions it reads from
 // global memory with any number of output channels, at any stride and dilation, up to an
 // input size. Unit-stride undilated 3x3 filters need 128 outputs per compute unit, and every

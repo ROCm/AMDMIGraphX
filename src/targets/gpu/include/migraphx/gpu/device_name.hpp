@@ -25,6 +25,7 @@
 #define MIGRAPHX_GUARD_GPU_DEVICE_NAME_HPP
 
 #include <migraphx/gpu/config.hpp>
+#include <migraphx/stringutils.hpp>
 #include <cstddef>
 #include <string>
 
@@ -44,6 +45,12 @@ MIGRAPHX_GPU_EXPORT std::string get_gfx_name(const std::string& device_name);
 MIGRAPHX_GPU_EXPORT std::size_t get_gfx_generation(const std::string& device_name);
 
 MIGRAPHX_GPU_EXPORT int get_device_id();
+
+// The direct convolution kernel relies on out-of-range buffer loads returning zero.
+inline bool supports_direct_conv_buffer_loads(const std::string& gfx_name)
+{
+    return gfx_name == "gfx1151" or starts_with(gfx_name, "gfx12");
+}
 
 MIGRAPHX_GPU_EXPORT bool gfx_has_fp8fnuz_intrinsics();
 MIGRAPHX_GPU_EXPORT bool gfx_has_fp8fnuz_intrinsics(const context& ctx);

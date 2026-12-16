@@ -361,6 +361,8 @@ static migraphx::shape nhwc(migraphx::shape::type_t t, const std::vector<std::si
 
 // 32 wave32 workgroup processors, which are 64 compute units: fp32 has no matrix
 // instructions and fp16 has WMMA
+static migraphx::gpu::device_description gfx1200() { return {.arch = "gfx1200", .num_cu = 32}; }
+
 static migraphx::gpu::device_description gfx1201() { return {.arch = "gfx1201", .num_cu = 32}; }
 
 static migraphx::gpu::device_description gfx1100() { return {.arch = "gfx1100", .num_cu = 48}; }
@@ -748,7 +750,7 @@ TEST_CASE(prefuse_stride2_direct_conv)
         expected.add_return(
             {expected.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w)});
     }
-    for(const auto& device : {gfx1100(), gfx1151(), gfx1201()})
+    for(const auto& device : {gfx1100(), gfx1151(), gfx1200(), gfx1201()})
     {
         migraphx::gpu::context ctx{device};
         auto m = original;

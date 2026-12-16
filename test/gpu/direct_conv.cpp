@@ -35,9 +35,11 @@
 #include <migraphx/value.hpp>
 #include <migraphx/dead_code_elimination.hpp>
 #include <migraphx/pass_manager.hpp>
+#include <migraphx/gpu/device_description.hpp>
 #include <migraphx/gpu/device_name.hpp>
 #include <numeric>
 #include <test.hpp>
+#include "make_precompile_op.hpp"
 
 // Compiles the direct conv kernel with a chosen tuning solution and layout and checks the
 // result against the reference target. Going through the target's passes would let the
@@ -653,6 +655,28 @@ TEST_CASE(direct_conv_scalar_weights_channel_runs_split)
                            w_shape,
                            {{1, 1, 1, 1}, {2, 2}},
                            scalar_weights(config(2, 32, 1, 2, 8, 8, 4, 4))));
+}
+
+TEST_CASE(direct_conv_stride2_gfx12_tuning)
+{
+    migraphx::shape xs{migraphx::shape::float_type, {1, 64, 120, 160}};
+    auto ws = channel_runs(migraphx::shape::float_type, {64, 64, 3, 3});
+    conv_attrs attrs{{1, 1, 1, 1}, {2, 2}};
+    auto op = migraphx::make_op("gpu::direct_conv", attrs.to_value());
+    migraphx::program p;
+    auto* mm    = p.get_main_module();
+    auto x      = mm->add_parameter("x", xs);
+    auto w      = mm->add_parameter("w", ws);
+    auto output = mm->add_parameter("output", attrs.conv_op().compute_shape({xs, ws}));
+    auto ins    = mm->add_instruction(make_precompile_op(op), x, w, output);
+
+    // Hold the device capacity constant to compare the selected configurations.
+    migraphx::gpu::context a{migraphx::gpu::device_description{.arch = "gfx1200", .num_cu = 32}};
+    migraphx::gpu::context b{migraphx::gpu::device_description{.arch = "gfx1201", .num_cu = 32}};
+    auto first  = migraphx::gpu::get_tuning_config(a, ins, op, false).value();
+    auto second = migraphx::gpu::get_tuning_config(b, ins, op, false).value();
+    EXPECT(first.solutions.size() == 1);
+    EXPECT(first.solutions == second.solutions);
 }
 
 // Ten input channels can be split across two waves but not four.

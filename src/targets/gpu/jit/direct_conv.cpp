@@ -713,9 +713,9 @@ struct direct_conv_solutions
         add(c);
     }
 
-    // On gfx1201, use wider vectors when there are enough output elements to keep
+    // On gfx1200 and gfx1201, use wider vectors when there are enough output elements to keep
     // the device busy. For large outputs, one row per lane needs fewer lane copies.
-    void add_gfx1201_stride2_channel_runs()
+    void add_gfx12_stride2_channel_runs()
     {
         const auto outputs = problem.inputs.back().elements();
         const bool wide    = outputs > 2 * max_threads;
@@ -733,15 +733,15 @@ struct direct_conv_solutions
 
     void add_default(const context& ctx)
     {
-        const auto& device = ctx.get_current_device();
-        if(contains({"gfx1100", "gfx1151", "gfx1201"}, device.get_gfx_name()) and
+        const auto& gfx  = ctx.get_current_device().get_gfx_name();
+        const bool gfx12 = contains({"gfx1200", "gfx1201"}, gfx);
+        if((gfx12 or contains({"gfx1100", "gfx1151"}, gfx)) and
            problem.stride == std::vector<std::size_t>{2, 2} and problem.row_taps() == 3 and
            problem.taps() == 9 and problem.inputs[1].strides().front() == 1 and
            problem.inputs.front().standard() and problem.dilation == std::vector<std::size_t>{1, 1})
         {
-            if(device.get_gfx_name() == "gfx1201" and
-               problem.inputs.front().bytes() <= (std::size_t{1} << 23))
-                add_gfx1201_stride2_channel_runs();
+            if(gfx12 and problem.inputs.front().bytes() <= (std::size_t{1} << 23))
+                add_gfx12_stride2_channel_runs();
             else
                 add_stride2_channel_runs();
             if(not solutions.empty())

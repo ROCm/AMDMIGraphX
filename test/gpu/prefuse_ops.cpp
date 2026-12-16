@@ -723,7 +723,7 @@ TEST_CASE(direct_conv_heuristic_lane_copies)
         gfx1201(), {f16, {1, 12, 128, 128}}, {f16, {3, 12, 5, 5}}, {{"padding", {2, 2}}}));
 }
 
-TEST_CASE(prefuse_stride2_gfx11)
+TEST_CASE(prefuse_stride2_direct_conv)
 {
     const migraphx::shape xs{migraphx::shape::float_type, {1, 64, 20, 20}};
     const migraphx::shape ws{migraphx::shape::float_type, {128, 64, 3, 3}};
@@ -748,7 +748,7 @@ TEST_CASE(prefuse_stride2_gfx11)
         expected.add_return(
             {expected.add_instruction(migraphx::make_op("gpu::direct_conv", attrs), x, w)});
     }
-    for(const auto& device : {gfx1100(), gfx1151()})
+    for(const auto& device : {gfx1100(), gfx1151(), gfx1201()})
     {
         migraphx::gpu::context ctx{device};
         auto m = original;
@@ -762,21 +762,6 @@ TEST_CASE(prefuse_stride2_gfx11)
                               migraphx::dead_code_elimination{}});
         EXPECT(disabled == original);
     }
-
-    migraphx::gpu::context gfx12{gfx1201()};
-    auto fallback = original;
-    migraphx::run_passes(fallback,
-                         {migraphx::gpu::prefuse_ops{.ctx = &gfx12, .disable_direct_conv = true},
-                          migraphx::dead_code_elimination{}});
-    migraphx::module specialized;
-    {
-        auto x    = specialized.add_parameter("x", xs);
-        auto w    = specialized.add_literal(migraphx::literal::from_standard_buffer(
-            {ws.type(), {64, 9, 128}}, packed.data(), ws.bytes()));
-        auto conv = migraphx::make_op("gpu::conv3x3s2", {{"out_channels", 128}});
-        specialized.add_return({specialized.add_instruction(conv, x, w)});
-    }
-    EXPECT(fallback == specialized);
 }
 
 // Without a matrix instruction the kernel takes channels-first convolutions it reads from

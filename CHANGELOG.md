@@ -13,6 +13,8 @@ Full documentation for MIGraphX is available at
 
 ### Changed
 
+* Removed the dedicated FP32 3x3 stride-2 convolution kernel on gfx12 and its `MIGRAPHX_DISABLE_CONV3X3S2` option. With `disable_direct_conv` set, these convolutions now follow the standard GPU lowering path.
+* Changed symbolic evaluation to preserve values through full multidimensional slices and reversals of length-one axes.
 * Changed ONNX `Range` parsing to give the output a bounded symbolic dimension when the range of a run-time limit (such as a count of selected elements) can be inferred, and to set `dynamic_range`'s `max_output` to that bound, instead of an unbounded length (#5667).
 * Changed symbolic evaluation of `convert` to also cover `float` and `double` for whole-number values, and extended it to `float` and `double` results of the binary operators (`add`, `sub`, `mul`, `div`, `min`, `max`), so a size computed as `int(min(limit, float(n)))`, as tf2onnx exports a TensorFlow `minimum`, keeps a symbolic value (#5515).
 

@@ -23,6 +23,7 @@
  */
 #include <migraphx/make_op.hpp>
 #include <migraphx/register_op.hpp>
+#include <algorithm>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -66,11 +67,23 @@ operation make_op_from_value(const std::string& name, const value& v, const seri
 {
     if(not(v.is_object() or (v.empty() and v.is_array())))
         MIGRAPHX_THROW("Value is not an object for make_op: " + name);
+    // A value saved from the same operator has exactly its fields, so read it directly rather
+    // than copying every field into a merged value first
+    auto op = load_op(name);
+    auto w  = op.to_value();
+    if(v.size() == w.size() and
+       std::all_of(w.begin(), w.end(), [&](const value& x) { return v.contains(x.get_key()); }))
+    {
+        // An operator without fields is saved as an empty array, so there is nothing to read
+        if(not w.empty())
+            op.from_value(v, sctx);
+        return op;
+    }
     return make_op_generic(
         name,
         [&](auto f) {
             for(auto&& x : v)
-                f(x.get_key(), x.without_key());
+                f(x.get_key(), x);
         },
         sctx);
 }

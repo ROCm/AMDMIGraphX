@@ -304,4 +304,44 @@ TEST_CASE(serialize_context_member_outranks_reflection)
     EXPECT(migraphx::from_value<reflect_and_member_value>(v, sctx).x == 4);
 }
 
+struct binary_member_type
+{
+    migraphx::value::binary data{};
+    int n = 0;
+
+    template <class Self, class F>
+    static auto reflect(Self& self, F f)
+    {
+        return migraphx::pack(f(self.data, "data"), f(self.n, "n"));
+    }
+};
+
+TEST_CASE(binary_to_value_is_binary)
+{
+    migraphx::value::binary b{std::vector<std::uint8_t>{1, 2, 3, 255}};
+    auto v = migraphx::to_value(b);
+    EXPECT(v.is_binary());
+    EXPECT(migraphx::from_value<migraphx::value::binary>(v) == b);
+}
+
+TEST_CASE(binary_member_to_value_is_binary)
+{
+    binary_member_type x{migraphx::value::binary{std::vector<std::uint8_t>{7, 8, 9}}, 3};
+    auto v = migraphx::to_value(x);
+    EXPECT(v.at("data").is_binary());
+    auto y = migraphx::from_value<binary_member_type>(v);
+    EXPECT(y.data == x.data);
+    EXPECT(y.n == 3);
+    auto z = migraphx::from_value<binary_member_type>(v, migraphx::serialize_context{});
+    EXPECT(z.data == x.data);
+}
+
+TEST_CASE(binary_from_byte_array)
+{
+    // Files saved before binaries were kept whole store them as an array of bytes
+    migraphx::value v = {{"data", {7, 8, 9}}, {"n", 3}};
+    auto y            = migraphx::from_value<binary_member_type>(v);
+    EXPECT(y.data == migraphx::value::binary{std::vector<std::uint8_t>{7, 8, 9}});
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

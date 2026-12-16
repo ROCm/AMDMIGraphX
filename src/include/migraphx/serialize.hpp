@@ -173,7 +173,10 @@ auto to_value_impl(rank<12>, const T& x)
     return v;
 }
 
-template <class T, MIGRAPHX_REQUIRES(std::is_same<T, value>{})>
+// A binary is kept as one binary value; otherwise it would match the container overload and turn
+// into an array with one value per byte
+template <class T,
+          MIGRAPHX_REQUIRES(std::is_same<T, value>{} or std::is_same<T, value::binary>{})>
 value to_value_impl(rank<13>, const T& x)
 {
     return x;
@@ -212,8 +215,12 @@ auto from_value_impl(rank<3>, const value& v, T& x)
     x.clear();
     if(v.is_binary())
     {
-        for(auto&& e : v.get_binary())
-            x.insert(x.end(), e);
+        const auto& b = v.get_binary();
+        if constexpr(std::is_same<T, value::binary>{})
+            x.assign(b.begin(), b.end());
+        else
+            for(auto e : b)
+                x.insert(x.end(), e);
     }
     else
     {
@@ -255,8 +262,14 @@ void from_value_impl(rank<5>, const value& v, T& x)
 {
     reflect_each(x, [&](auto& y, const std::string& name) {
         using type = std::decay_t<decltype(y)>;
-        if(v.contains(name))
+        if(not v.contains(name))
+            return;
+        // Only a value member keeps the key, so other members read the field in place instead of
+        // copying it
+        if constexpr(std::is_same<type, value>{})
             y = from_value<type>(v.at(name).without_key());
+        else
+            y = from_value<type>(v.at(name));
     });
 }
 
@@ -352,8 +365,14 @@ void from_value_impl(rank<1>, const value& v, T& x, const serialize_context& sct
 {
     reflect_each(x, [&](auto& y, const std::string& name) {
         using type = std::decay_t<decltype(y)>;
-        if(v.contains(name))
+        if(not v.contains(name))
+            return;
+        // Only a value member keeps the key, so other members read the field in place instead of
+        // copying it, which matters for large fields like code object binaries
+        if constexpr(std::is_same<type, value>{})
             y = from_value<type>(v.at(name).without_key(), sctx);
+        else
+            y = from_value<type>(v.at(name), sctx);
     });
 }
 

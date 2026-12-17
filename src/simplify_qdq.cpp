@@ -41,6 +41,7 @@
 #include <migraphx/register_op.hpp>
 #include <migraphx/fp8_types.hpp>
 #include <migraphx/match/dq_helpers.hpp>
+#include <migraphx/match/unit_ops.hpp>
 #include <migraphx/reshape_dims.hpp>
 #include <algorithm>
 #include <numeric>
@@ -111,6 +112,21 @@ rebias_uint8_to_int8(module& m, instruction_ref pos, instruction_ref qdata, inst
     zp = subtract_128(m, pos, zp);
     return subtract_128(m, pos, qdata);
 }
+
+// Remove mul/div by 1 and add/sub of 0 on a dq, which hide it from the matchers below
+struct match_dq_unit_ops
+{
+    auto matcher() const { return match::unit_op(match::name("dequantizelinear").bind("x")); }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto ins = r.result;
+        auto x   = r.instructions["x"];
+        if(ins->get_shape() != x->get_shape())
+            return;
+        m.replace_instruction(ins, x);
+    }
+};
 
 struct match_find_quantizable_ops
 {
@@ -1039,6 +1055,8 @@ void simplify_qdq::apply(module& m) const
     {
         // first step: add pack/unpack pair between qdq for int4 weights
         add_int4_pack_unpack_pair(m);
+        match::find_matches(m, match_dq_unit_ops{});
+        migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_find_quantizable_ops{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_find_quantizable_add_concat{});

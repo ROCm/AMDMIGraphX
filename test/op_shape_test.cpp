@@ -5709,6 +5709,37 @@ TEST_CASE(select_module_index_invalid)
     }));
 }
 
+TEST_CASE(select_module_index_exact_inputs)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape data_s{migraphx::shape::float_type, {2, 3}};
+    // same type and lens as data_s, but transposed strides
+    auto data_t = migraphx::shape::from_permutation(migraphx::shape::float_type, {2, 3}, {1, 0});
+    auto index  = mm->add_outline(migraphx::shape{migraphx::shape::int64_type, {1}});
+    auto transposed = mm->add_outline(data_t);
+    auto wrong_lens = mm->add_outline(migraphx::shape{migraphx::shape::float_type, {3, 2}});
+    auto wrong_type = mm->add_outline(migraphx::shape{migraphx::shape::half_type, {2, 3}});
+
+    auto* sub0 = p.create_module("sub_0");
+    auto x0    = sub0->add_parameter("data", data_s);
+    sub0->add_return({sub0->add_instruction(migraphx::make_op("neg"), x0)});
+    auto* sub1 = p.create_module("sub_1");
+    auto x1    = sub1->add_parameter("data", data_s);
+    sub1->add_return({sub1->add_instruction(migraphx::make_op("abs"), x1)});
+
+    // by default (exact_inputs = true) strides have to match too
+    EXPECT(test::throws([&] {
+        mm->add_instruction(
+            migraphx::make_op("select_module_index"), {index, transposed}, {sub0, sub1});
+    }));
+    auto relaxed = migraphx::make_op("select_module_index", {{"exact_inputs", false}});
+    auto smi     = mm->add_instruction(relaxed, {index, transposed}, {sub0, sub1});
+    EXPECT(smi->get_shape() == migraphx::shape{std::vector<migraphx::shape>{data_s}});
+    EXPECT(test::throws([&] { mm->add_instruction(relaxed, {index, wrong_lens}, {sub0, sub1}); }));
+    EXPECT(test::throws([&] { mm->add_instruction(relaxed, {index, wrong_type}, {sub0, sub1}); }));
+}
+
 TEST_CASE(select_module_index_output_alias)
 {
     migraphx::shape index_s{migraphx::shape::int64_type, {1}};

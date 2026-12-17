@@ -43,6 +43,7 @@
 #include <migraphx/op/dot.hpp>
 #include <migraphx/op/if_op.hpp>
 #include <migraphx/op/quant_dot.hpp>
+#include <migraphx/op/select_module_index.hpp>
 
 #include <migraphx/gpu/context.hpp>
 #include <migraphx/gpu/lowering.hpp>
@@ -437,7 +438,7 @@ struct miopen_apply
             std::vector<instruction_ref> inputs = ins->inputs();
             inputs.at(0)                        = insert_host_scalar(ins, inputs.at(0));
             inputs.at(1)                        = insert_host_scalar(ins, inputs.at(1));
-            auto copy_inputs = inputs;
+            auto copy_inputs                    = inputs;
             std::transform(copy_inputs.begin(),
                            copy_inputs.end(),
                            std::back_inserter(inputs),
@@ -689,12 +690,46 @@ struct miopen_apply
     {
         apply_map.emplace("select_module_index", [=](instruction_ref ins) {
             std::vector<instruction_ref> inputs = ins->inputs();
+            // Selects that share an index, such as one per attention layer, share the
+            // load: each load waits for the stream, so a second one only adds a sync.
+            // Instructions are lowered in order, so an earlier select's load comes first.
+            const auto& index_outputs = inputs.front()->outputs();
+            auto loaded = std::find_if(index_outputs.begin(), index_outputs.end(), [&](auto out) {
+                return out->name() == "hip::load_scalar" and mod->has_instruction(out);
+            });
             inputs.front() =
-                mod->insert_instruction(ins, make_op("hip::load_scalar"), inputs.front());
+                loaded != index_outputs.end()
+                    ? *loaded
+                    : mod->insert_instruction(ins, make_op("hip::load_scalar"), inputs.front());
+            // the submodules read their parameters' layout, so copy any input that
+            // only matches in type and lens (params are standard). Then set
+            // exact_inputs, otherwise eliminate_contiguous could remove a copy the
+            // submodules need.
+            auto op = any_cast<op::select_module_index>(ins->get_operator());
+            if(not op.exact_inputs)
+            {
+                const auto& mods        = ins->module_inputs();
+                const auto param_names  = op.get_input_parameter_names(mods.front());
+                const auto param_shapes = mods.front()->get_parameter_shapes();
+                for(std::size_t i = 0; i < param_names.size(); ++i)
+                {
+                    auto& input    = inputs.at(i + 1);
+                    const auto& ps = param_shapes.at(param_names[i]);
+                    if(input->get_shape() == ps)
+                        continue;
+                    if(not ps.standard())
+                        MIGRAPHX_THROW("select_module_index: parameter " + param_names[i] +
+                                       " is not standard, so input " +
+                                       to_string(input->get_shape()) + " cannot be copied to it");
+                    input = mod->insert_instruction(
+                        ins, make_op("gpu::contiguous"), input, insert_allocation(ins, ps));
+                }
+                op.exact_inputs = true;
+            }
             auto s      = ins->get_shape();
             auto output = insert_allocation(ins, s);
             inputs.push_back(output);
-            return mod->replace_instruction(ins, ins->get_operator(), inputs, ins->module_inputs());
+            return mod->replace_instruction(ins, op, inputs, ins->module_inputs());
         });
     }
 

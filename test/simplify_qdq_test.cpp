@@ -4406,6 +4406,72 @@ static migraphx::instruction_ref add_quantize_slice(migraphx::module& m,
     return add_quantize_op(m, "quantizelinear", x, s, z);
 }
 
+template <bool Concat>
+static void quantized_fp16_scale_overflow()
+{
+    // For concat the ratio itself overflows. For add the ratio is finite,
+    // but opposite inputs can produce inf - inf after folding.
+    migraphx::shape sh{migraphx::shape::uint8_type, {1, 4}};
+    auto out_scale = migraphx::half{Concat ? 1e-5f : 1.0f / 300};
+    auto op        = Concat ? migraphx::make_op("concat", {{"axis", 0}}) : migraphx::make_op("add");
+    migraphx::module m1;
+    {
+        auto x1 = m1.add_parameter("x1", sh);
+        auto x2 = m1.add_parameter("x2", sh);
+        auto s1 = m1.add_literal(migraphx::half{1});
+        auto s2 = m1.add_literal(Concat ? out_scale : migraphx::half{1});
+        auto s3 = m1.add_literal(out_scale);
+        auto z1 = m1.add_literal(std::uint8_t{0});
+        auto z2 = m1.add_literal(std::uint8_t{255});
+        auto z3 = m1.add_literal(std::uint8_t{20});
+        auto d1 = add_quantize_op(m1, "dequantizelinear", x1, s1, z1);
+        auto d2 = add_quantize_op(m1, "dequantizelinear", x2, s2, z2);
+        auto y  = m1.add_instruction(op, d1, d2);
+        m1.add_return({add_quantize_op(m1, "quantizelinear", y, s3, z3)});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x1  = m2.add_parameter("x1", sh);
+        auto x2  = m2.add_parameter("x2", sh);
+        auto s1  = m2.add_literal(migraphx::half{1});
+        auto s2  = m2.add_literal(Concat ? out_scale : migraphx::half{1});
+        auto s3  = m2.add_literal(out_scale);
+        auto z2  = m2.add_literal(std::uint8_t{255});
+        auto z3  = m2.add_literal(std::uint8_t{20});
+        auto one = m2.add_literal(1.0f);
+        auto cvt = migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}});
+        auto div = migraphx::make_op("div");
+        auto a1  = m2.add_instruction(cvt, s1);
+        auto b1  = m2.add_instruction(cvt, s3);
+        auto r1  = m2.add_instruction(div, a1, b1);
+        auto d1  = add_quantize_op(m2, "dequantizelinear", x1, r1);
+        auto z2b = broadcast_shift(m2, z2, sh.lens());
+        auto a2  = m2.add_instruction(cvt, s2);
+        auto b2  = m2.add_instruction(cvt, s3);
+        auto r2  = m2.add_instruction(div, a2, b2);
+        auto d2  = add_quantize_op(m2, "dequantizelinear", x2, r2, z2b);
+        if constexpr(Concat)
+        {
+            auto z3b  = broadcast_shift(m2, z3, {2, 4});
+            auto unit = broadcast_shift(m2, one, {2, 4});
+            auto q1   = add_quantize_slice(m2, d1, unit, z3b, 0, 1);
+            auto q2   = add_quantize_slice(m2, d2, unit, z3b, 1, 2);
+            m2.add_return({m2.add_instruction(op, q1, q2)});
+        }
+        else
+        {
+            auto z3b = broadcast_shift(m2, z3, sh.lens());
+            auto sum = m2.add_instruction(op, d1, d2);
+            m2.add_return({add_quantize_op(m2, "quantizelinear", sum, one, z3b)});
+        }
+    }
+    EXPECT(m1 == m2);
+}
+TEST_CASE_REGISTER(quantized_fp16_scale_overflow<false>);
+TEST_CASE_REGISTER(quantized_fp16_scale_overflow<true>);
+
 TEST_CASE(concat_quantized)
 {
     migraphx::shape sh1{migraphx::shape::uint8_type, {2, 4}};

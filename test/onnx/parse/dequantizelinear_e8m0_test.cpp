@@ -43,6 +43,28 @@ TEST_CASE(dequantizelinear_e8m0_test)
     EXPECT(p == prog);
 }
 
+// output_dtype overrides the type of the scale; the scale itself stays float so no exponent is lost
+TEST_CASE(dequantizelinear_e8m0_fp16_test)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter("x", migraphx::shape{migraphx::shape::int8_type, {2, 8}});
+    auto scale =
+        mm->add_parameter("scale", migraphx::shape{migraphx::shape::fp8e8m0fnu_type, {2, 2}});
+    scale = mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), scale);
+    scale = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {2}}}), scale);
+    scale =
+        mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 2, 4}}}), scale);
+    scale  = mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 8}}}), scale);
+    auto y = mm->add_instruction(migraphx::make_op("dequantizelinear"), x, scale);
+    mm->add_instruction(migraphx::make_op("convert", {{"target_type", migraphx::shape::half_type}}),
+                        y);
+
+    auto prog = optimize_onnx("dequantizelinear_e8m0_fp16_test.onnx");
+    EXPECT(p == prog);
+}
+
 TEST_CASE(dequantizelinear_e8m0_raw_test)
 {
     migraphx::program p;

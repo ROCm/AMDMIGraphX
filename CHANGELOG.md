@@ -9,7 +9,7 @@ Full documentation for MIGraphX is available at
 
 * Added ONNX parser support for the `FLOAT8E4M3FN` and `FLOAT8E5M2` tensor element types.
 * Added MXFP4 scaled GEMMs (`quant_dot` with block scales) on gfx1250. Its scaled WMMA reads FP4 packed along K, so an FP4 operand packed along another axis, such as a weight stored `[K, N]`, is repacked along K, at compile time for constant weights.
-* Added the `fp8e8m0fnu_type` data type for OCP MX (E8M0) block scales. The ONNX parser reads `FLOAT8E8M0` tensors in `QuantizeLinear`, `DequantizeLinear` and `Cast` (with `round_mode` and `saturate`), `convert` converts to and from it on the CPU and the GPU, and E8M0 scales of both operands of a scaled MXFP4 GEMM are passed to rocMLIR as 1-byte scales instead of float.
+* Added the `fp8e8m0fnu_type` data type for OCP MX (E8M0) block scales. The ONNX parser reads `FLOAT8E8M0` tensors in `QuantizeLinear`, `DequantizeLinear` (including `output_dtype`), `Cast` and `CastLike` (with `round_mode` and `saturate`), `convert` converts to and from it on the CPU and the GPU, and E8M0 scales of both operands of a scaled MXFP4 GEMM are passed to rocMLIR as 1-byte scales instead of float.
 * Added `instruction::sym_eval_bounds`, which gives the range of the values of an instruction even when they depend on values only known at run time, such as the count of a comparison mask. Added symbolic compute for `min` and `max` (#5667).
 * Added a `read_only_binary_cache` backend option that names a binary cache, such as one shipped with an application, that is searched after the writable binary cache and never modified.
 

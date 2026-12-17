@@ -38,6 +38,14 @@ constexpr bool get_bit(uint32_t x, uint32_t i) noexcept
 
 constexpr bool is_power_of_2(unsigned int x) { return x > 0 and (x & (x - 1)) == 0u; }
 
+template <unsigned int N>
+constexpr unsigned int all_ones() noexcept
+{
+    return (1u << N) - 1u;
+}
+
+constexpr int countl_zero(uint32_t x) noexcept { return x == 0u ? 32 : __builtin_clz(x); }
+
 constexpr uint64_t bit_ceil(uint64_t x) noexcept
 {
     if(x <= 1)

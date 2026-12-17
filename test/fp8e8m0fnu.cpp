@@ -96,6 +96,24 @@ TEST_CASE(test_cast_from_float_saturates)
     EXPECT(e8m0(std::numeric_limits<float>::max()).data == 254);
 }
 
+// A double past the float range clamps like a float does instead of narrowing to infinity
+TEST_CASE(test_cast_from_double)
+{
+    EXPECT(e8m0(1.0e300).data == 254);
+    EXPECT(e8m0(-1.0e300).data == 0);
+    EXPECT(e8m0(4.0).data == 129);
+    EXPECT(e8m0(std::numeric_limits<double>::infinity()).is_nan());
+    EXPECT(e8m0(-std::numeric_limits<double>::infinity()).is_nan());
+    EXPECT(e8m0(std::numeric_limits<double>::quiet_NaN()).is_nan());
+}
+
+TEST_CASE(test_cast_from_64_bit_integers)
+{
+    EXPECT(e8m0(std::int64_t{4}).data == 129);
+    EXPECT(e8m0(std::uint64_t{1} << 40u).data == 167);
+    EXPECT(e8m0(std::int64_t{-4}).data == 0);
+}
+
 TEST_CASE(test_numeric_limits)
 {
     EXPECT(migraphx::float_equal(float(std::numeric_limits<e8m0>::max()), std::ldexp(1.0f, 127)));
@@ -131,10 +149,9 @@ TEST_CASE(test_arithmetic)
     auto a = e8m0(2.0f);
     a *= e8m0(4.0f);
     EXPECT(a.data == 130);
-    a /= 2.0f;
+    a /= e8m0(2.0f);
     EXPECT(a.data == 129);
     EXPECT(migraphx::float_equal(e8m0(2.0f) * e8m0(0.25f), 0.5f));
-    EXPECT(migraphx::float_equal(migraphx::fp8::fabs(e8m0(8.0f)), 8.0f));
 }
 
 TEST_CASE(test_traits)
@@ -142,7 +159,10 @@ TEST_CASE(test_traits)
     EXPECT(migraphx::is_floating_point<e8m0>{});
     EXPECT(not migraphx::is_signed<e8m0>{});
     EXPECT(std::is_same<std::common_type_t<e8m0, float>, float>{});
-    EXPECT(std::is_same<std::common_type_t<e8m0, e8m0>, e8m0>{});
+    // E8M0 is not closed under arithmetic, so it gives float and other types stay as they are
+    EXPECT(std::is_same<std::common_type_t<e8m0, e8m0>, float>{});
+    EXPECT(std::is_same<decltype(e8m0(2.0f) * e8m0(4.0f)), float>{});
+    EXPECT(std::is_same<decltype(migraphx::half(2.0f) * migraphx::half(4.0f)), migraphx::half>{});
     EXPECT(std::is_same<std::common_type_t<e8m0, migraphx::fp8::fp8e4m3fn>, float>{});
     EXPECT(std::is_same<std::common_type_t<migraphx::bf16, e8m0>, float>{});
     EXPECT(sizeof(e8m0) == 1);

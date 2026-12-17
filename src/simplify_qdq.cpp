@@ -680,10 +680,11 @@ pack_fp4_along_k(module& m, instruction_ref pos, instruction_ref x, std::size_t 
     return x;
 }
 
-// The block scale rebuilt on its e8m0 values, when it is e8m0 converted to float and then only
-// reshaped or broadcast, as the dequantizelinear builder makes it
-std::optional<instruction_ref>
-e8m0_block_scale(module& m, instruction_ref pos, instruction_ref scale)
+// The e8m0 values of a block scale and the ops that reshape or broadcast them, when the scale is
+// e8m0 converted to float and then only reshaped or broadcast, as the dequantizelinear builder
+// makes it
+std::optional<std::pair<instruction_ref, std::vector<operation>>>
+e8m0_block_scale(instruction_ref scale)
 {
     auto [src, ops] = get_input_ops_if(scale, [](instruction_ref ins) {
         return contains({"broadcast",
@@ -696,10 +697,11 @@ e8m0_block_scale(module& m, instruction_ref pos, instruction_ref scale)
                          "contiguous"},
                         ins->name());
     });
-    if(src->name() != "convert" or
+    // A convert to half can lose the exponent, so only the float copy is the same as the e8m0 value
+    if(src->name() != "convert" or src->get_shape().type() != shape::float_type or
        src->inputs().front()->get_shape().type() != shape::fp8e8m0fnu_type)
         return std::nullopt;
-    return insert_ops(m, pos, ops, src->inputs().front());
+    return std::make_pair(src->inputs().front(), ops);
 }
 
 /**
@@ -768,12 +770,12 @@ struct match_find_mx_quantizable_ops
         // The scaled gemm reads e8m0 scales, so e8m0 model scales are passed without the float
         // copy. quant_dot needs both scales of one type, so a float scale keeps both in float.
         // This is after the checks above, so a gemm that is left alone gets no new instructions.
-        auto e8m0_scale1 = e8m0_block_scale(m, dq1, scale1);
-        auto e8m0_scale2 = e8m0_block_scale(m, dq2, scale2);
+        auto e8m0_scale1 = e8m0_block_scale(scale1);
+        auto e8m0_scale2 = e8m0_block_scale(scale2);
         if(e8m0_scale1 and e8m0_scale2)
         {
-            scale1 = *e8m0_scale1;
-            scale2 = *e8m0_scale2;
+            scale1 = insert_ops(m, dq1, e8m0_scale1->second, e8m0_scale1->first);
+            scale2 = insert_ops(m, dq2, e8m0_scale2->second, e8m0_scale2->first);
         }
 
         qop_args.at(0) =

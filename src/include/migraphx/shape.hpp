@@ -54,7 +54,7 @@ struct MIGRAPHX_EXPORT shape
 
 // Add new types here
 // clang-format off
-#define MIGRAPHX_SHAPE_VISIT_TYPES(m) \
+#define MIGRAPHX_SHAPE_VISIT_BASE_TYPES(m) \
     m(bool_type, bool) \
     m(half_type, half) \
     m(float_type, float) \
@@ -71,14 +71,18 @@ struct MIGRAPHX_EXPORT shape
     m(fp8e4m3fn_type, migraphx::fp8::fp8e4m3fn) \
     m(fp8e5m2_type, migraphx::fp8::fp8e5m2) \
     m(bf16_type, bf16) \
-    m(fp8e5m2fnuz_type, migraphx::fp8::fp8e5m2fnuz) \
+    m(fp8e5m2fnuz_type, migraphx::fp8::fp8e5m2fnuz)
+#define MIGRAPHX_SHAPE_VISIT_TYPES(m) \
+    MIGRAPHX_SHAPE_VISIT_BASE_TYPES(m) \
     m(fp8e8m0fnu_type, migraphx::fp8::fp8e8m0fnu) // clang-format on
 
 #define MIGRAPHX_SHAPE_GENERATE_ENUM_TYPES(x, t) x,
     enum type_t
     {
-        MIGRAPHX_SHAPE_VISIT_TYPES(MIGRAPHX_SHAPE_GENERATE_ENUM_TYPES) tuple_type,
-        fp4x2_type // packed fp4 contained in uint8
+        MIGRAPHX_SHAPE_VISIT_BASE_TYPES(MIGRAPHX_SHAPE_GENERATE_ENUM_TYPES) tuple_type,
+        fp4x2_type, // packed fp4 contained in uint8
+        // Last, so that the values of the types above stay the same
+        fp8e8m0fnu_type
     };
 #undef MIGRAPHX_SHAPE_GENERATE_ENUM_TYPES
 

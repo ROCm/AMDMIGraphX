@@ -38,3 +38,18 @@ TEST_CASE(castlike_test)
     auto prog = optimize_onnx("castlike_test.onnx");
     EXPECT(p == prog);
 }
+
+// CastLike to e8m0 casts like Cast does: the sign is dropped, and round_mode nearest is the convert
+TEST_CASE(castlike_e8m0_nearest_test)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter("0", migraphx::shape{migraphx::shape::float_type, {8}});
+    mm->add_parameter("1", migraphx::shape{migraphx::shape::fp8e8m0fnu_type, {8}});
+    auto y = mm->add_instruction(migraphx::make_op("abs"), x);
+    mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::fp8e8m0fnu_type}}), y);
+
+    auto prog = optimize_onnx("castlike_e8m0_nearest_test.onnx");
+    EXPECT(p == prog);
+}

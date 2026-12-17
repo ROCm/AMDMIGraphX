@@ -1279,6 +1279,21 @@ def castlike_test():
     return ([node], [input, target_type], [output])
 
 
+@onnx_test(opset_version=25)
+def castlike_e8m0_nearest_test():
+    input = helper.make_tensor_value_info('0', TensorProto.FLOAT, [8])
+    target_type = helper.make_tensor_value_info('1', TensorProto.FLOAT8E8M0,
+                                                [8])
+    output = helper.make_tensor_value_info('out', TensorProto.FLOAT8E8M0, [8])
+
+    node = onnx.helper.make_node('CastLike',
+                                 inputs=['0', '1'],
+                                 outputs=['out'],
+                                 round_mode='nearest')
+
+    return ([node], [input, target_type], [output])
+
+
 @onnx_test()
 def castlike_error_test():
     input = helper.make_tensor_value_info('0', TensorProto.FLOAT16, [10])
@@ -3386,6 +3401,23 @@ def dequantizelinear_e8m0_test():
                                  axis=1,
                                  block_size=4,
                                  output_dtype=TensorProto.FLOAT)
+
+    return ([node], [x, scale], [y])
+
+
+@onnx_test(opset_version=25)
+def dequantizelinear_e8m0_fp16_test():
+    x = helper.make_tensor_value_info('x', TensorProto.INT8, [2, 8])
+    scale = helper.make_tensor_value_info('scale', TensorProto.FLOAT8E8M0,
+                                          [2, 2])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT16, [2, 8])
+
+    node = onnx.helper.make_node('DequantizeLinear',
+                                 inputs=['x', 'scale'],
+                                 outputs=['y'],
+                                 axis=1,
+                                 block_size=4,
+                                 output_dtype=TensorProto.FLOAT16)
 
     return ([node], [x, scale], [y])
 

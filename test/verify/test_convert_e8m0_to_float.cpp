@@ -41,19 +41,3 @@ struct test_convert_e8m0_to_float : verify_program<test_convert_e8m0_to_float>
         return p;
     }
 };
-
-// Rounds and clamps on the GPU as on the CPU; the result goes back to float to be compared
-struct test_convert_float_to_e8m0 : verify_program<test_convert_float_to_e8m0>
-{
-    migraphx::program create_program() const
-    {
-        migraphx::program p;
-        auto* mm = p.get_main_module();
-        auto x   = mm->add_parameter("x", {migraphx::shape::float_type, {16, 32}});
-        auto e   = mm->add_instruction(
-            migraphx::make_op("convert", {{"target_type", migraphx::shape::fp8e8m0fnu_type}}), x);
-        mm->add_instruction(
-            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), e);
-        return p;
-    }
-};

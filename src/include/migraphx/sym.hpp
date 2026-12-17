@@ -291,6 +291,8 @@ MIGRAPHX_EXPORT std::unordered_set<expr> find_variables(const expr& e);
 // Whether dividend is evenly divisible by divisor (integral operands only).
 MIGRAPHX_EXPORT bool is_divisible(const expr& dividend, const expr& divisor);
 
+MIGRAPHX_EXPORT bool is_integral(const expr& e);
+
 MIGRAPHX_EXPORT expr arg(expr x);
 
 template <class T, MIGRAPHX_REQUIRES(std::is_arithmetic<T>{})>
@@ -351,7 +353,6 @@ MIGRAPHX_EXPORT expr sqrt(expr e);
 MIGRAPHX_EXPORT expr abs(expr e);
 MIGRAPHX_EXPORT expr floor(expr e);
 MIGRAPHX_EXPORT expr ceil(expr e);
-MIGRAPHX_EXPORT bool is_integral(const expr& e);
 MIGRAPHX_EXPORT expr trunc(expr e);
 MIGRAPHX_EXPORT expr pow(expr x, expr y);
 MIGRAPHX_EXPORT expr min(expr x, expr y);

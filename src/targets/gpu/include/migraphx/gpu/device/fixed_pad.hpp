@@ -25,6 +25,8 @@
 #define MIGRAPHX_GUARD_RTGLIB_DEVICE_FIXED_PAD_HPP
 
 #include <migraphx/argument.hpp>
+#include <utility>
+#include <vector>
 #include <migraphx/gpu/device/config.hpp>
 #include <hip/hip_runtime_api.h>
 
@@ -37,6 +39,15 @@ argument MIGRAPHX_DEVICE_EXPORT fixed_pad(hipStream_t stream,
                                           const argument& result,
                                           const argument& arg,
                                           float value);
+
+/// Whether padding arg into result is a copy of arg's bytes followed by padding at the end, which
+/// fixed_pad_zero_batch can do.
+bool MIGRAPHX_DEVICE_EXPORT fixed_pad_is_prefix_copy(const shape& result, const shape& arg);
+
+/// Pad each arg into its result with zeros, for (result, arg) pairs that satisfy
+/// fixed_pad_is_prefix_copy, in as few kernel launches as possible.
+void MIGRAPHX_DEVICE_EXPORT
+fixed_pad_zero_batch(hipStream_t stream, const std::vector<std::pair<argument, argument>>& pads);
 
 } // namespace device
 } // namespace gpu

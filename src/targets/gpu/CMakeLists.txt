@@ -290,6 +290,7 @@ add_library(migraphx_gpu
     eliminate_device_copy.cpp
     eliminate_recompile_anchors.cpp
     file_binary_cache.cpp
+    batch_fixed_pad.cpp
     fixed_pad.cpp
     fuse_ck.cpp
     fuse_concat_past_present.cpp
@@ -355,6 +356,7 @@ endfunction()
 register_migraphx_gpu_ops(hip_
     dyn_concat
     fixed_pad
+    fixed_pad_batch
     loop
     topk
 )

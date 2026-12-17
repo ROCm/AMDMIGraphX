@@ -72,6 +72,7 @@
 #include <migraphx/split_reduce.hpp>
 #include <migraphx/split_single_dyn_dim.hpp>
 #include <migraphx/split_sym_dim.hpp>
+#include <migraphx/gpu/batch_fixed_pad.hpp>
 #include <migraphx/simplify_algebra.hpp>
 #include <migraphx/propagate_constant.hpp>
 #include <migraphx/gpu/allocation_model.hpp>
@@ -479,6 +480,8 @@ struct pipeline_factory
             lowering{get_context(), options.offload_copy},
             eliminate_device_copy{},
             eliminate_contiguous{"gpu::contiguous"},
+            dead_code_elimination{},
+            batch_fixed_pad{},
             dead_code_elimination{},
             lower_reshape{},
             dead_code_elimination{},

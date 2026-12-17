@@ -47,6 +47,8 @@
 #include <migraphx/reshape_dims.hpp>
 #include <migraphx/shape_transform_descriptor.hpp>
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <numeric>
 #include <optional>
 
@@ -436,9 +438,23 @@ instruction_ref materialize_constant(module& m, instruction_ref ins)
     return result;
 }
 
-// Copy dq with its scale divided by out_scale and replay the ops between dq and op_arg. The math
-// runs in the common scale type: converts between dq and op_arg are dropped, since narrowing the
-// folded-scale output to fp16 could overflow intermediates finite in the original.
+bool folded_scale_overflows(const std::vector<instruction_ref>& scales, instruction_ref out_scale)
+{
+    // For 8-bit inputs |x - zero_point| can reach 255. Even a finite half ratio
+    // can then produce infinities that cancel to NaN in add.
+    const auto divisor = out_scale->eval().at<half>();
+    return std::any_of(scales.begin(), scales.end(), [=](instruction_ref scale) {
+        const auto data   = scale->eval();
+        const auto values = data.get<half>();
+        return std::any_of(values.begin(), values.end(), [=](half x) {
+            const float ratio = x / divisor;
+            return std::abs(ratio) * 255 > std::numeric_limits<half>::max();
+        });
+    });
+}
+
+// Copy dq with its scale divided by out_scale and replay the ops between dq and op_arg.
+// Drop converts that would narrow the folded result back to fp16.
 instruction_ref requantize_input(module& m,
                                  instruction_ref dq,
                                  instruction_ref scale,
@@ -533,6 +549,8 @@ struct match_find_quantizable_add_concat
         auto shapes = to_shapes(scales);
         shapes.push_back(out_scale->get_shape());
         auto type = compute_common_types(shapes);
+        if(type == shape::half_type and folded_scale_overflows(scales, out_scale))
+            type = shape::float_type;
         std::vector<instruction_ref> inputs;
         std::transform(
             branches.begin(),

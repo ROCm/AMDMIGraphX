@@ -48,11 +48,6 @@ transform_quantize_dequantize_linear_inputs(Builder& bldr,
     const auto x_lens = x->get_shape().lens();
     const auto x_rank = x_lens.size();
 
-    // E8M0 (MX) scales are converted to float first, since the scale type is the output type
-    if(args.at(1)->get_shape().type() == shape::fp8e8m0fnu_type)
-        args.at(1) = bldr.add_instruction(make_op("convert", {{"target_type", shape::float_type}}),
-                                          args.at(1));
-
     instruction_ref y_scale = args.at(1);
     const auto y_scale_lens = y_scale->get_shape().lens();
     const auto y_scale_rank = y_scale_lens.size();

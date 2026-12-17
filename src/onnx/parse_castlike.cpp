@@ -24,7 +24,7 @@
 #include <migraphx/onnx/op_parser.hpp>
 #include <migraphx/ranges.hpp>
 #include <migraphx/make_op.hpp>
-#include <migraphx/onnx/cast.hpp>
+#include <migraphx/op/builder/insert.hpp>
 #include <migraphx/instruction.hpp>
 
 namespace migraphx {
@@ -45,7 +45,13 @@ struct parse_castlike : op_parser<parse_castlike>
             MIGRAPHX_THROW("PARSE_CASTLIKE: CastLike must have exactly 2 inputs!");
         }
         shape::type_t target_type = args[1]->get_shape().type();
-        return add_cast(parser, info, args[0], target_type);
+        value options             = {{"target_type", target_type}};
+        if(contains(info.attributes, "round_mode"))
+            options.insert({"round_mode", info.attributes.at("round_mode").s()});
+        if(contains(info.attributes, "saturate"))
+            options.insert(
+                {"saturate", parser.parse_value(info.attributes.at("saturate")).at<int>() != 0});
+        return op::builder::add("cast", *info.mod, {args[0]}, options).at(0);
     }
 };
 

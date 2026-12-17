@@ -30,6 +30,7 @@
 #include <migraphx/par_for.hpp>
 #include <migraphx/value.hpp>
 #include <cmath>
+#include <optional>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -37,6 +38,14 @@ namespace op {
 
 struct dequantizelinear
 {
+    // The output type, when it is not the type of the scale: an e8m0 scale gives a float
+    std::optional<migraphx::shape::type_t> out_type;
+
+    template <class Self, class F>
+    static auto reflect(Self& self, F f)
+    {
+        return pack(f(self.out_type, "out_type"));
+    }
 
     value attributes() const
     {
@@ -54,7 +63,7 @@ struct dequantizelinear
         {
             MIGRAPHX_THROW("DEQUANTIZELINEAR: Zero point and input should be the same type.");
         }
-        return inputs[0].with_lens(inputs[1].type(), inputs[0].lens());
+        return inputs[0].with_lens(out_type.value_or(inputs[1].type()), inputs[0].lens());
     }
 
     argument compute(const shape& output_shape, std::vector<argument> args) const
@@ -70,10 +79,13 @@ struct dequantizelinear
 
         argument result{output_shape};
         visit_all(x, x_zero_point)([&](auto input, auto zero_pts) {
-            visit_all(result, x_scale)([&](auto output, auto scales) {
-                par_for(output_shape.elements(), [&](auto i) {
-                    output[i] = (static_cast<double>(input[i]) - static_cast<double>(zero_pts[i])) *
-                                scales[i];
+            result.visit([&](auto output) {
+                x_scale.visit([&](auto scales) {
+                    par_for(output_shape.elements(), [&](auto i) {
+                        output[i] =
+                            (static_cast<double>(input[i]) - static_cast<double>(zero_pts[i])) *
+                            static_cast<double>(scales[i]);
+                    });
                 });
             });
         });

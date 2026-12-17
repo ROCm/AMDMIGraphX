@@ -25,7 +25,7 @@
 #include <migraphx/instruction.hpp>
 #include <migraphx/ranges.hpp>
 #include <migraphx/make_op.hpp>
-#include <migraphx/onnx/cast.hpp>
+#include <migraphx/op/builder/insert.hpp>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -47,7 +47,13 @@ struct parse_cast : op_parser<parse_cast>
 
         const int to_type        = parser.parse_value(info.attributes.at("to")).at<int>();
         const shape::type_t type = get_type(to_type);
-        return add_cast(parser, info, args.front(), type);
+        value options            = {{"target_type", type}};
+        if(contains(info.attributes, "round_mode"))
+            options.insert({"round_mode", info.attributes.at("round_mode").s()});
+        if(contains(info.attributes, "saturate"))
+            options.insert(
+                {"saturate", parser.parse_value(info.attributes.at("saturate")).at<int>() != 0});
+        return op::builder::add("cast", *info.mod, {args.front()}, options).at(0);
     }
 };
 

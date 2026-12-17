@@ -862,9 +862,9 @@ Operator Support Matrix
 | ThresholdedRelu          | ✅        | FP8, FP16,      |                              |
 |                          |           | FP32, FP64      |                              |
 +--------------------------+-----------+-----------------+------------------------------+
-| Tile                     | ✅        | BOOL, UINT8,    | dynamic shape                |
-|                          |           | UINT16, UINT32, | is not                       |
-|                          |           | UINT64, INT8,   | supported                    |
+| Tile                     | ✅        | BOOL, UINT8,    | needs a static or            |
+|                          |           | UINT16, UINT32, | symbolic input               |
+|                          |           | UINT64, INT8,   |                              |
 |                          |           | INT16, INT32,   |                              |
 |                          |           | INT64, FP8,     |                              |
 |                          |           | FP16, FP32,     |                              |

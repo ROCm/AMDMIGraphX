@@ -13,6 +13,7 @@ Full documentation for MIGraphX is available at
 
 ### Changed
 
+* Changed symbolic evaluation to preserve values through full multidimensional slices and reversals of length-one axes.
 * Changed ONNX `Range` parsing to give the output a bounded symbolic dimension when the range of a run-time limit (such as a count of selected elements) can be inferred, and to set `dynamic_range`'s `max_output` to that bound, instead of an unbounded length (#5667).
 * Changed symbolic evaluation of `convert` to also cover `float` and `double` for whole-number values, and extended it to `float` and `double` results of the binary operators (`add`, `sub`, `mul`, `div`, `min`, `max`), so a size computed as `int(min(limit, float(n)))`, as tf2onnx exports a TensorFlow `minimum`, keeps a symbolic value (#5515).
 
@@ -22,20 +23,26 @@ Full documentation for MIGraphX is available at
 
 ### Resolved issues
 
+* Fixed wrong GPU results from QDQ models where a quantize/dequantize pair feeds an operator that is not quantized, such as `LRN`, `ReduceMean`, or an `Add` followed by `Relu`: `simplify_qdq` removed the pair, so that operator computed on values that were neither rounded nor clamped to the quantized range. CaffeNet, AlexNet, GoogLeNet and Inception-v1 from the ONNX model zoo failed on the GPU. `simplify_qdq` now removes a pair only when a quantize with the same scale and zero point applies the same rounding and clamping again (AIMIGRAPHX-1395).
+* Fixed GPU compilation failures when a `concat` takes the same `pointwise` input more than once: `fuse_concat` now reuses the cloned pointwise submodule instead of creating duplicate modules with the same name, and the GPU `fused_concat` JIT compiler emits each pointwise helper once and delimits generated parameter names to avoid index collisions (#5712).
 * Fixed a parse failure in `HardSigmoid` and `HardSwish` when an input has a dynamic shape (#5701).
 * Fixed wrong results from a quantized `concat` that is requantized, the ONNX `QLinearConcat` pattern: `simplify_qdq` removed the quantize/dequantize pair on each branch, so the branches lost their rounding. It now folds the branch scales into the output scale, as it does for `add`, and keeps each branch's rounding (#5400)
 * Fixed elementwise ops between two inputs whose dims are different symbols that are equal at run time, such as an attention mask and the key length: the broadcast only covers axes of length 1, and the symbols are unified across a parameter (#5554).
+* Fixed wrong GPU results from a quantized `add` with a multiply by 1 (or a divide by 1, or an add or subtract of 0) between a `dequantizelinear` and the `add`, as in the residual blocks of yolov3: `simplify_qdq` did not recognize the quantized `add`, so it removed the quantize/dequantize pair on each input and the inputs lost their rounding and int8 saturation. It now removes these unit operations first (AIMIGRAPHX-1390).
 * Fixed a GPU performance regression on gfx9 (yolov10n fp16 36-66% slower on MI300X and MI350X) where depthwise convolutions in a channels-last model ran on rocMLIR, which is several times slower for them than in channels-first. The MIGraphX channelwise convolution kernel, which supports channels-last and until now was only used on gfx11 and gfx12, now also runs depthwise convolutions on gfx9 (ROCM-35296).
 * Fixed wrong results from quantized average pooling, such as `QLinearGlobalAveragePool` or a QDQ `GlobalAveragePool`, after a uint8 quantize: `simplify_qdq` removed the quantize/dequantize pair in front of the pooling, so the pooling averaged values that were neither rounded nor clamped to the quantized range. When the zero point is 0 that clamp acts as a ReLU, so SqueezeNet INT8 gave too-low results on the GPU. `simplify_qdq` now folds the output scale into the pooling input, as it does for `add`, and keeps the rounding and clamping (AIMIGRAPHX-884).
 * Fixed the ONNX parser decoding `FLOAT8E4M3FNUZ` tensors stored in `int32_data` as numeric values instead of as 8-bit patterns.
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
 * Fixed a GPU `Loop` with more than 10 body outputs aborting with `stoi` while reading the output index from the padded parameter name (`#output_:00010`) (#5536).
+* Fixed `migraphx-driver run` and `perf` aborting with "Tuple cannot be visited" on a program with a tuple output parameter, such as a GPU `NonZero` (#5533).
 * Fixed ref `convert` to bool narrowing the value like `int8` instead of testing for nonzero (so `0.5` became false and `256` became 127), which also affected casts to bool folded as constants on every target (#5530).
+* Fixed parsing ONNX `Tile` of an input with symbolic dimensions, which failed with "lens() called on a dynamic shape" even with constant repeats (#5574).
 * Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
+* Fixed fp16 attention blocks that `fuse_attention` leaves unfused, such as a decode step with a kv cache built by `Concat`, giving `NaN`: q.k^T was written as fp16 before the scale and could overflow. When MLIR takes the `dot`, the convert to float that a promoted softmax starts with is now fused into it, so it writes the float result (#5583).
 
 ### Optimized
 
-* Improved convolution performance on large inputs by having the default `channels_auto` value of the `convolution_layout` backend option weigh each layout and contiguous copy by the bytes it moves instead of counting copies, so full-resolution activation copies no longer make it pick `channels_last` over a faster `channels_first` (#5503).
+* Improved convolution performance on large inputs by having the default `channels_auto` value of the `convolution_layout` backend option weigh each layout and contiguous copy by the bytes it moves instead of counting copies, so full-resolution activation copies no longer make it pick `channels_last` over a faster `channels_first`. This applies on gfx11 and gfx12; other GPUs keep counting copies (#5503).
 * Changed GPU tuning to time candidates as HIP graphs when every candidate for a problem launches only kernels. This removes host launch gaps from the measurements of kernels that run for a few microseconds, so tuning picks faster solutions (#5485).
 
 ## MIGraphX 2.20 for ROCm 10.3.0

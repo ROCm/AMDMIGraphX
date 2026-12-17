@@ -424,10 +424,7 @@ std::pair<value*, bool> value::insert(const value& v)
         return std::make_pair(&get_array_impl(x)[p.first->second], p.second);
     }
 }
-// Copying first keeps this safe when v is an element of this value
-value* value::insert(const value* pos, const value& v) { return insert(pos, value(v)); }
-
-value* value::insert(const value* pos, value&& v)
+value* value::insert(const value* pos, value v)
 {
     assert(v.key.empty());
     if(not x)

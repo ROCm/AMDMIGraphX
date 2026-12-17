@@ -920,7 +920,6 @@ static void mod_from_val(module_ref mod,
                          const value& v,
                          std::unordered_map<std::string, instruction_ref>& instructions,
                          const std::unordered_map<std::string, module_ref>& map_mods,
-                         std::unordered_set<module_ref>& loaded,
                          const serialize_context& sctx)
 {
     const auto& module_val = v.at(mod->name());
@@ -971,11 +970,9 @@ static void mod_from_val(module_ref mod,
                                std::back_inserter(module_inputs),
                                [&](const value& i) { return map_mods.at(i.to<std::string>()); });
 
-                // A module shared by several instructions is saved once, so it is loaded once
                 for(const auto& smod : module_inputs)
                 {
-                    if(loaded.insert(smod).second)
-                        mod_from_val(smod, v, instructions, map_mods, loaded, sctx);
+                    mod_from_val(smod, v, instructions, map_mods, sctx);
                 }
             }
 
@@ -1064,8 +1061,7 @@ void program::from_value(const value& v, bool finalize, const serialize_context&
 
     std::unordered_map<std::string, instruction_ref> map_insts;
     auto* mm = get_main_module();
-    std::unordered_set<module_ref> loaded{mm};
-    mod_from_val(mm, module_vals, map_insts, map_mods, loaded, sctx);
+    mod_from_val(mm, module_vals, map_insts, map_mods, sctx);
 
     // Finalize a compiled model
     if(finalize and not this->impl->contexts.empty())

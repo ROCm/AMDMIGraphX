@@ -351,20 +351,6 @@ TEST_CASE(binary_from_byte_array)
            expected);
 }
 
-TEST_CASE(binary_from_json_bytes_object)
-{
-    // A binary printed as JSON, as print_py does, reaches python as an object holding its bytes
-    migraphx::value bytes = migraphx::value::object{};
-    bytes["bytes"]        = {7, 8, 9};
-    migraphx::value v     = migraphx::value::object{};
-    v["data"]             = bytes;
-    v["n"]                = 3;
-    migraphx::value::binary expected{std::vector<std::uint8_t>{7, 8, 9}};
-    EXPECT(migraphx::from_value<binary_member_type>(v).data == expected);
-    EXPECT(migraphx::from_value<binary_member_type>(v, migraphx::serialize_context{}).data ==
-           expected);
-}
-
 struct value_member_type
 {
     migraphx::value data{};

@@ -216,15 +216,10 @@ auto from_value_impl(rank<3>, const value& v, T& x)
     {
         const auto& b = v.get_binary();
         if constexpr(std::is_same<T, value::binary>{})
-            x.assign(b.begin(), b.end());
+            x = b;
         else
             for(auto e : b)
                 x.insert(x.end(), e);
-    }
-    else if(v.is_object() and v.size() == 1 and v.contains("bytes"))
-    {
-        // A binary written as JSON, as print_py does, comes back as an object holding its bytes
-        from_value_impl(rank<3>{}, v.at("bytes"), x);
     }
     else
     {

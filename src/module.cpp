@@ -40,6 +40,7 @@
 #include <migraphx/param_utils.hpp>
 #include <migraphx/register_target.hpp>
 #include <migraphx/json.hpp>
+#include <migraphx/serialize.hpp>
 #include <migraphx/fp8_types.hpp>
 #include <migraphx/logger.hpp>
 #include <iostream>
@@ -1606,7 +1607,15 @@ static void print_py_op(std::ostream& os, const operation& op)
         auto name = x.get_key();
         if(default_values[name] == x)
             continue;
-        os << ", " << name << "=" << to_json_string(x.without_key());
+        auto field = x.without_key();
+        // JSON writes a binary as an object, which python passes to the operator as a dict, so
+        // print its bytes as a list instead
+        if(field.is_binary())
+        {
+            const auto& b = field.get_binary();
+            field         = to_value(std::vector<std::uint8_t>(b.begin(), b.end()));
+        }
+        os << ", " << name << "=" << to_json_string(field);
     }
     os << ")";
 }

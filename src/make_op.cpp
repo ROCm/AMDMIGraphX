@@ -32,7 +32,7 @@ operation make_op(const std::string& name) { return load_op(name); }
 
 // Overwrites the fields of w, the value of operator name, with the fields for_each passes
 template <class F>
-static void merge_fields(const std::string& name, value& w, F for_each)
+static void merge_fields(value& w, const std::string& name, F for_each)
 {
     for_each([&](const auto& key, const auto& x) {
         if(not w.contains(key))
@@ -47,7 +47,7 @@ static operation make_op_generic(const std::string& name, F for_each, const seri
 {
     auto op = load_op(name);
     value w = op.to_value();
-    merge_fields(name, w, for_each);
+    merge_fields(w, name, for_each);
     op.from_value(w, sctx);
     return op;
 }
@@ -80,12 +80,12 @@ operation make_op_from_value(const std::string& name, const value& v, const seri
     if(v.size() == w.size() and
        std::all_of(w.begin(), w.end(), [&](const value& x) { return v.contains(x.get_key()); }))
     {
-        // An operator without fields is saved as an empty array, so there is nothing to read
-        if(not w.empty())
-            op.from_value(v, sctx);
+        // An operator without fields is saved as an empty array rather than an object, so it reads
+        // its own empty value instead
+        op.from_value(w.empty() ? w : v, sctx);
         return op;
     }
-    merge_fields(name, w, [&](auto f) {
+    merge_fields(w, name, [&](auto f) {
         for(auto&& x : v)
             f(x.get_key(), x);
     });

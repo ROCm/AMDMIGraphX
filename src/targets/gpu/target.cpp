@@ -72,6 +72,8 @@
 #include <migraphx/split_reduce.hpp>
 #include <migraphx/split_single_dyn_dim.hpp>
 #include <migraphx/split_sym_dim.hpp>
+#include <migraphx/simplify_algebra.hpp>
+#include <migraphx/propagate_constant.hpp>
 #include <migraphx/gpu/allocation_model.hpp>
 #include <migraphx/gpu/binary_cache.hpp>
 #include <migraphx/gpu/compile_hipblaslt.hpp>
@@ -325,6 +327,12 @@ struct pipeline_factory
         return {
             dead_code_elimination{},
             simplify_symbolic_dimensions{},
+            dead_code_elimination{},
+            // Fold constant subgraphs before splitting, so a value that is really a constant does
+            // not become an output of one block and an input of the next.
+            simplify_algebra{},
+            propagate_constant{},
+            simplify_algebra{},
             dead_code_elimination{},
             split_sym_dim{},
             enable_pass(not backend_opts.disable_range_based_splitting and

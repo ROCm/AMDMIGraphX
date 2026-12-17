@@ -1503,7 +1503,7 @@ struct find_inner_broadcast
                                                    iaxes.end(),
                                                    [&](auto x) { return x >= shift; }) -
                                       iaxes.begin();
-                    result = m.insert_instruction(
+                    result          = m.insert_instruction(
                         broadcast,
                         make_op("broadcast", {{"axis", start_axis}, {"out_lens", idims}}),
                         result);
@@ -3177,12 +3177,12 @@ struct find_conv_dot_horiz_fusion
             // TODO: Check if axes match
             auto concat =
                 m.insert_instruction(input, make_op("concat", {{"axis", concat_axis}}), args);
-            auto fused     = m.insert_instruction(std::next(input), op, input, concat);
+            auto fused = m.insert_instruction(std::next(input), op, input, concat);
             std::vector<module::instruction_replacement> replacers;
             int64_t offset = 0;
             for(auto arg : range(start, last))
             {
-                int64_t len = arg->get_shape().lens()[axis];
+                int64_t len   = arg->get_shape().lens()[axis];
                 auto slice_op = make_op(
                     "slice", {{"axes", {axis}}, {"starts", {offset}}, {"ends", {offset + len}}});
                 replacers.push_back(module::instruction_replacement{arg, slice_op, {fused}, {}});
@@ -3223,7 +3223,7 @@ struct find_div_const
     }
 };
 
-struct find_unit_ops
+struct find_unit_ops : match::supports_dynamic_shapes
 {
     auto matcher() const
     {
@@ -3242,7 +3242,8 @@ struct find_unit_ops
     {
         auto ins  = r.result;
         auto c_in = r.instructions["x"];
-
+        if(ins->get_shape().dynamic() and c_in->get_shape() != ins->get_shape())
+            return;
         m.replace_instruction(ins, c_in);
     }
 };
@@ -3301,7 +3302,7 @@ struct eliminate_zero_point
     }
 };
 
-struct find_zero_ops
+struct find_zero_ops : match::supports_dynamic_shapes
 {
     auto matcher() const
     {
@@ -3316,10 +3317,66 @@ struct find_zero_ops
     {
         auto ins      = r.result;
         auto zero_ins = r.instructions["x"];
+        if(ins->get_shape().dynamic())
+        {
+            // The zero can be narrower than the output (a broadcast was skipped); broadcast it
+            // again against the other operand, which has the output's dynamic shape.
+            const auto& zs = zero_ins->get_shape();
+            const auto& is = ins->get_shape();
+            if(not zs.dynamic() or zs.type() != is.type() or zs.dyn_dims() != is.dyn_dims())
+            {
+                if(zero_ins->get_shape().type() != ins->get_shape().type())
+                    return;
+                auto other = ins->inputs().front() == zero_ins ? ins->inputs().back()
+                                                               : ins->inputs().front();
+                if(other->get_shape().type() != is.type() or
+                   other->get_shape().dyn_dims() != is.dyn_dims())
+                    return;
+                zero_ins = m.insert_instruction(ins, make_op("multibroadcast"), zero_ins, other);
+            }
+            m.replace_instruction(ins, zero_ins);
+            return;
+        }
         if(zero_ins->get_shape().scalar())
             zero_ins = m.insert_instruction(
                 ins, make_op("reshape", {{"dims", ins->get_shape().lens()}}), zero_ins);
         m.replace_instruction(ins, zero_ins);
+    }
+};
+
+// A sum of zeros is zero. Only rewrites a reduction with a fixed output shape: the input may still
+// be dynamic, which leaves the sum unknown to constant propagation.
+struct find_reduce_sum_zero : match::supports_dynamic_shapes
+{
+    auto matcher() const
+    {
+        return match::name("reduce_sum")(
+            match::arg(0)(match::has_value(0.0f, {.atol = 0, .rtol = 0})));
+    }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto ins = r.result;
+        auto s   = ins->get_shape();
+        std::vector<std::size_t> lens;
+        if(s.dynamic())
+        {
+            // A symbolic shape whose dimensions are all fixed is still a known size
+            if(not std::all_of(s.dyn_dims().begin(), s.dyn_dims().end(), [](const auto& d) {
+                   return d.is_fixed();
+               }))
+                return;
+            std::transform(s.dyn_dims().begin(),
+                           s.dyn_dims().end(),
+                           std::back_inserter(lens),
+                           [](const auto& d) { return d.get_interval().min; });
+        }
+        else
+        {
+            lens = s.lens();
+        }
+        auto zero = m.add_literal(literal{shape{s.type(), {1}}, {0}});
+        m.replace_instruction(ins, make_op("multibroadcast", {{"out_lens", lens}}), zero);
     }
 };
 
@@ -3941,6 +3998,7 @@ void simplify_algebra::apply(module& m) const
                             find_neg_unit_ops{},
                             eliminate_zero_point{},
                             find_zero_ops{},
+                            find_reduce_sum_zero{},
                             find_dot_add{},
                             find_conv_add{},
                             find_div_const{},

@@ -566,7 +566,7 @@ void find_matches_for(source_location location, Mod& mod, instruction_ref ins, M
     each_args(
         [&](auto&& m) {
             const auto& matcher_name = get_type_name(m);
-            const bool trace_for     = not trace_filter.empty() and
+            const bool trace_for = not trace_filter.empty() and
                                    (contains(std::string{location.file_name()}, trace_filter) or
                                     contains(std::string{location.function_name()}, trace_filter) or
                                     contains(matcher_name, trace_filter));
@@ -1175,16 +1175,38 @@ auto same_lens(Ms... ms)
     return all_of(same_lens(ms)...);
 }
 
+/**
+ * Like skip, but also steps through a broadcast whose output is dynamic. A dynamic broadcast takes
+ * a second input that only supplies the output shape, so its value is that of its first input.
+ */
+template <class... Ms>
+auto skip_with_dynamic_broadcasts(Ms... ms)
+{
+    auto m = any_of(ms...);
+    return make_basic_fun_matcher([=](matcher_context& ctx, instruction_ref start) {
+        return fix<optional<instruction_ref>>(
+            [&](auto self, auto ins) -> optional<instruction_ref> {
+                bool dynamic_broadcast = ins->inputs().size() == 2 and
+                                         contains({"broadcast", "multibroadcast"}, ins->name()) and
+                                         ins->get_shape().dynamic();
+                if((ins->inputs().size() == 1 or dynamic_broadcast) and ctx.matched(m, ins))
+                    return self(ins->inputs().front());
+                return ins;
+            })(start);
+    });
+}
+
 template <class... Ms>
 auto skip_broadcasts(Ms... ms)
 {
-    return skip(name("broadcast", "multibroadcast", "contiguous"))(ms...);
+    return skip_with_dynamic_broadcasts(name("broadcast", "multibroadcast", "contiguous"))(ms...);
 }
 
 template <class... Ms>
 auto skip_broadcasts_converts(Ms... ms)
 {
-    return skip(name("broadcast", "multibroadcast", "contiguous", "convert"))(ms...);
+    return skip_with_dynamic_broadcasts(
+        name("broadcast", "multibroadcast", "contiguous", "convert"))(ms...);
 }
 
 template <class F>

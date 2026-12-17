@@ -173,9 +173,13 @@ TEST_CASE(op_sym_convert_float_whole_numbers)
                             {shape{shape::float_type, {1}}},
                             {symbolic_tensor_value{migraphx::sym::min(lit(5.0), s)}}) ==
            symbolic_tensor_value{migraphx::sym::min(lit(5), s)});
-    // A fraction would be truncated at run time
-    EXPECT(not symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::int64_type}}),
-                                shape{shape::int64_type, {1}},
+    EXPECT(symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::int64_type}}),
+                            shape{shape::int64_type, {2}},
+                            {shape{shape::float_type, {2}}},
+                            {symbolic_tensor_value{lit(0.5), lit(-1.75)}}) ==
+           symbolic_tensor_value{lit(0), lit(-1)});
+    EXPECT(not symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::bool_type}}),
+                                shape{shape::bool_type, {1}},
                                 {shape{shape::float_type, {1}}},
                                 {symbolic_tensor_value{lit(0.5)}})
                    .has_value());
@@ -570,6 +574,23 @@ TEST_CASE(op_sym_convert_comparison_to_bool)
                    .has_value());
 }
 
+TEST_CASE(op_sym_convert_truncates_result)
+{
+    const auto s = var("S", {1, 8});
+    const auto t = var("T", {1, 8});
+    const auto result =
+        symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::int64_type}}),
+                         shape{shape::int64_type, {2}},
+                         {shape{shape::double_type, {2}}},
+                         {symbolic_tensor_value{s / 2.0 + t / 2.0, (s / 2.0) * 2.0}});
+    EXPECT(result.has_value());
+    if(not result.has_value())
+        return;
+    const std::unordered_map<migraphx::sym::expr, migraphx::sym::scalar> vars = {{s, 3}, {t, 3}};
+    EXPECT(result->at(0).eval(vars) == migraphx::sym::scalar{3});
+    EXPECT(result->at(1).eval(vars) == migraphx::sym::scalar{3});
+}
+
 TEST_CASE(op_sym_convert_comparison_keeps_operand_literals)
 {
     const auto s = var("S", {1, 8});
@@ -585,7 +606,6 @@ TEST_CASE(op_sym_convert_comparison_keeps_operand_literals)
     if(not as_bool.has_value())
         return;
     EXPECT(migraphx::sym::to<int64_t>(as_bool->front().eval(three)) == 1);
-    // A literal outside the comparison is still converted
     const auto as_int =
         symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::int64_type}}),
                          shape{shape::int64_type, {1}},

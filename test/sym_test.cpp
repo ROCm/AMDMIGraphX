@@ -1061,6 +1061,40 @@ static se round_trip(const se& e)
     return migraphx::from_value<se>(v);
 }
 
+TEST_CASE(sym_trunc)
+{
+    using migraphx::sym::scalar;
+    using migraphx::sym::trunc;
+    const auto n = var("n", {-7, 7});
+    const auto e = trunc(n / 2.0);
+    EXPECT(e.eval({{n, -7}}) == scalar{-3});
+    EXPECT(e.eval({{n, 7}}) == scalar{3});
+    EXPECT(e.eval_interval_default() == interval{-3, 3});
+    EXPECT((e / 2).eval({{n, 7}}) == scalar{1});
+    EXPECT(round_trip(e) == e);
+    EXPECT(parse("trunc(n / 2.5)") == trunc(var("n") / 2.5));
+    EXPECT(trunc(e) == e);
+    EXPECT((trunc(lit(3.0)) / 2).eval({}) == scalar{1});
+}
+
+TEST_CASE(sym_trunc_integral)
+{
+    using migraphx::sym::trunc;
+    const auto n = var("n", {1, 16});
+    const auto x = n / 2.0;
+    const auto c = less_than(lit(1.0), x);
+    EXPECT(trunc(c) == c);
+    EXPECT(trunc(equal_to(x, lit(2.0))) == equal_to(x, lit(2.0)));
+    EXPECT(trunc(floor(x)) == floor(x));
+    EXPECT(trunc(ceil(x)) == ceil(x));
+    const auto e = max(abs(n - 2), min(n / 2 + n % 3, 2 * n));
+    EXPECT(trunc(e) == e);
+    EXPECT(not is_integral(x));
+    EXPECT(not is_integral(n % 2.5));
+    EXPECT(not is_integral(floor(x) / 2));
+    EXPECT(not is_integral(sqrt(n)));
+}
+
 TEST_CASE(serialize_empty)
 {
     se e;

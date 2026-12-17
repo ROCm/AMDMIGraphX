@@ -325,6 +325,20 @@ interval floor(interval x)
 
 interval ceil(interval x) { return {std::ceil(to<double>(x.min)), std::ceil(to<double>(x.max))}; }
 
+static scalar trunc_scalar(scalar x)
+{
+    if(std::holds_alternative<int64_t>(x))
+        return x;
+    const auto d = std::trunc(to<double>(x));
+    // The upper bound is exclusive since INT64_MAX rounds up as a double.
+    const double limit = std::ldexp(1.0, std::numeric_limits<int64_t>::digits);
+    if(d >= -limit and d < limit)
+        return static_cast<int64_t>(d);
+    return d;
+}
+
+interval trunc(interval x) { return {trunc_scalar(x.min), trunc_scalar(x.max)}; }
+
 interval pow(interval x, interval y) { return corner_extrema(MIGRAPHX_LIFT(std::pow), x, y); }
 
 interval min(interval x, interval y)
@@ -1178,7 +1192,8 @@ static auto call_associative(std::string name, Eval eval, EvalInterval eval_inte
                 args.front(),
                 [=](const interval& acc, const interval& arg) { return eval_interval(acc, arg); });
         };
-        return call_op(name, eval1, eval_interval1, {arg(std::move(es))...}, true);
+        return call_op(
+            name, eval1, eval_interval1, {arg(std::move(es))...}, true, integral_rule::propagate);
     };
 }
 
@@ -1219,7 +1234,8 @@ expr operator/(expr ex, expr ey)
                 MIGRAPHX_THROW("Division by zero");
             return x / y;
         },
-        [](interval x, interval y) { return x / y; })(std::move(ex), std::move(ey));
+        [](interval x, interval y) { return x / y; },
+        integral_rule::integer_args)(std::move(ex), std::move(ey));
 }
 
 expr operator%(expr ex, expr ey)
@@ -1234,7 +1250,8 @@ expr operator%(expr ex, expr ey)
             else
                 return std::fmod(static_cast<double>(x), static_cast<double>(y));
         },
-        [](interval x, interval y) { return x % y; })(std::move(ex), std::move(ey));
+        [](interval x, interval y) { return x % y; },
+        integral_rule::integer_args)(std::move(ex), std::move(ey));
 }
 
 expr operator-(expr e) { return lit(-1) * std::move(e); }
@@ -1272,19 +1289,66 @@ expr sqrt(expr e)
 expr abs(expr e)
 {
     return call(
-        "abs", [](auto x) { return x < 0 ? -x : x; }, [](interval x) { return abs(x); })(
-        std::move(e));
+        "abs",
+        [](auto x) { return x < 0 ? -x : x; },
+        [](interval x) { return abs(x); },
+        integral_rule::propagate)(std::move(e));
 }
 
 expr floor(expr e)
 {
-    return call("floor", MIGRAPHX_LIFT(std::floor), [](interval x) { return floor(x); })(
-        std::move(e));
+    return call(
+        "floor",
+        MIGRAPHX_LIFT(std::floor),
+        [](interval x) { return floor(x); },
+        integral_rule::rounded)(std::move(e));
 }
 
 expr ceil(expr e)
 {
-    return call("ceil", MIGRAPHX_LIFT(std::ceil), [](interval x) { return ceil(x); })(std::move(e));
+    return call(
+        "ceil",
+        MIGRAPHX_LIFT(std::ceil),
+        [](interval x) { return ceil(x); },
+        integral_rule::rounded)(std::move(e));
+}
+
+static bool is_integral_impl(const expr& e, bool integer_only)
+{
+    const auto& node = get_node(e);
+    if(const auto* literal = std::get_if<literal_node>(&node))
+    {
+        if(std::holds_alternative<int64_t>(literal->val))
+            return true;
+        const auto d = to<double>(literal->val);
+        return not integer_only and std::isfinite(d) and std::equal_to<>{}(std::trunc(d), d);
+    }
+    if(std::holds_alternative<variable_node>(node))
+        return true;
+    const auto rule = std::get<op_node>(node).op->integral;
+    if(rule == integral_rule::always)
+        return true;
+    if(rule == integral_rule::never)
+        return false;
+    if(rule == integral_rule::rounded)
+        return not integer_only;
+    // Division and remainder use real arithmetic even for a whole double such as 2.0.
+    return all_of(e.children(), [&](const expr& child) {
+        return is_integral_impl(child, integer_only or rule == integral_rule::integer_args);
+    });
+}
+
+bool is_integral(const expr& e) { return not e.empty() and is_integral_impl(e, false); }
+
+expr trunc(expr e)
+{
+    if(e.empty() or (e.name() != "literal" and is_integral(e)))
+        return e;
+    return call(
+        "trunc",
+        MIGRAPHX_LIFT(trunc_scalar),
+        [](interval x) { return trunc(x); },
+        integral_rule::always)(std::move(e));
 }
 
 expr pow(expr x, expr y)
@@ -1298,7 +1362,8 @@ expr min(expr x, expr y)
     return call(
         "min",
         [](auto a, auto b) { return a < b ? a : b; },
-        [](interval a, interval b) { return min(a, b); })(std::move(x), std::move(y));
+        [](interval a, interval b) { return min(a, b); },
+        integral_rule::propagate)(std::move(x), std::move(y));
 }
 
 expr max(expr x, expr y)
@@ -1306,7 +1371,8 @@ expr max(expr x, expr y)
     return call(
         "max",
         [](auto a, auto b) { return a > b ? a : b; },
-        [](interval a, interval b) { return max(a, b); })(std::move(x), std::move(y));
+        [](interval a, interval b) { return max(a, b); },
+        integral_rule::propagate)(std::move(x), std::move(y));
 }
 
 static std::optional<bool>
@@ -1510,8 +1576,8 @@ expr less_than(expr a, expr b)
     return call(
         "less_than",
         [](auto x, auto y) -> int64_t { return x < y ? 1 : 0; },
-        [](interval x, interval y) { return boolean_interval(x < y, not(x >= y)); })(std::move(a),
-                                                                                     std::move(b));
+        [](interval x, interval y) { return boolean_interval(x < y, not(x >= y)); },
+        integral_rule::always)(std::move(a), std::move(b));
 }
 
 expr equal_to(expr a, expr b)
@@ -1524,7 +1590,8 @@ expr equal_to(expr a, expr b)
         [](interval x, interval y) {
             const bool same_value = scalar_equal(x.min, x.max) and x == y;
             return boolean_interval(same_value, not(x < y or y < x));
-        })(std::move(a), std::move(b));
+        },
+        integral_rule::always)(std::move(a), std::move(b));
 }
 
 bool operator==(const expr& a, const expr& b)
@@ -2506,6 +2573,7 @@ static expr call_function(const std::string& name, const std::vector<expr>& args
             MIGRAPHX_CALL_FUNC(abs),
             MIGRAPHX_CALL_FUNC(floor),
             MIGRAPHX_CALL_FUNC(ceil),
+            MIGRAPHX_CALL_FUNC(trunc),
             MIGRAPHX_CALL_FUNC(less_than),
             MIGRAPHX_CALL_FUNC(equal_to),
         };

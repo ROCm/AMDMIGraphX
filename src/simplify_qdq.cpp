@@ -40,6 +40,7 @@
 #include <migraphx/op/concat.hpp>
 #include <migraphx/register_op.hpp>
 #include <migraphx/fp8_types.hpp>
+#include <migraphx/functional.hpp>
 #include <migraphx/match/dq_helpers.hpp>
 #include <migraphx/match/unit_ops.hpp>
 #include <migraphx/reshape_dims.hpp>
@@ -657,46 +658,15 @@ bool precedes(Iterator x, Iterator y, Iterator last)
     return any_of(iterator_for(r), [&](auto it) { return it == y; });
 }
 
-struct match_qlinear_reused
-{
-    auto matcher() const
-    {
-        return match::name("quantizelinear")(
-            match::used_once(), match::arg(0)(match::none_of(match::used_once()).bind("x")));
-    }
-
-    void apply(module& m, const match::matcher_result& r) const
-    {
-        auto ins   = r.result;
-        auto x_ins = r.instructions["x"];
-        assert(ins != x_ins);
-
-        auto dq_inputs = ins->inputs();
-        dq_inputs[0]   = ins;
-        auto outputs   = x_ins->outputs();
-        if(outputs.size() != 2)
-            return;
-        for(auto output : outputs)
-        {
-            if(output->name() == "quantizelinear")
-                continue;
-            if(not output->get_operator().attributes().contains("pointwise"))
-                continue;
-            if(not precedes(ins, output, m.end()))
-                continue;
-            auto dq = m.insert_instruction(std::next(ins), make_op("dequantizelinear"), dq_inputs);
-            instruction::replace_argument(output, x_ins, dq);
-        }
-    }
-};
-
 struct match_concat_qlinear
 {
     auto matcher() const
     {
         auto any_pointwise_input = match::any_of[match::inputs()](match::pointwise());
-        return match::name("quantizelinear")(match::arg(0)(
-            match::name("concat")(match::used_once(), any_pointwise_input).bind("cat")));
+        return match::name("quantizelinear")(
+            match::nargs(3),
+            match::arg(0)(
+                match::name("concat")(match::used_once(), any_pointwise_input).bind("cat")));
     }
     auto get_slices(instruction_ref cat_ins) const
     {
@@ -813,13 +783,20 @@ bool is_any_input_int4(instruction_ref a)
  *  Doesn't match the pack/unpack and reshapes explicitly, instead skips instructions
  *  that match the name with one input recursively.
  *  Use this after selected quantizations have been made into real quantized instructions.
+ *
+ *  With only_exact, a pair is removed only when a quantizelinear downstream applies the same
+ *  rounding and clipping again, so the removal does not change any value. MXFP4 pairs are
+ *  always removed, as a kept pair would be fused into an fp4 dot that needs MX support.
  */
 struct remove_qdq_pairs
 {
+    bool only_exact = false;
+
     struct qdq_replacement
     {
         instruction_ref input;
         std::vector<operation> ops;
+        bool pack_fp4 = false;
     };
 
     static bool is_pack_unpack_op(instruction_ref ins)
@@ -847,7 +824,7 @@ struct remove_qdq_pairs
     static std::optional<qdq_replacement> find_replacement(instruction_ref dq_ins,
                                                            instruction_ref q_ins)
     {
-        qdq_replacement replacement{q_ins->inputs().front(), {}};
+        qdq_replacement replacement{q_ins->inputs().front(), {}, false};
         auto input_path = get_input_path(dq_ins->inputs().front());
         auto q_pos      = std::find(input_path.begin(), input_path.end(), q_ins);
         if(q_pos == input_path.end())
@@ -862,6 +839,7 @@ struct remove_qdq_pairs
             return std::nullopt;
         }
 
+        replacement.pack_fp4 = pack_fp4_path;
         if(not pack_fp4_path)
         {
             std::vector<instruction_ref> replay_instructions;
@@ -888,6 +866,53 @@ struct remove_qdq_pairs
         return replacement;
     }
 
+    // Every use of dq_ins reaches a quantizelinear like q_ins through ops that only move data.
+    // A per-channel scale or zero point must reach it directly, on the same axis:
+    // is_same_scale_zero compares values only. An instruction without uses is a module output.
+    static bool is_requantized_on_all_uses(instruction_ref dq_ins, instruction_ref q_ins)
+    {
+        const bool per_tensor = std::all_of(dq_ins->inputs().begin() + 1,
+                                            dq_ins->inputs().end(),
+                                            [](auto x) { return x->get_shape().scalar(); });
+        std::unordered_set<instruction_ref> visited;
+        return fix<bool>([&](auto self, instruction_ref ins) -> bool {
+            // A failure anywhere fails the whole walk, so a revisit can pass
+            if(not visited.insert(ins).second)
+                return true;
+            if(ins->outputs().empty())
+                return false;
+            return std::all_of(ins->outputs().begin(), ins->outputs().end(), [&](auto out) {
+                if(out->name() == "quantizelinear")
+                    return out->inputs().front() == ins and
+                           out->get_shape().type() == q_ins->get_shape().type() and
+                           (per_tensor or std::equal(out->inputs().begin() + 1,
+                                                     out->inputs().end(),
+                                                     dq_ins->inputs().begin() + 1,
+                                                     dq_ins->inputs().end(),
+                                                     [](auto a, auto b) {
+                                                         return a->get_shape() == b->get_shape();
+                                                     })) and
+                           is_same_scale_zero(dq_ins, out);
+                return per_tensor and moves_data(out, ins) and self(out);
+            });
+        })(dq_ins);
+    }
+
+    // The data is input 0, or any input of a concat. Other inputs can be indices, a condition or an
+    // output buffer, and a pointwise op (where) selects with any of its inputs.
+    static bool moves_data(instruction_ref ins, instruction_ref input)
+    {
+        const auto& inputs    = ins->inputs();
+        const auto attributes = ins->get_operator().attributes();
+        if(attributes.contains("pointwise"))
+            return false;
+        if(ins->name() != "concat" and
+           (inputs.front() != input or std::count(inputs.begin(), inputs.end(), input) != 1))
+            return false;
+        return attributes.get("moves_data", false) or
+               contains(instruction::get_output_alias(ins, true), input);
+    }
+
     auto matcher() const
     {
         auto q_ins = match::skip(match::make_basic_pred_matcher(&is_skip_op))(
@@ -905,6 +930,11 @@ struct remove_qdq_pairs
         }
         auto replacement = find_replacement(dq_ins, q_ins);
         if(not replacement.has_value())
+        {
+            return;
+        }
+        if(only_exact and not replacement->pack_fp4 and
+           not is_requantized_on_all_uses(dq_ins, q_ins))
         {
             return;
         }
@@ -970,6 +1000,56 @@ struct match_find_quantizable_pooling
         inputs[1]     = m.insert_instruction(
             q, make_op("multibroadcast", {{"out_lens", new_pool->get_shape().lens()}}), one);
         m.replace_instruction(q, m.insert_instruction(q, q->get_operator(), inputs));
+    }
+};
+
+struct match_qlinear_reused
+{
+    // Any use of ins reaches a dequantizelinear through skip ops
+    static bool feeds_dequantize(instruction_ref ins)
+    {
+        std::unordered_set<instruction_ref> visited;
+        return fix<bool>([&](auto self, instruction_ref i) -> bool {
+            if(not visited.insert(i).second)
+                return false;
+            return std::any_of(i->outputs().begin(), i->outputs().end(), [&](auto out) {
+                return out->name() == "dequantizelinear" or
+                       (remove_qdq_pairs::is_skip_op(out) and self(out));
+            });
+        })(ins);
+    }
+
+    auto matcher() const
+    {
+        return match::name("quantizelinear")(
+            match::used_once(), match::arg(0)(match::none_of(match::used_once()).bind("x")));
+    }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto ins   = r.result;
+        auto x_ins = r.instructions["x"];
+        assert(ins != x_ins);
+        // A pair kept by remove_qdq_pairs rounds only its own uses
+        if(feeds_dequantize(ins))
+            return;
+
+        auto dq_inputs = ins->inputs();
+        dq_inputs[0]   = ins;
+        auto outputs   = x_ins->outputs();
+        if(outputs.size() != 2)
+            return;
+        for(auto output : outputs)
+        {
+            if(output->name() == "quantizelinear")
+                continue;
+            if(not output->get_operator().attributes().contains("pointwise"))
+                continue;
+            if(not precedes(ins, output, m.end()))
+                continue;
+            auto dq = m.insert_instruction(std::next(ins), make_op("dequantizelinear"), dq_inputs);
+            instruction::replace_argument(output, x_ins, dq);
+        }
     }
 };
 
@@ -1068,7 +1148,8 @@ void simplify_qdq::apply(module& m) const
             match::find_matches(m, match_find_mx_quantizable_ops{});
             migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         }
-        match::find_matches(m, remove_qdq_pairs{});
+        // A pair before an op that was not quantized rounds and clips that op's input
+        match::find_matches(m, remove_qdq_pairs{.only_exact = true});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_qlinear_reused{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});

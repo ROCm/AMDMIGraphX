@@ -128,6 +128,9 @@ struct backend_options
     std::vector<std::string> mlss_use_specific_ops = {};
     /// Where compiled kernels are cached between runs. Defaults to ``MIGRAPHX_BINARY_CACHE``.
     std::string binary_cache = binary_cache_settings{}.path;
+    /// A kernel cache searched after ``binary_cache`` and never written, such as one shipped
+    /// with an application.
+    std::string read_only_binary_cache = {};
     /// Compile even when a kernel could be reused, and fail if the two disagree.
     bool binary_cache_verify = false;
     // Enable the hipgraphify pass (wrap capturable runs in hip::graph ops).
@@ -197,6 +200,7 @@ struct backend_options
     {
         return pack(f(self.mlss_use_specific_ops, "mlss_use_specific_ops"),
                     f(self.binary_cache, "binary_cache"),
+                    f(self.read_only_binary_cache, "read_only_binary_cache"),
                     f(self.binary_cache_verify, "binary_cache_verify"),
                     f(self.mlir_use_specific_ops, "mlir_use_specific_ops"),
                     f(self.attn_max_head_dim, "attn_max_head_dim"),
@@ -372,6 +376,11 @@ struct pipeline_factory
         const bool missing_fp32_mma =
             starts_with(gfx_name, "gfx11") or starts_with(gfx_name, "gfx12");
         const bool bf16_missing_valu = not starts_with(gfx_name, "gfx125");
+        // channels_auto weighs layout copies by bytes only where that rule was measured to
+        // help (gfx1100/gfx1151, #5503). Elsewhere it counts copies: on gfx90a, weighing by
+        // bytes picks NCHW for inception_v3 and loses 13-22% (ROCM-35992).
+        const bool layout_copies_by_bytes =
+            starts_with(gfx_name, "gfx11") or starts_with(gfx_name, "gfx12");
         return {
             rewrite_convolution{},
             dead_code_elimination{},
@@ -379,7 +388,8 @@ struct pipeline_factory
             optimize_module{},
             layout_convolution{.order                          = backend_opts.convolution_layout,
                                .output_channels_last_threshold = missing_fp32_mma ? 8u : 0u,
-                               .output_channels_last_types     = {shape::float_type}},
+                               .output_channels_last_types     = {shape::float_type},
+                               .weigh_copies_by_bytes          = layout_copies_by_bytes},
             dead_code_elimination{},
             enable_pass(disabled(MIGRAPHX_ENABLE_FULL_DYNAMIC{}), fuse_horizontal{}),
             dead_code_elimination{},
@@ -528,7 +538,9 @@ static void
 setup_context(context& ctx, const compile_options& options, const backend_options& backend_opts)
 {
     ctx.set_binary_cache(std::make_shared<binary_cache>(
-        binary_cache_settings{backend_opts.binary_cache, backend_opts.binary_cache_verify}));
+        binary_cache_settings{.path           = backend_opts.binary_cache,
+                              .verify         = backend_opts.binary_cache_verify,
+                              .read_only_path = backend_opts.read_only_binary_cache}));
     ctx.set_exhaustive_tune_flag(options.exhaustive_tune);
     ctx.set_disable_processes(backend_opts.hiprtc_disable_processes);
     ctx.set_mlir_float16_accumulation(backend_opts.mlir_float16_accumulation);

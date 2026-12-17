@@ -27,7 +27,7 @@ file(GLOB VERIFY_TESTS CONFIGURE_DEPENDS *.cpp)
 add_executable(test_verify ${VERIFY_TESTS})
 rocm_mark_as_test(test_verify)
 rocm_install_test(TARGETS test_verify)
-target_link_libraries(test_verify migraphx migraphx_all_targets)
+target_link_libraries(test_verify migraphx migraphx_all_targets register_targets)
 target_include_directories(test_verify PUBLIC ../include)
 rocm_clang_tidy_check(test_verify)
 

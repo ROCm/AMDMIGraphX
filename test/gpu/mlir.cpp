@@ -1204,6 +1204,42 @@ TEST_CASE(float16_accumulation_changes_gfx1250_dot)
     EXPECT(mco_default.cop.code_object != mco_float16.cop.code_object);
 }
 
+// CI has no gfx1250, so cross-compile an MXFP4 GEMM (E8M0 scales shared by 32 values along K)
+// for its scaled WMMA
+TEST_CASE(mxfp4_gemm_compiles_gfx1250)
+{
+    migraphx::module m;
+    auto x4      = m.add_parameter("x4", {migraphx::shape::float_type, {64, 1, 1000}, {1, 1, 64}});
+    auto x3      = m.add_parameter("x3", {migraphx::shape::float_type, {1, 64, 1}});
+    auto x2      = m.add_parameter("x2", {migraphx::shape::fp4x2_type, {1000, 1024}});
+    auto x1      = m.add_parameter("x1", {migraphx::shape::fp4x2_type, {1, 1024}});
+    auto unpack1 = m.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), x1);
+    auto unpack2 = m.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), x2);
+    auto trans =
+        m.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), unpack2);
+    auto mbcast1 =
+        m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {1, 64, 32}}}), x3);
+    auto reshape1 = m.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 2048}}}), mbcast1);
+    auto mbcast2 =
+        m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {64, 32, 1000}}}), x4);
+    auto reshape2 =
+        m.add_instruction(migraphx::make_op("reshape", {{"dims", {2048, 1000}}}), mbcast2);
+    auto qdot =
+        m.add_instruction(migraphx::make_op("quant_dot"), unpack1, trans, reshape1, reshape2);
+    m.add_return({qdot});
+    // Skip test if MLIR is not enabled
+    if(migraphx::gpu::dump_mlir(m).empty())
+        return;
+
+    auto shapes = default_arg_shapes(m);
+    migraphx::gpu::context ctx{
+        migraphx::gpu::device_description{.arch = "gfx1250", .num_cu = 256, .num_chiplets = 1}};
+    auto tc = get_tuning_config_mlir(ctx, create_mlir_submodule(m), shapes, false);
+    EXPECT(not tc.solutions.empty());
+    auto mco = compile_mlir(ctx, create_mlir_submodule(m), shapes, tc.solutions.front());
+    EXPECT(not mco.cop.code_object.empty());
+}
+
 // rocMLIR lowers convolutions to the same GEMM, so they switch accumulator too
 TEST_CASE(float16_accumulation_changes_gfx1250_convolution)
 {

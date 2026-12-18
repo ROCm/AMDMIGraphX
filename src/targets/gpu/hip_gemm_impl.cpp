@@ -67,6 +67,7 @@ static hipDataType get_type_hipblas(shape::type_t type)
     case shape::fp8e4m3fn_type: return HIP_R_8F_E4M3;
     case shape::fp8e5m2_type: return HIP_R_8F_E5M2;
     case shape::fp4x2_type:
+    case shape::fp8e8m0fnu_type:
     case shape::tuple_type:
     case shape::bool_type:
     case shape::uint16_type:

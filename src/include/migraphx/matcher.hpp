@@ -1226,8 +1226,9 @@ struct value_tolerance
         case shape::fp8e4m3fnuz_type: [[fallthrough]];
         case shape::fp8e5m2_type: [[fallthrough]];
         case shape::fp8e5m2fnuz_type: return {0.25, 0.5};
-        // Integral types compare exactly. literal::visit throws for tuple and fp4x2, so their
-        // window is never reached.
+        // Integral types compare exactly, and so does E8M0, which holds only powers of two.
+        // literal::visit throws for tuple and fp4x2, so their window is never reached.
+        case shape::fp8e8m0fnu_type: [[fallthrough]];
         case shape::bool_type: [[fallthrough]];
         case shape::uint8_type: [[fallthrough]];
         case shape::int8_type: [[fallthrough]];

@@ -39,7 +39,8 @@ enum class random_mode
     random
 };
 
-template <class T, MIGRAPHX_REQUIRES(is_floating_point<T>{})>
+template <class T,
+          MIGRAPHX_REQUIRES(is_floating_point<T>{} and not std::is_same<T, fp8::fp8e8m0fnu>{})>
 constexpr T normalize(unsigned long z, random_mode m)
 {
     auto max           = (m == random_mode::legacy) ? 32 : 1ULL << (sizeof(T) * 8 - 1);
@@ -47,6 +48,15 @@ constexpr T normalize(unsigned long z, random_mode m)
     double result      = -1.0 + (z % max) / range;
     // Expected output: between -1.0 and 1.0
     return T(result);
+}
+
+// E8M0 has no zero or negative values, which would become NaN
+template <class T, MIGRAPHX_REQUIRES(std::is_same<T, fp8::fp8e8m0fnu>{})>
+constexpr T normalize(unsigned long z, random_mode m)
+{
+    const unsigned long n = (m == random_mode::legacy) ? 16 : 64;
+    // Expected output: a power of two between 2^(-n/2) and 2^(n/2 - 1)
+    return T(static_cast<uint8_t>(127 - n / 2 + z % n), T::from_bits());
 }
 
 template <class T, MIGRAPHX_REQUIRES(is_signed<T>{} and not is_floating_point<T>{})>

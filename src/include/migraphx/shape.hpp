@@ -38,6 +38,7 @@
 #include <migraphx/half.hpp>
 #include <migraphx/bf16.hpp>
 #include <migraphx/float8.hpp>
+#include <migraphx/float8_e8m0.hpp>
 #include <migraphx/serialize.hpp>
 #include <migraphx/sym.hpp>
 #include <migraphx/config.hpp>
@@ -53,6 +54,24 @@ struct MIGRAPHX_EXPORT shape
 
 // Add new types here
 // clang-format off
+#define MIGRAPHX_SHAPE_VISIT_BASE_TYPES(m) \
+    m(bool_type, bool) \
+    m(half_type, half) \
+    m(float_type, float) \
+    m(double_type, double) \
+    m(uint8_type, uint8_t) \
+    m(int8_type, int8_t) \
+    m(uint16_type, uint16_t) \
+    m(int16_type, int16_t) \
+    m(int32_type, int32_t) \
+    m(int64_type, int64_t) \
+    m(uint32_type, uint32_t) \
+    m(uint64_type, uint64_t) \
+    m(fp8e4m3fnuz_type, migraphx::fp8::fp8e4m3fnuz) \
+    m(fp8e4m3fn_type, migraphx::fp8::fp8e4m3fn) \
+    m(fp8e5m2_type, migraphx::fp8::fp8e5m2) \
+    m(bf16_type, bf16) \
+    m(fp8e5m2fnuz_type, migraphx::fp8::fp8e5m2fnuz)
 #define MIGRAPHX_SHAPE_VISIT_TYPES(m) \
     m(bool_type, bool) \
     m(half_type, half) \
@@ -70,13 +89,16 @@ struct MIGRAPHX_EXPORT shape
     m(fp8e4m3fn_type, migraphx::fp8::fp8e4m3fn) \
     m(fp8e5m2_type, migraphx::fp8::fp8e5m2) \
     m(bf16_type, bf16) \
-    m(fp8e5m2fnuz_type, migraphx::fp8::fp8e5m2fnuz) // clang-format on
+    m(fp8e5m2fnuz_type, migraphx::fp8::fp8e5m2fnuz) \
+    m(fp8e8m0fnu_type, migraphx::fp8::fp8e8m0fnu) // clang-format on
 
 #define MIGRAPHX_SHAPE_GENERATE_ENUM_TYPES(x, t) x,
     enum type_t
     {
-        MIGRAPHX_SHAPE_VISIT_TYPES(MIGRAPHX_SHAPE_GENERATE_ENUM_TYPES) tuple_type,
-        fp4x2_type // packed fp4 contained in uint8
+        MIGRAPHX_SHAPE_VISIT_BASE_TYPES(MIGRAPHX_SHAPE_GENERATE_ENUM_TYPES) tuple_type,
+        fp4x2_type, // packed fp4 contained in uint8
+        // Last, so that the values of the types above stay the same
+        fp8e8m0fnu_type
     };
 #undef MIGRAPHX_SHAPE_GENERATE_ENUM_TYPES
 

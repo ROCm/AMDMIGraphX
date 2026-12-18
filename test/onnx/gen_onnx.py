@@ -1183,6 +1183,89 @@ def cast_test():
     return ([node], [x], [y])
 
 
+@onnx_test(opset_version=25)
+def cast_e8m0_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT8E8M0, [8])
+
+    node = onnx.helper.make_node('Cast',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 to=TensorProto.FLOAT8E8M0)
+
+    return ([node], [x], [y])
+
+
+@onnx_test(opset_version=25)
+def cast_e8m0_down_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT8E8M0, [8])
+
+    node = onnx.helper.make_node('Cast',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 to=TensorProto.FLOAT8E8M0,
+                                 round_mode='down')
+
+    return ([node], [x], [y])
+
+
+@onnx_test(opset_version=25)
+def cast_e8m0_nearest_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT8E8M0, [8])
+
+    node = onnx.helper.make_node('Cast',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 to=TensorProto.FLOAT8E8M0,
+                                 round_mode='nearest')
+
+    return ([node], [x], [y])
+
+
+@onnx_test(opset_version=25)
+def cast_e8m0_no_saturate_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT8E8M0, [8])
+
+    node = onnx.helper.make_node('Cast',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 to=TensorProto.FLOAT8E8M0,
+                                 saturate=0)
+
+    return ([node], [x], [y])
+
+
+@onnx_test(opset_version=25)
+def cast_e8m0_nearest_no_saturate_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT8E8M0, [8])
+
+    node = onnx.helper.make_node('Cast',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 to=TensorProto.FLOAT8E8M0,
+                                 round_mode='nearest',
+                                 saturate=0)
+
+    return ([node], [x], [y])
+
+
+@onnx_test(opset_version=25)
+def cast_from_e8m0_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT8E8M0, [8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [8])
+
+    node = onnx.helper.make_node('Cast',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 to=TensorProto.FLOAT)
+
+    return ([node], [x], [y])
+
+
 @onnx_test()
 def castlike_test():
     input = helper.make_tensor_value_info('0', TensorProto.FLOAT16, [10])
@@ -1192,6 +1275,21 @@ def castlike_test():
     node = onnx.helper.make_node('CastLike',
                                  inputs=['0', '1'],
                                  outputs=['out'])
+
+    return ([node], [input, target_type], [output])
+
+
+@onnx_test(opset_version=25)
+def castlike_e8m0_nearest_test():
+    input = helper.make_tensor_value_info('0', TensorProto.FLOAT, [8])
+    target_type = helper.make_tensor_value_info('1', TensorProto.FLOAT8E8M0,
+                                                [8])
+    output = helper.make_tensor_value_info('out', TensorProto.FLOAT8E8M0, [8])
+
+    node = onnx.helper.make_node('CastLike',
+                                 inputs=['0', '1'],
+                                 outputs=['out'],
+                                 round_mode='nearest')
 
     return ([node], [input, target_type], [output])
 
@@ -3213,6 +3311,156 @@ def dequantizelinear_3d_blocked_with_zp_runt_block_test():
                                  block_size=3)
 
     return ([node], [x, scale, zp], [y])
+
+
+@onnx_test(opset_version=21)
+def quantizelinear_x_and_scale_type_mismatch_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT16, [2, 4])
+    scale = helper.make_tensor_value_info('scale', TensorProto.FLOAT, [1])
+    y = helper.make_tensor_value_info('y', TensorProto.INT8, [2, 4])
+
+    node = onnx.helper.make_node('QuantizeLinear',
+                                 inputs=['x', 'scale'],
+                                 outputs=['y'],
+                                 output_dtype=TensorProto.INT8)
+
+    return ([node], [x, scale], [y])
+
+
+@onnx_test(opset_version=23)
+def quantizelinear_mixed_types_fp4_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT16, [2, 8])
+    scale = helper.make_tensor_value_info('scale', TensorProto.FLOAT, [2, 2])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 8])
+
+    q = onnx.helper.make_node('QuantizeLinear',
+                              inputs=['x', 'scale'],
+                              outputs=['q'],
+                              axis=1,
+                              block_size=4,
+                              output_dtype=TensorProto.FLOAT4E2M1)
+    dq = onnx.helper.make_node('DequantizeLinear',
+                               inputs=['q', 'scale'],
+                               outputs=['y'],
+                               axis=1,
+                               block_size=4)
+
+    return ([q, dq], [x, scale], [y])
+
+
+@onnx_test(opset_version=25)
+def quantizelinear_mixed_types_e8m0_fp4_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT16, [2, 8])
+    scale = helper.make_tensor_value_info('scale', TensorProto.FLOAT8E8M0,
+                                          [2, 2])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 8])
+
+    q = onnx.helper.make_node('QuantizeLinear',
+                              inputs=['x', 'scale'],
+                              outputs=['q'],
+                              axis=1,
+                              block_size=4,
+                              output_dtype=TensorProto.FLOAT4E2M1)
+    dq = onnx.helper.make_node('DequantizeLinear',
+                               inputs=['q', 'scale'],
+                               outputs=['y'],
+                               axis=1,
+                               block_size=4,
+                               output_dtype=TensorProto.FLOAT)
+
+    return ([q, dq], [x, scale], [y])
+
+
+@onnx_test(opset_version=25)
+def quantizelinear_e8m0_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [2, 8])
+    scale = helper.make_tensor_value_info('scale', TensorProto.FLOAT8E8M0,
+                                          [2, 2])
+    y = helper.make_tensor_value_info('y', TensorProto.INT8, [2, 8])
+
+    node = onnx.helper.make_node('QuantizeLinear',
+                                 inputs=['x', 'scale'],
+                                 outputs=['y'],
+                                 axis=1,
+                                 block_size=4,
+                                 output_dtype=TensorProto.INT8)
+
+    return ([node], [x, scale], [y])
+
+
+@onnx_test(opset_version=25)
+def dequantizelinear_e8m0_test():
+    x = helper.make_tensor_value_info('x', TensorProto.INT8, [2, 8])
+    scale = helper.make_tensor_value_info('scale', TensorProto.FLOAT8E8M0,
+                                          [2, 2])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 8])
+
+    node = onnx.helper.make_node('DequantizeLinear',
+                                 inputs=['x', 'scale'],
+                                 outputs=['y'],
+                                 axis=1,
+                                 block_size=4,
+                                 output_dtype=TensorProto.FLOAT)
+
+    return ([node], [x, scale], [y])
+
+
+@onnx_test(opset_version=25)
+def dequantizelinear_e8m0_fp16_test():
+    x = helper.make_tensor_value_info('x', TensorProto.INT8, [2, 8])
+    scale = helper.make_tensor_value_info('scale', TensorProto.FLOAT8E8M0,
+                                          [2, 2])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT16, [2, 8])
+
+    node = onnx.helper.make_node('DequantizeLinear',
+                                 inputs=['x', 'scale'],
+                                 outputs=['y'],
+                                 axis=1,
+                                 block_size=4,
+                                 output_dtype=TensorProto.FLOAT16)
+
+    return ([node], [x, scale], [y])
+
+
+@onnx_test(opset_version=25)
+def dequantizelinear_e8m0_raw_test():
+    x = helper.make_tensor_value_info('x', TensorProto.INT8, [2, 8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 8])
+    # E8M0 bytes: 0.5, 1, 2, 2^-127
+    scale = helper.make_tensor('scale',
+                               TensorProto.FLOAT8E8M0, [2, 2],
+                               bytes([126, 127, 128, 0]),
+                               raw=True)
+
+    node = onnx.helper.make_node('DequantizeLinear',
+                                 inputs=['x', 'scale'],
+                                 outputs=['y'],
+                                 axis=1,
+                                 block_size=4,
+                                 output_dtype=TensorProto.FLOAT)
+
+    return ([node], [x], [y], [scale])
+
+
+@onnx_test(opset_version=25)
+def dequantizelinear_e8m0_int32_data_test():
+    x = helper.make_tensor_value_info('x', TensorProto.INT8, [2, 8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 8])
+    # Without raw data ONNX stores each E8M0 byte in int32_data
+    scale = TensorProto()
+    scale.name = 'scale'
+    scale.data_type = TensorProto.FLOAT8E8M0
+    scale.dims.extend([2, 2])
+    scale.int32_data.extend([126, 127, 128, 0])
+
+    node = onnx.helper.make_node('DequantizeLinear',
+                                 inputs=['x', 'scale'],
+                                 outputs=['y'],
+                                 axis=1,
+                                 block_size=4,
+                                 output_dtype=TensorProto.FLOAT)
+
+    return ([node], [x], [y], [scale])
 
 
 @onnx_test()

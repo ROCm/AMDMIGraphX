@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -59,6 +59,15 @@ TEST_CASE(fp32_values_working)
     MIGRAPHX_CHECK_FLOAT(std::numeric_limits<float>::infinity(), fp32::infinity());
     MIGRAPHX_CHECK_FLOAT(std::numeric_limits<float>::quiet_NaN(), fp32::qnan());
     MIGRAPHX_CHECK_FLOAT(std::numeric_limits<float>::signaling_NaN(), fp32::snan());
+}
+
+// A type that has an infinity keeps the usual result for a double past the float range
+TEST_CASE(fp32_double_overflow_is_inf)
+{
+    EXPECT(fp32{1.0e300}.is_inf());
+    EXPECT(fp32{-1.0e300}.is_inf());
+    EXPECT(fp32{1.0e300}.sign() == 0);
+    EXPECT(fp32{-1.0e300}.sign() == 1);
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

@@ -97,6 +97,14 @@ static eliminate_data_type for_fp8ocp(const context* ctx)
         {shape::fp8e4m3fn_type, shape::fp8e5m2_type}, shape::float_type, unsupported_ops};
 }
 
+// The GEMM libraries take no e8m0, but a scaled quant_dot reads its block scales as e8m0
+static eliminate_data_type for_e8m0()
+{
+    std::set<std::string> unsupported_ops = {"convolution", "quant_convolution", "dot"};
+    insert_miopen_pooling(unsupported_ops);
+    return eliminate_data_type{{shape::fp8e8m0fnu_type}, shape::float_type, unsupported_ops};
+}
+
 static eliminate_data_type for_gemm_conv()
 {
     std::set<std::string> unsupported_ops = {};
@@ -145,6 +153,7 @@ void eliminate_data_type_for_gpu::apply(module_pass_manager& mpm) const
 
     mpm.run_pass(for_fp8fnuz(ctx));
     mpm.run_pass(for_fp8ocp(ctx));
+    mpm.run_pass(for_e8m0());
 
     mpm.run_pass(for_gemm_conv());
 }

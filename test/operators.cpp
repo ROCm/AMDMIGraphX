@@ -95,6 +95,52 @@ TEST_CASE(make_op_invalid_key)
     EXPECT(test::throws([] { migraphx::make_op("convolution", {{"paddings", {1, 1}}}); }));
 }
 
+TEST_CASE(make_op_from_saved_value)
+{
+    // A value saved from an operator has all its fields, including operators without any
+    for(const auto& name : migraphx::get_operators())
+    {
+        auto op = migraphx::load_op(name);
+        CHECK(migraphx::make_op_from_value(name, op.to_value()) == op);
+    }
+}
+
+TEST_CASE(make_op_from_saved_value_reads_fields)
+{
+    // Every field is saved, so this takes the direct path, which must still read the values
+    auto op = migraphx::make_op("convolution",
+                                {{"padding", {1, 1}}, {"stride", {2, 2}}, {"dilation", {2, 2}}});
+    auto v  = op.to_value();
+    EXPECT(migraphx::make_op_from_value("convolution", v) == op);
+}
+
+TEST_CASE(make_op_from_value_extra_key_throws)
+{
+    // Every field of the operator plus one it does not have
+    auto v     = migraphx::make_op("convolution").to_value();
+    v["extra"] = 1;
+    EXPECT(test::throws([&] { migraphx::make_op_from_value("convolution", v); }));
+}
+
+TEST_CASE(make_op_from_value_partial_keeps_defaults)
+{
+    auto x = migraphx::make_op_from_value("convolution", {{"padding", {1, 1}}});
+    auto v = x.to_value();
+    EXPECT(v.at("padding").to_vector<std::size_t>() == std::vector<std::size_t>{1, 1});
+    EXPECT(v.at("stride") == migraphx::make_op("convolution").to_value().at("stride"));
+}
+
+TEST_CASE(make_op_from_value_renamed_key_throws)
+{
+    // Same number of fields as the operator, but one of them is unknown
+    auto v            = migraphx::make_op("convolution").to_value();
+    migraphx::value w = migraphx::value::object{};
+    for(const auto& x : v)
+        w[x.get_key() == "padding" ? "paddings" : x.get_key()] = x.without_key();
+    EXPECT(w.size() == v.size());
+    EXPECT(test::throws([&] { migraphx::make_op_from_value("convolution", w); }));
+}
+
 TEST_CASE(binary_broadcast_compute)
 {
     // Inputs share the broadcasted output layout, so only its storage is iterated

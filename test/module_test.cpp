@@ -28,6 +28,7 @@
 #include <migraphx/register_target.hpp>
 #include <migraphx/ranges.hpp>
 #include <migraphx/make_op.hpp>
+#include <migraphx/register_op.hpp>
 #include <migraphx/stringutils.hpp>
 #include <migraphx/sym.hpp>
 #include <random>
@@ -2464,6 +2465,38 @@ TEST_CASE(module_eval_parent_input)
     migraphx::literal y{s, {4, 5, 6}};
 
     EXPECT(test::throws([&] { m.eval({{"y", y.get_argument()}}); }));
+}
+
+struct test_binary_op
+{
+    migraphx::value::binary data{};
+
+    template <class Self, class F>
+    static auto reflect(Self& self, F f)
+    {
+        return migraphx::pack(f(self.data, "data"));
+    }
+
+    std::string name() const { return "test::binary_op"; }
+
+    migraphx::shape compute_shape(const std::vector<migraphx::shape>& inputs) const
+    {
+        return inputs.front();
+    }
+};
+MIGRAPHX_REGISTER_OP(test_binary_op);
+
+TEST_CASE(module_print_py_binary_field)
+{
+    // Python reads a list of bytes back into a binary field, but not the object JSON writes
+    migraphx::module m;
+    auto x = m.add_parameter("x", {migraphx::shape::float_type, {2}});
+    m.add_return({m.add_instruction(
+        test_binary_op{migraphx::value::binary{std::vector<std::uint8_t>{1, 2, 255}}}, x)});
+    std::stringstream ss;
+    m.print_py(ss);
+    EXPECT(migraphx::contains(ss.str(), "data=[1,2,255]"));
+    EXPECT(not migraphx::contains(ss.str(), "bytes"));
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

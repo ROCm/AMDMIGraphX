@@ -136,4 +136,36 @@ TEST_CASE(eliminates_redundant_copy_before_consumer)
     EXPECT(m1 == m2);
 }
 
+TEST_CASE(eliminates_redundant_load_scalar_before_consumer)
+{
+    migraphx::shape data_shape{migraphx::shape::float_type, {4}};
+    migraphx::shape index_shape{migraphx::shape::int64_type, {1}};
+    auto slice_op = migraphx::make_op("dyn_slice", {{"axes", {0}}, {"starts", {0}}, {"ends", {4}}});
+
+    migraphx::module m1;
+    auto data        = m1.add_parameter("data", data_shape);
+    auto host_starts = m1.add_parameter("starts", index_shape);
+    auto ends        = m1.add_parameter("ends", index_shape);
+    auto output      = m1.add_instruction(
+        migraphx::make_op("hip::allocate", {{"shape", migraphx::to_value(index_shape)}}));
+    auto starts_to_gpu =
+        m1.add_instruction(migraphx::make_op("hip::copy_to_gpu"), host_starts, output);
+    auto starts_from_gpu = m1.add_instruction(migraphx::make_op("hip::load_scalar"), starts_to_gpu);
+    auto load_ends       = m1.add_instruction(migraphx::make_op("hip::load_scalar"), ends);
+    auto slice           = m1.add_instruction(slice_op, data, starts_from_gpu, load_ends);
+    m1.add_return({slice});
+    run_pass(m1);
+
+    migraphx::module m2;
+    auto expected_data   = m2.add_parameter("data", data_shape);
+    auto expected_starts = m2.add_parameter("starts", index_shape);
+    auto expected_ends   = m2.add_parameter("ends", index_shape);
+    auto expected_load_ends =
+        m2.add_instruction(migraphx::make_op("hip::load_scalar"), expected_ends);
+    auto expected_slice =
+        m2.add_instruction(slice_op, expected_data, expected_starts, expected_load_ends);
+    m2.add_return({expected_slice});
+    EXPECT(m1 == m2);
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

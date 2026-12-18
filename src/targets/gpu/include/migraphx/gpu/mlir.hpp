@@ -108,8 +108,7 @@ MIGRAPHX_GPU_EXPORT bool mlir_supports_conv_chains();
 
 // True if rocMLIR can fuse the convolution chain in `m` into one kernel on this device, with the
 // cluster size requested by mlir_num_ctas
-MIGRAPHX_GPU_EXPORT bool
-mlir_fuses_conv_chain(const context& migraphx_ctx, module m);
+MIGRAPHX_GPU_EXPORT bool mlir_fuses_conv_chain(const context& migraphx_ctx, module m);
 } // namespace gpu
 } // namespace MIGRAPHX_INLINE_NS
 } // namespace migraphx

@@ -1066,9 +1066,6 @@ struct find_mlir_fused_geg_ops
     // is_second_gemm: true if this is the second gemm in the chain
     bool is_gemm_supported(instruction_ref ins, bool is_second_gemm = false) const
     {
-        // rocMLIR judges a convolution chain as a whole
-        if(fuse_conv_chains and ins->name() == "convolution")
-            return true;
         // convolution is only allowed in first position, and only when ceg_mode is enabled
         if(contains({"convolution", "quant_convolution"}, ins->name()) and
            (is_second_gemm or not ceg_mode))
@@ -1101,10 +1098,6 @@ struct find_mlir_fused_geg_ops
     {
         if(second_inputs.empty())
             return false;
-
-        // A convolution chain has no tile-shape trade-off to weigh: it stays on chip or it does not
-        if(fuse_conv_chains and first_gemm->name() == "convolution")
-            return true;
 
         const bool is_conv = contains({"convolution", "quant_convolution"}, first_gemm->name());
 
@@ -1202,13 +1195,12 @@ struct find_mlir_fused_geg_ops
         // check if both gemms exist and are supported on this architecture
         if(first_gemm == first_submod->end() or second_gemm == second_submod->end())
             return;
-        if(not is_gemm_supported(first_gemm) or not is_gemm_supported(second_gemm, true))
-            return;
-        // conv chains are conv -> conv only; a conv with a dot stays on the existing path
+        // conv chains are conv -> conv only, and rocMLIR judges them as a whole below; any other
+        // pair, including a conv with a dot (CEG), keeps the existing type, mode and tile checks
         const bool conv_chain = fuse_conv_chains and first_gemm->name() == "convolution" and
                                 second_gemm->name() == "convolution";
-        if(fuse_conv_chains and
-           (first_gemm->name() == "convolution") != (second_gemm->name() == "convolution"))
+        if(not conv_chain and
+           (not is_gemm_supported(first_gemm) or not is_gemm_supported(second_gemm, true)))
             return;
 
         if(not single_chain_input_to_second_gemm(first_gemm_ins, second_gemm_ins->inputs()))
@@ -1216,7 +1208,9 @@ struct find_mlir_fused_geg_ops
 
         // check heuristic to determine if fusion should proceed
         const auto& second_gemm_inputs = second_gemm->inputs();
-        if(not check_heuristic(first_gemm, second_gemm_inputs))
+        if(second_gemm_inputs.empty())
+            return;
+        if(not conv_chain and not check_heuristic(first_gemm, second_gemm_inputs))
             return;
         if(not conv_chain and
            not mlir_lds_usage_fits_arch(second_gemm_inputs.back()->get_shape().lens().back(),
@@ -1943,12 +1937,12 @@ void fuse_mlir::apply(module_pass_manager& mpm) const
     {
         match::find_matches(
             mpm,
-            find_mlir_fused_geg_ops{
-                .ceg_mode = enabled(MIGRAPHX_ENABLE_MLIR_CEG_FUSION{}),
-                .fuse_conv_chains = ctx != nullptr and ctx->get_mlir_fuse_conv_chains() and
-                                    ctx->get_mlir_num_ctas() != 1,
-                .ctx      = ctx,
-                .gfx_name = device_name});
+            find_mlir_fused_geg_ops{.ceg_mode         = enabled(MIGRAPHX_ENABLE_MLIR_CEG_FUSION{}),
+                                    .fuse_conv_chains = ctx != nullptr and
+                                                        ctx->get_mlir_fuse_conv_chains() and
+                                                        ctx->get_mlir_num_ctas() != 1,
+                                    .ctx              = ctx,
+                                    .gfx_name         = device_name});
         mpm.run_pass(dead_code_elimination{});
     }
 

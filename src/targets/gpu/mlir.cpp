@@ -1194,6 +1194,10 @@ struct mlir_program
         // for different carveouts are kept apart. Keys without a carveout are unchanged.
         if(lds_carveout >= 0)
             problem += " -lds_carveout " + std::to_string(lds_carveout);
+        // rocMLIR's key omits the convolve lowering, which a single convolution can get with
+        // numCTAs left at 1, so keep its tuning apart. Kernels it does not lower are unchanged.
+        if(fuse_conv_chains_opt)
+            problem += " -convolve";
         tc.problem = std::move(problem);
         return tc;
     }
@@ -1608,6 +1612,10 @@ std::string mlir_compile_key(const context& migraphx_ctx,
     // rocMLIR libraries do not see it in the module, but the code object carries it.
     if(mp.lds_carveout >= 0)
         ss << "lds_carveout=" << mp.lds_carveout << "\n";
+    // The option picks the convolve pipelines but leaves the parsed module unchanged, so record
+    // it. Only when set, so the keys of kernels compiled without it are unchanged.
+    if(mp.fuse_conv_chains_opt)
+        ss << "fuse_conv_chains=1\n";
     ss << "solution=" << solution << "\n";
     // The shapes are listed even though the parsed module already reflects them, because they
     // also become fields of the code object that the caller inserts.

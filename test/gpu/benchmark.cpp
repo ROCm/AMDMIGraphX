@@ -23,8 +23,11 @@
  */
 #include <migraphx/gpu/time_op.hpp>
 #include <migraphx/gpu/compile_hip_code_object.hpp>
+#include <migraphx/gpu/code_object_op.hpp>
 #include <migraphx/gpu/context.hpp>
 #include <migraphx/gpu/hip.hpp>
+#include <migraphx/gpu/kernel.hpp>
+#include <migraphx/manage_ptr.hpp>
 #include <migraphx/program.hpp>
 #include <migraphx/generate.hpp>
 #include <migraphx/errors.hpp>
@@ -532,6 +535,28 @@ TEST_CASE(adaptive_benchmark_host_times_every_candidate_when_one_has_a_partial_w
     EXPECT(winner.solution().to<int>() == 1);
     EXPECT(not timed_as_graph(slow));
     EXPECT(not timed_as_graph(fast));
+}
+
+// Graph timing builds its nodes with add_to_graph, so a cluster kernel's node must carry the
+// cluster size; without it the workgroups run as separate size-1 clusters and wait forever
+TEST_CASE(kernel_graph_node_carries_the_cluster_size)
+{
+    using graph_ptr = MIGRAPHX_MANAGE_PTR(hipGraph_t, hipGraphDestroy);
+    const auto& co  = migraphx::any_cast<migraphx::gpu::code_object_op>(fast_kernel());
+    migraphx::gpu::kernel k{co.code_object, co.symbol_name};
+    k.set_cluster_size(2);
+    hipGraph_t raw_graph = nullptr;
+    EXPECT(hipGraphCreate(&raw_graph, 0) == hipSuccess);
+    graph_ptr graph{raw_graph};
+    // The node is only inspected, never launched, so zeroed pointer arguments are enough
+    migraphx::gpu::graph_kernargs kernargs{std::vector<char>(2 * sizeof(void*))};
+    auto node = k.add_to_graph(graph.get(), {}, co.global, co.local, kernargs);
+    hipLaunchAttributeValue value{};
+    EXPECT(hipGraphKernelNodeGetAttribute(node, hipLaunchAttributeClusterDimension, &value) ==
+           hipSuccess);
+    EXPECT(value.clusterDim.x == 2);
+    EXPECT(value.clusterDim.y == 1);
+    EXPECT(value.clusterDim.z == 1);
 }
 
 TEST_CASE(simple_benchmark_rejects_a_bundle_below_one_for_kernel_candidates)

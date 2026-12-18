@@ -495,7 +495,7 @@ struct context
         mlir_num_ctas = v.get("mlir_num_ctas", 1);
         mlir_warp_specialize =
             from_string<warp_specialize_mode>(v.get("mlir_warp_specialize", std::string{"off"}));
-        mlir_fuse_conv_chains     = v.contains("mlir_fuse_conv_chains") and
+        mlir_fuse_conv_chains = v.contains("mlir_fuse_conv_chains") and
                                 v.at("mlir_fuse_conv_chains").without_key().to<bool>();
 
         auto device          = get_device_id();

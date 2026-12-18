@@ -28,21 +28,22 @@
 #include <migraphx/generate.hpp>
 #include <migraphx/make_op.hpp>
 
-// fp32 F(2,3) winograd (the FMA/DPP kernel). This 20->36 @15x15 conv is selected
+// fp32 F(2,3) winograd (the FMA/DPP kernel). This C->36 @15x15 conv is selected
 // by the fp32 winograd heuristic, so it exercises the kernel by default. Odd
 // spatial size exercises the boundary tiles (halo padding); the channel count is
 // not a multiple of the per-lane output block so the partial-KO store path is
 // covered. MIGRAPHX_DISABLE_WINOGRAD forces the default lowering for comparison.
-struct test_conv_3x3_winograd_fp32 : verify_program<test_conv_3x3_winograd_fp32>
+template <std::size_t C>
+struct test_conv_3x3_winograd_fp32 : verify_program<test_conv_3x3_winograd_fp32<C>>
 {
     migraphx::program create_program() const
     {
         migraphx::program p;
         auto* mm = p.get_main_module();
-        auto x   = mm->add_parameter("x", {migraphx::shape::float_type, {1, 20, 15, 15}});
+        auto x   = mm->add_parameter("x", {migraphx::shape::float_type, {1, C, 15, 15}});
         // Winograd matcher requires can_eval() on weights -> add as a literal.
         auto w = mm->add_literal(
-            migraphx::generate_literal({migraphx::shape::float_type, {36, 20, 3, 3}}, 1));
+            migraphx::generate_literal({migraphx::shape::float_type, {36, C, 3, 3}}, 1));
         auto y = mm->add_instruction(
             migraphx::make_op("convolution",
                               {{"padding", {1, 1}}, {"stride", {1, 1}}, {"dilation", {1, 1}}}),
@@ -53,3 +54,7 @@ struct test_conv_3x3_winograd_fp32 : verify_program<test_conv_3x3_winograd_fp32>
     }
     std::string section() const { return "conv"; }
 };
+
+template struct test_conv_3x3_winograd_fp32<20>;
+// Selected by the gfx1151 heuristic.
+template struct test_conv_3x3_winograd_fp32<84>;

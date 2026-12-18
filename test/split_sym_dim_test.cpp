@@ -2778,6 +2778,193 @@ TEST_CASE(split_sym_dim_orders_merged_blocks_by_dependencies)
     EXPECT(matches_expected(p, expected));
 }
 
+TEST_CASE(split_sym_dim_exposes_sources_of_value_absorbed_by_two_blocks)
+{
+    // row has a fixed shape, so both blocks absorb it. The second block recomputes it from
+    // producer, which must therefore be exposed by the first block even though producer has no
+    // direct use outside that block.
+    auto n = var("n", {1, 4}, {2});
+    auto k = var("k", {1, 4}, {2});
+    migraphx::program p;
+    auto& m = *p.get_main_module();
+    auto x =
+        m.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}});
+    auto y =
+        m.add_parameter("y", migraphx::shape{migraphx::shape::float_type, {dd{k}, dd{lit(4)}}});
+    auto index =
+        m.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {0}});
+
+    auto producer = m.add_instruction(migraphx::make_op("relu"), y);
+    auto row      = m.add_instruction(migraphx::make_op("gather", {{"axis", 0}}), producer, index);
+    auto row2d    = m.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), row);
+    auto local    = m.add_instruction(
+        migraphx::make_op(
+            "multibroadcast",
+            {{"out_dyn_dims", migraphx::to_value(std::vector<dd>{dd{k}, dd{lit(4)}})}}),
+        std::vector<migraphx::instruction_ref>{row2d, producer});
+    auto same     = m.add_instruction(migraphx::make_op("equal"), producer, local);
+    auto consumer = m.add_instruction(
+        migraphx::make_op(
+            "multibroadcast",
+            {{"out_dyn_dims", migraphx::to_value(std::vector<dd>{dd{n}, dd{lit(4)}})}}),
+        std::vector<migraphx::instruction_ref>{row2d, x});
+    auto shifted = m.add_instruction(migraphx::make_op("add"), x, consumer);
+    m.add_return({same, shifted});
+
+    run_pass(p, 3);
+
+    migraphx::program expected;
+    std::vector<clone_spec> clones = {{1, 1}, {2, 2}, {3, 4}};
+    // The first block returns producer as a second output.
+    auto first_modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+        auto clone_k = var("k", {clone.min, clone.max});
+        auto clone_index =
+            sm.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {0}});
+        auto clone_y = sm.add_parameter(
+            "y", migraphx::shape{migraphx::shape::float_type, {dd{clone_k}, dd{lit(4)}}});
+        clone_y = sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_y);
+        auto clone_producer = sm.add_instruction(migraphx::make_op("relu"), clone_y);
+        auto clone_row      = sm.add_instruction(
+            migraphx::make_op("gather", {{"axis", 0}}), clone_producer, clone_index);
+        auto clone_row2d =
+            sm.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), clone_row);
+        auto clone_local = sm.add_instruction(
+            migraphx::make_op("multibroadcast",
+                              {{"out_lens", std::vector<std::size_t>{clone.max, 4}}}),
+            clone_row2d);
+        auto clone_same =
+            sm.add_instruction(migraphx::make_op("equal"), clone_producer, clone_local);
+        sm.add_return({clone_same, clone_producer});
+    });
+    // The second block recomputes row from a padded copy of producer.
+    auto second_modules = add_clones(expected, 1, clones, [&](auto& sm, const auto& clone) {
+        auto clone_n = var("n", {clone.min, clone.max});
+        auto clone_index =
+            sm.add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int64_type}, {0}});
+        auto clone_x = sm.add_parameter(
+            "x", migraphx::shape{migraphx::shape::float_type, {dd{clone_n}, dd{lit(4)}}});
+        auto clone_producer =
+            sm.add_parameter("#split_sym_dim_input_1_0",
+                             migraphx::shape{migraphx::shape::float_type, {dd{k}, dd{lit(4)}}});
+        clone_producer =
+            sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_producer);
+        auto clone_row = sm.add_instruction(
+            migraphx::make_op("gather", {{"axis", 0}}), clone_producer, clone_index);
+        auto clone_row2d =
+            sm.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {0}}}), clone_row);
+        auto clone_consumer = sm.add_instruction(
+            migraphx::make_op("multibroadcast",
+                              {{"out_lens", std::vector<std::size_t>{clone.max, 4}}}),
+            clone_row2d);
+        clone_x = sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_x);
+        auto clone_shifted = sm.add_instruction(migraphx::make_op("add"), clone_x, clone_consumer);
+        sm.add_return({clone_shifted});
+    });
+
+    auto& expected_main = *expected.get_main_module();
+    auto expected_y     = expected_main.add_parameter(
+        "y", migraphx::shape{migraphx::shape::float_type, {dd{k}, dd{lit(4)}}});
+    auto expected_x = expected_main.add_parameter(
+        "x", migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}});
+    auto first_select = expected_main.add_instruction(
+        migraphx::make_op(
+            "select_module",
+            {{"output_dyn_shapes",
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                  migraphx::shape{migraphx::shape::float_type, {dd{k}, dd{lit(4)}}},
+                  migraphx::shape{migraphx::shape::float_type, {dd{k}, dd{lit(4)}}}}})}}),
+        std::vector<migraphx::instruction_ref>{expected_y},
+        first_modules);
+    auto expected_same = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 0}}), first_select);
+    auto expected_producer = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 1}}), first_select);
+    auto second_select = expected_main.add_instruction(
+        migraphx::make_op(
+            "select_module",
+            {{"output_dyn_shapes",
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                  migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}}}}})}}),
+        std::vector<migraphx::instruction_ref>{expected_producer, expected_x},
+        second_modules);
+    auto expected_shifted = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 0}}), second_select);
+    expected_main.add_return({expected_same, expected_shifted});
+
+    EXPECT(matches_expected(p, expected));
+}
+
+TEST_CASE(split_sym_dim_pads_absorbed_max_pooling_with_lowest)
+{
+    // pooling has a static output, so the multibroadcast block absorbs it. Its input is padded
+    // with the lowest value rather than the zero sub uses, or the max of an all-negative runtime
+    // extent would read the padding.
+    auto n = var("n", {1, 8}, {4});
+    migraphx::program p;
+    auto& m = *p.get_main_module();
+    auto x  = m.add_parameter(
+        "x",
+        migraphx::shape{migraphx::shape::float_type, {dd{lit(1)}, dd{lit(1)}, dd{n}, dd{lit(1)}}});
+    auto pool = m.add_instruction(
+        migraphx::make_op("pooling",
+                          {{"mode", migraphx::op::pooling_mode::max}, {"dyn_global", true}}),
+        x);
+    auto broadcast = m.add_instruction(
+        migraphx::make_op(
+            "multibroadcast",
+            {{"out_dyn_dims",
+              migraphx::to_value(std::vector<dd>{dd{lit(1)}, dd{lit(1)}, dd{n}, dd{lit(1)}})}}),
+        std::vector<migraphx::instruction_ref>{pool, x});
+    auto output = m.add_instruction(migraphx::make_op("sub"), x, broadcast);
+    m.add_return({output});
+
+    run_pass(p);
+
+    migraphx::program expected;
+    std::vector<clone_spec> clones = {{1, 1}, {2, 4}, {5, 8}};
+    auto modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+        auto clone_n = var("n", {clone.min, clone.max});
+        auto clone_x =
+            sm.add_parameter("x",
+                             migraphx::shape{migraphx::shape::float_type,
+                                             {dd{lit(1)}, dd{lit(1)}, dd{clone_n}, dd{lit(1)}}});
+        auto lowest = sm.add_instruction(
+            migraphx::make_op("fixed_pad", {{"value", std::numeric_limits<float>::lowest()}}),
+            clone_x);
+        auto clone_pool = sm.add_instruction(
+            migraphx::make_op("pooling",
+                              {{"mode", migraphx::op::pooling_mode::max}, {"dyn_global", true}}),
+            lowest);
+        auto clone_broadcast = sm.add_instruction(
+            migraphx::make_op("multibroadcast",
+                              {{"out_lens", std::vector<std::size_t>{1, 1, clone.max, 1}}}),
+            clone_pool);
+        auto zero = sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_x);
+        auto clone_output = sm.add_instruction(migraphx::make_op("sub"), zero, clone_broadcast);
+        sm.add_return({clone_output});
+    });
+
+    auto& expected_main = *expected.get_main_module();
+    auto expected_x     = expected_main.add_parameter(
+        "x",
+        migraphx::shape{migraphx::shape::float_type, {dd{lit(1)}, dd{lit(1)}, dd{n}, dd{lit(1)}}});
+    auto target_n = var("split_sym_dim_n_target", {1, 8}, {1, 4, 8});
+    auto select   = expected_main.add_instruction(
+        migraphx::make_op("select_module",
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                                migraphx::shape{migraphx::shape::float_type,
+                                                {dd{lit(1)}, dd{lit(1)}, dd{n}, dd{lit(1)}},
+                                                {target_n, target_n, lit(1), lit(1)}}}})}}),
+        std::vector<migraphx::instruction_ref>{expected_x},
+        modules);
+    auto expected_output =
+        expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
+    expected_main.add_return({expected_output});
+
+    EXPECT(matches_expected(p, expected));
+}
+
 TEST_CASE(split_sym_dim_rejects_cyclic_residual_merge)
 {
     migraphx::program p;

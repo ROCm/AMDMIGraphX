@@ -4923,8 +4923,9 @@ TEST_CASE(split_sym_dim_data_dependent_nonzero_root)
         indices,
         starts,
         num_nonzero);
+    auto summed    = m.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), selected);
     auto converted = m.add_instruction(
-        migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), selected);
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), summed);
     auto output = m.add_instruction(migraphx::make_op("relu"), converted);
     m.add_return({output});
 
@@ -4940,9 +4941,8 @@ TEST_CASE(split_sym_dim_data_dependent_nonzero_root)
                                                             {lit(4), lit(1)}});
         auto padded =
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_input);
-        auto clone_converted = sm.add_instruction(
-            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), padded);
-        auto clone_output = sm.add_instruction(migraphx::make_op("relu"), clone_converted);
+        auto clone_output =
+            sm.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), padded);
         sm.add_return({clone_output});
     });
 
@@ -4965,21 +4965,123 @@ TEST_CASE(split_sym_dim_data_dependent_nonzero_root)
         expected_indices,
         expected_starts,
         expected_num_nonzero);
-    auto target_count = var("split_sym_dim_nonzero_count_target", {0, 4}, {1, 4});
-    auto select       = expected_main.add_instruction(
+    auto select = expected_main.add_instruction(
         migraphx::make_op("select_module",
                           {{"output_dyn_shapes",
                             migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
-                                migraphx::shape{migraphx::shape::float_type,
-                                                {dd{lit(2)}, dd{count}},
-                                                {target_count, lit(1)}}}})}}),
+                                migraphx::shape{migraphx::shape::int64_type, {2, 1}}}})}}),
         std::vector<migraphx::instruction_ref>{expected_selected},
         modules);
-    auto expected_output =
+    auto expected_summed =
         expected_main.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select);
+    auto expected_converted = expected_main.add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}),
+        expected_summed);
+    auto expected_output =
+        expected_main.add_instruction(migraphx::make_op("relu"), expected_converted);
     expected_main.add_return({expected_output});
 
     EXPECT(matches_expected(p, expected));
+}
+
+// Ops that compute each column on its own run on the whole padded buffer, ahead of the slice, so
+// nothing depends on the count and nothing is specialized
+TEST_CASE(split_sym_dim_sinks_data_dependent_slice)
+{
+    auto count      = var("nonzero_count", {0, 4});
+    auto make_slice = [&](migraphx::module& m, auto buffer, auto starts, auto num, int64_t axis) {
+        return m.add_instruction(
+            migraphx::make_op("dyn_slice",
+                              {{"axes", {axis}},
+                               {"starts", {0}},
+                               {"ends", migraphx::value::array{migraphx::to_value(count)}}}),
+            buffer,
+            starts,
+            num);
+    };
+    migraphx::program p;
+    auto& m      = *p.get_main_module();
+    auto data    = m.add_parameter("data", migraphx::shape{migraphx::shape::bool_type, {2, 2}});
+    auto nonzero = m.add_instruction(migraphx::make_op("nonzero"), data);
+    auto indices = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), nonzero);
+    auto num_nonzero =
+        m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), nonzero);
+    auto starts   = m.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+    auto selected = make_slice(m, indices, starts, num_nonzero, 1);
+    auto row      = m.add_instruction(
+        migraphx::make_op("slice", {{"axes", {0}}, {"starts", {1}}, {"ends", {2}}}), selected);
+    auto squeezed = m.add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), row);
+    auto output   = m.add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), squeezed);
+    m.add_return({output});
+
+    run_pass(p);
+
+    migraphx::program expected;
+    auto& expected_main = *expected.get_main_module();
+    auto expected_data =
+        expected_main.add_parameter("data", migraphx::shape{migraphx::shape::bool_type, {2, 2}});
+    auto expected_nonzero =
+        expected_main.add_instruction(migraphx::make_op("nonzero"), expected_data);
+    auto expected_indices = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 0}}), expected_nonzero);
+    auto expected_num_nonzero = expected_main.add_instruction(
+        migraphx::make_op("get_tuple_elem", {{"index", 1}}), expected_nonzero);
+    auto expected_starts =
+        expected_main.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+    auto expected_row = expected_main.add_instruction(
+        migraphx::make_op("slice", {{"axes", {0}}, {"starts", {1}}, {"ends", {2}}}),
+        expected_indices);
+    auto expected_squeezed =
+        expected_main.add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), expected_row);
+    auto expected_converted = expected_main.add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}),
+        expected_squeezed);
+    auto expected_output =
+        make_slice(expected_main, expected_converted, expected_starts, expected_num_nonzero, 0);
+    expected_main.add_return({expected_output});
+
+    EXPECT(matches_expected(p, expected));
+}
+
+// After sinking, the slice that still needs specialization and the slice that does not share the
+// count, and both stay in the caller
+TEST_CASE(split_sym_dim_sinks_data_dependent_slice_shared_count)
+{
+    auto count = var("nonzero_count", {0, 4});
+    migraphx::program p;
+    auto& m      = *p.get_main_module();
+    auto data    = m.add_parameter("data", migraphx::shape{migraphx::shape::bool_type, {2, 2}});
+    auto nonzero = m.add_instruction(migraphx::make_op("nonzero"), data);
+    auto indices = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), nonzero);
+    auto num_nonzero =
+        m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), nonzero);
+    auto starts   = m.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+    auto selected = m.add_instruction(
+        migraphx::make_op("dyn_slice",
+                          {{"axes", {1}},
+                           {"starts", {0}},
+                           {"ends", migraphx::value::array{migraphx::to_value(count)}}}),
+        indices,
+        starts,
+        num_nonzero);
+    auto converted = m.add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), selected);
+    auto summed = m.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), selected);
+    m.add_return({converted, summed});
+
+    run_pass(p);
+
+    auto selections = migraphx::find_all(migraphx::iterator_for(m),
+                                         [](auto ins) { return ins->name() == "select_module"; });
+    EXPECT(selections.size() == 1);
+    EXPECT(m.has_instruction(selected));
+    EXPECT(migraphx::contains(selections.front()->inputs(), selected));
+    EXPECT(migraphx::none_of(selections.front()->module_inputs(), [](auto* sm) {
+        return migraphx::any_of(*sm, [](const auto& ins) {
+            return ins.name() == "nonzero" or ins.name() == "dyn_slice";
+        });
+    }));
 }
 
 TEST_CASE(split_sym_dim_flattens_nested_nonzero_output)
@@ -5263,7 +5365,7 @@ TEST_CASE(split_sym_dim_dyn_concat_count_root)
         buffer,
         starts,
         total);
-    auto output = m.add_instruction(migraphx::make_op("relu"), selected);
+    auto output = m.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), selected);
     m.add_return({output});
 
     run_pass(p);
@@ -5492,13 +5594,11 @@ TEST_CASE(split_sym_dim_shared_replacement_memo)
             sm.add_parameter("values0", migraphx::shape{migraphx::shape::float_type, {4, 2}});
         auto clone_values1 =
             sm.add_parameter("values1", migraphx::shape{migraphx::shape::float_type, {4, 2}});
-        auto clone_indices = sm.add_parameter("#split_sym_dim_input_0_0",
-                                              migraphx::shape{migraphx::shape::int64_type,
-                                                              {dd{lit(1)}, dd{clone_count}},
-                                                              {lit(4), lit(1)}});
-        auto padded =
+        auto clone_indices = sm.add_parameter(
+            "#split_sym_dim_input_0_0",
+            migraphx::shape{migraphx::shape::int64_type, {dd{clone_count}}, {lit(1)}});
+        auto squeezed =
             sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_indices);
-        auto squeezed = sm.add_instruction(migraphx::make_op("squeeze", {{"axes", {0}}}), padded);
         auto clone_branch0 =
             sm.add_instruction(migraphx::make_op("gather", {{"axis", 0}}), clone_values0, squeezed);
         clone_branch0 = sm.add_instruction(migraphx::make_op("relu"), clone_branch0);
@@ -5525,12 +5625,14 @@ TEST_CASE(split_sym_dim_shared_replacement_memo)
         migraphx::make_op("get_tuple_elem", {{"index", 1}}), expected_nonzero);
     auto expected_starts =
         expected_main.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+    auto expected_squeezed = expected_main.add_instruction(
+        migraphx::make_op("squeeze", {{"axes", {0}}}), expected_indices);
     auto expected_selected = expected_main.add_instruction(
         migraphx::make_op("dyn_slice",
-                          {{"axes", {1}},
+                          {{"axes", {0}},
                            {"starts", {0}},
                            {"ends", migraphx::value::array{migraphx::to_value(count)}}}),
-        expected_indices,
+        expected_squeezed,
         expected_starts,
         expected_num_nonzero);
     auto output_shapes = std::vector<migraphx::shape>{

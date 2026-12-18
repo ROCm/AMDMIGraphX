@@ -73,7 +73,23 @@ struct MIGRAPHX_EXPORT shape
     m(bf16_type, bf16) \
     m(fp8e5m2fnuz_type, migraphx::fp8::fp8e5m2fnuz)
 #define MIGRAPHX_SHAPE_VISIT_TYPES(m) \
-    MIGRAPHX_SHAPE_VISIT_BASE_TYPES(m) \
+    m(bool_type, bool) \
+    m(half_type, half) \
+    m(float_type, float) \
+    m(double_type, double) \
+    m(uint8_type, uint8_t) \
+    m(int8_type, int8_t) \
+    m(uint16_type, uint16_t) \
+    m(int16_type, int16_t) \
+    m(int32_type, int32_t) \
+    m(int64_type, int64_t) \
+    m(uint32_type, uint32_t) \
+    m(uint64_type, uint64_t) \
+    m(fp8e4m3fnuz_type, migraphx::fp8::fp8e4m3fnuz) \
+    m(fp8e4m3fn_type, migraphx::fp8::fp8e4m3fn) \
+    m(fp8e5m2_type, migraphx::fp8::fp8e5m2) \
+    m(bf16_type, bf16) \
+    m(fp8e5m2fnuz_type, migraphx::fp8::fp8e5m2fnuz) \
     m(fp8e8m0fnu_type, migraphx::fp8::fp8e8m0fnu) // clang-format on
 
 #define MIGRAPHX_SHAPE_GENERATE_ENUM_TYPES(x, t) x,

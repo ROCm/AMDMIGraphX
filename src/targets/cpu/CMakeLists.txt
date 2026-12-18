@@ -83,7 +83,12 @@ migraphx_generate_export_header(migraphx_cpu)
 
 find_package(OpenMP)
 if(WIN32)
-    target_link_libraries(migraphx_cpu PUBLIC libomp)
+    if(NOT OpenMP_libomp_LIBRARY)
+        set(OpenMP_libomp_LIBRARY libomp)
+    endif()
+    target_link_libraries(migraphx_cpu PUBLIC
+        $<BUILD_INTERFACE:${OpenMP_libomp_LIBRARY}>
+        $<INSTALL_INTERFACE:libomp>)
     target_include_directories(migraphx_cpu PUBLIC ${OpenMP_CXX_INCLUDE_DIRS})
     target_compile_options(migraphx_cpu PUBLIC ${OpenMP_CXX_FLAGS})
 else()

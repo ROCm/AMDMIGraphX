@@ -60,8 +60,7 @@ jobs:
       id: deps_cache
       with:
         path: ${{ github.workspace }}/cget
-        key: windows-cget-clang-${{ matrix.configuration }}-${{ hashFiles('requirements.txt', 'dev-requirements.txt', 'rbuild.ini') }}
-        restore-keys: windows-cget-clang-cpu-
+        key: windows-cget-clang-libomp-${{ matrix.configuration }}-${{ hashFiles('requirements.txt', 'dev-requirements.txt', 'rbuild.ini') }}
 
     # - name: Setup tmate session
     #   uses: mxschmitt/action-tmate@v3
@@ -72,7 +71,8 @@ jobs:
         CXX: clang-cl
         CXXFLAGS: "/std:c++17"
       run: |
-        rbuild prepare -d cget -s gh-win-cpu -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.configuration }}
+        rbuild prepare -d cget -s gh-win-cpu -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.configuration }} \
+          -DOpenMP_libomp_LIBRARY="$(cygpath -m "$LLVM_PATH")/lib/libomp.lib"
 
     - name: Build and test
       env:

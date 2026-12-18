@@ -38,10 +38,12 @@ struct test_qdq_avg_pool : verify_program<test_qdq_avg_pool>
         auto* mm = p.get_main_module();
 
         migraphx::shape sx{migraphx::shape::float_type, {2, 8, 4, 4}};
-        auto x      = mm->add_parameter("x", sx);
-        auto scale1 = mm->add_literal(0.02f);
+        auto x = mm->add_parameter("x", sx);
+
+        // Exact binary scales keep rounding at half-integers independent of reduction order.
+        auto scale1 = mm->add_literal(0.125f);
         auto zp1    = mm->add_literal(std::uint8_t{0});
-        auto scale2 = mm->add_literal(0.03f);
+        auto scale2 = mm->add_literal(0.0625f);
         auto zp2    = mm->add_literal(std::uint8_t{20});
 
         auto q1   = add_quantize_op(*mm, "quantizelinear", x, scale1, zp1);

@@ -29,7 +29,7 @@
 #include <migraphx/module.hpp>
 #include <migraphx/permutation.hpp>
 #include <migraphx/instruction.hpp>
-#include <migraphx/par_for.hpp>
+#include <migraphx/ranges.hpp>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -90,7 +90,9 @@ struct pointwise
         auto pnames = pm->get_parameter_names();
         std::sort(pnames.begin(), pnames.end());
 
-        par_for(args[0].get_shape().elements(), [&](auto i) {
+        // Calls to the submodule evaluator share the same instruction results.
+        for(auto i : range(args[0].get_shape().elements()))
+        {
             std::unordered_map<std::string, argument> params;
 
             std::transform(
@@ -110,7 +112,7 @@ struct pointwise
                 outputs = output.share().get_sub_objects();
             for(auto j : range(results.size()))
                 visit_all(outputs[j], results[j])([&](auto out, auto x) { out[i] = x.front(); });
-        });
+        }
         return output;
     }
 

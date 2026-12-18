@@ -196,6 +196,28 @@ TEST_CASE(rebase_unsqueeze_next_to_axis)
     EXPECT(get_final_lens(rebased) == final_lens{1, 2, 3, 1, 4});
 }
 
+// An unsqueeze next to a unit axis leaves two unit dimensions that came from the same axis. The
+// descriptor cannot tell which one is the original, so rebasing the axis fails unless the caller
+// says its unit dimensions are interchangeable, as they are for a reduced axis.
+TEST_CASE(rebase_unit_split_free_axis)
+{
+    auto desc = make_descriptor({1}, make_op("unsqueeze", {{"axes", {1}}}));
+    EXPECT(desc.rebase({16}).empty());
+    auto rebased = desc.rebase({16}, false, {0});
+    EXPECT(not rebased.empty());
+    EXPECT(get_final_lens(rebased) == final_lens{16, 1});
+}
+
+TEST_CASE(rebase_unit_split_free_axis_other_axes)
+{
+    auto desc = make_descriptor({2, 1}, make_op("unsqueeze", {{"axes", {2}}}));
+    // Only the listed axis may take the length
+    EXPECT(desc.rebase({2, 16}, false, {0}).empty());
+    auto rebased = desc.rebase({3, 16}, false, {1});
+    EXPECT(not rebased.empty());
+    EXPECT(get_final_lens(rebased) == final_lens{3, 16, 1});
+}
+
 TEST_CASE(record_multibroadcast_lower_rank_nonunit)
 {
     shape_transform_descriptor desc{std::vector<std::size_t>{2, 1, 1, 2}};

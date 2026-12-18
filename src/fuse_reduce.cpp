@@ -940,6 +940,14 @@ struct reduce_reshape : rewrite_reshapes_base
 {
     static std::string name() { return "fused_reduce"; }
 
+    // The unit dimensions of a reduced axis are interchangeable, since all of them are reduced
+    static std::vector<std::size_t> free_axes(instruction_ref ins)
+    {
+        if(ins->name() != name())
+            return {};
+        return reduce_axes(ins);
+    }
+
     static bool matches(instruction_ref ins)
     {
         if(ins->name() != name())

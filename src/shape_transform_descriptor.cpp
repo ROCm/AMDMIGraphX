@@ -340,8 +340,10 @@ struct rebase_ambiguity_resolver
         std::size_t axis;     // The current axis being processed
     };
 
-    rebase_ambiguity_resolver(shape_transform_descriptor& d, const std::vector<std::size_t>& ds)
-        : desc(&d), dims(&ds)
+    rebase_ambiguity_resolver(shape_transform_descriptor& d,
+                              const std::vector<std::size_t>& ds,
+                              const std::vector<std::size_t>& fa)
+        : desc(&d), dims(&ds), free_axes(&fa)
     {
     }
 
@@ -356,16 +358,23 @@ struct rebase_ambiguity_resolver
 
     private:
     // The unit subdimensions a split adds stay unit for any length of the
-    // axis, so only its other subdimensions take part in rebasing it
-    static void drop_unit_splits(axes_map_t& axes_map)
+    // axis, so only its other subdimensions take part in rebasing it. When all of
+    // them are unit it is not known which one is the original, so the axis keeps
+    // them all, and rebasing it fails, unless it is free: then they are
+    // interchangeable and the first takes the length
+    void drop_unit_splits(axes_map_t& axes_map) const
     {
-        std::for_each(axes_map.begin(), axes_map.end(), [](auto& p) {
+        std::for_each(axes_map.begin(), axes_map.end(), [&](auto& p) {
             auto& subs = p.second;
             auto unit  = [](const dimension::sub* s) {
                 return s->len == 1 and not s->has_hidden_axis();
             };
             if(std::all_of(subs.begin(), subs.end(), unit))
+            {
+                if(contains(*free_axes, p.first) and subs.size() > 1)
+                    subs.resize(1);
                 return;
+            }
             subs.erase(std::remove_if(subs.begin(), subs.end(), unit), subs.end());
         });
     }
@@ -776,6 +785,7 @@ struct rebase_ambiguity_resolver
 
     shape_transform_descriptor* desc;
     const std::vector<std::size_t>* dims;
+    const std::vector<std::size_t>* free_axes;
     std::multimap<std::size_t, std::size_t> shortage_axes;
     std::size_t initial_shortage_count = 0;
     std::unordered_set<std::size_t> moved_axes;
@@ -867,13 +877,15 @@ static bool rebase_axis(const std::vector<dimension::sub*>& subs, std::size_t di
     return true;
 }
 
-shape_transform_descriptor shape_transform_descriptor::rebase(const std::vector<std::size_t>& dims,
-                                                              bool broadcast) const
+shape_transform_descriptor
+shape_transform_descriptor::rebase(const std::vector<std::size_t>& dims,
+                                   bool broadcast,
+                                   const std::vector<std::size_t>& free_axes) const
 {
     auto result = *this;
     if(broadcast)
         detach_unabsorbed_broadcasts(result.dimensions, dims);
-    auto axes_map = rebase_ambiguity_resolver{result, dims}.resolve();
+    auto axes_map = rebase_ambiguity_resolver{result, dims, free_axes}.resolve();
     if(not std::all_of(axes_map.begin(), axes_map.end(), [&](const auto& p) {
            const auto& [axis, subs] = p;
            assert(axis < dims.size());

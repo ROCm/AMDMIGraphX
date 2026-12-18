@@ -81,6 +81,7 @@ int main(int argc, const char* argv[])
          "test_select_module_index",
          "test_split_single_dyn_dim",
          "test_split_sym_dim_bounded_prefix_dyn_slice",
+         "test_split_sym_dim_cached_attention",
          "test_split_sym_dim_data_dependent_concat",
          "test_split_sym_dim_data_dependent_nonzero",
          "test_split_sym_dim_empty",

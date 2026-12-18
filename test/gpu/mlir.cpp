@@ -1206,6 +1206,92 @@ TEST_CASE(float16_accumulation_changes_gfx1250_dot)
 
 // CI has no gfx1250, so cross-compile an MXFP4 GEMM (E8M0 scales shared by 32 values along K)
 // for its scaled WMMA
+// FP8 data with float (E8M0) scales times FP4 data with E4M3 scales, as on gfx1250
+TEST_CASE(mx_fp8_fp4_e4m3_gemm)
+{
+    std::string mlir_output = R"__migraphx__(
+module {
+  func.func @mlir_unpack_fp4_transpose_reshape_reshape_quant_dot(%arg0: !migraphx.shaped<16x64xf8E4M3FN, 64x1>, %arg1: !migraphx.shaped<16x64xf4E2M1FN, 64x1>, %arg2: !migraphx.shaped<16x2x1xf32, 2x1x1>, %arg3: !migraphx.shaped<2x1x16xf8E4M3FN, 16x16x1>) -> !migraphx.shaped<16x16xf32, 16x1> attributes ${attrs} {
+    %0 = migraphx.transpose %arg1 {permutation = [1, 0]} : <16x64xf4E2M1FN, 64x1> -> <64x16xf4E2M1FN, 1x64>
+    %1 = migraphx.multibroadcast %arg2 {out_dyn_dims = [], out_lens = [16, 2, 32]} : <16x2x1xf32, 2x1x1> -> <16x2x32xf32, 2x1x0>
+    %2 = migraphx.reshape %1 {dims = [16, 64]} : <16x2x32xf32, 2x1x0> -> <16x64xf32, 64x1>
+    %3 = migraphx.multibroadcast %arg3 {out_dyn_dims = [], out_lens = [2, 32, 16]} : <2x1x16xf8E4M3FN, 16x16x1> -> <2x32x16xf8E4M3FN, 16x0x1>
+    %4 = migraphx.reshape %3 {dims = [64, 16]} : <2x32x16xf8E4M3FN, 16x0x1> -> <64x16xf8E4M3FN, 16x1>
+    %5 = migraphx.quant_dot %arg0 scaled by %2, %0 scaled by %4 : <16x64xf8E4M3FN, 64x1> scaled by !migraphx.shaped<16x64xf32, 64x1>, <64x16xf4E2M1FN, 1x64> scaled by !migraphx.shaped<64x16xf8E4M3FN, 16x1> -> <16x16xf32, 16x1>
+    return %5 : !migraphx.shaped<16x16xf32, 16x1>
+  }
+}
+)__migraphx__";
+    migraphx::module m;
+    auto x4      = m.add_parameter("x4", {migraphx::shape::fp8e4m3fn_type, {2, 1, 16}});
+    auto x3      = m.add_parameter("x3", {migraphx::shape::float_type, {16, 2, 1}});
+    auto x2      = m.add_parameter("x2", {migraphx::shape::fp4x2_type, {16, 32}});
+    auto x1      = m.add_parameter("x1", {migraphx::shape::fp8e4m3fn_type, {16, 64}});
+    auto unpack2 = m.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), x2);
+    auto trans =
+        m.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), unpack2);
+    auto mbcast1 =
+        m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {16, 2, 32}}}), x3);
+    auto reshape1 = m.add_instruction(migraphx::make_op("reshape", {{"dims", {16, 64}}}), mbcast1);
+    auto mbcast2 =
+        m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {2, 32, 16}}}), x4);
+    auto reshape2 = m.add_instruction(migraphx::make_op("reshape", {{"dims", {64, 16}}}), mbcast2);
+    auto qdot = m.add_instruction(migraphx::make_op("quant_dot"), x1, trans, reshape1, reshape2);
+    m.add_return({qdot});
+
+    auto s = migraphx::gpu::dump_mlir(m);
+    // Skip test if MLIR is not enabled
+    if(s.empty())
+        return;
+    auto mlir_output_with_attrs =
+        migraphx::interpolate_string(mlir_output, {{"attrs", get_attrs()}});
+    CHECK(encode(s) == encode(mlir_output_with_attrs));
+}
+
+// Scales shared by 16 values, as gfx1250's v_wmma_scale16 reads them
+TEST_CASE(mxfp4_gemm_block16)
+{
+    std::string mlir_output = R"__migraphx__(
+module {
+  func.func @mlir_unpack_fp4_unpack_fp4_transpose_reshape_reshape_quant_dot(%arg0: !migraphx.shaped<16x64xf4E2M1FN, 64x1>, %arg1: !migraphx.shaped<16x64xf4E2M1FN, 64x1>, %arg2: !migraphx.shaped<16x4x1xf32, 4x1x1>, %arg3: !migraphx.shaped<4x1x16xf32, 16x16x1>) -> !migraphx.shaped<16x16xf32, 16x1> attributes ${attrs} {
+    %0 = migraphx.transpose %arg1 {permutation = [1, 0]} : <16x64xf4E2M1FN, 64x1> -> <64x16xf4E2M1FN, 1x64>
+    %1 = migraphx.multibroadcast %arg2 {out_dyn_dims = [], out_lens = [16, 4, 16]} : <16x4x1xf32, 4x1x1> -> <16x4x16xf32, 4x1x0>
+    %2 = migraphx.reshape %1 {dims = [16, 64]} : <16x4x16xf32, 4x1x0> -> <16x64xf32, 64x1>
+    %3 = migraphx.multibroadcast %arg3 {out_dyn_dims = [], out_lens = [4, 16, 16]} : <4x1x16xf32, 16x16x1> -> <4x16x16xf32, 16x0x1>
+    %4 = migraphx.reshape %3 {dims = [64, 16]} : <4x16x16xf32, 16x0x1> -> <64x16xf32, 16x1>
+    %5 = migraphx.quant_dot %arg0 scaled by %2, %0 scaled by %4 : <16x64xf4E2M1FN, 64x1> scaled by !migraphx.shaped<16x64xf32, 64x1>, <64x16xf4E2M1FN, 1x64> scaled by !migraphx.shaped<64x16xf32, 16x1> -> <16x16xf32, 16x1>
+    return %5 : !migraphx.shaped<16x16xf32, 16x1>
+  }
+}
+)__migraphx__";
+    migraphx::module m;
+    auto x4      = m.add_parameter("x4", {migraphx::shape::float_type, {4, 1, 16}});
+    auto x3      = m.add_parameter("x3", {migraphx::shape::float_type, {16, 4, 1}});
+    auto x2      = m.add_parameter("x2", {migraphx::shape::fp4x2_type, {16, 32}});
+    auto x1      = m.add_parameter("x1", {migraphx::shape::fp4x2_type, {16, 32}});
+    auto unpack1 = m.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), x1);
+    auto unpack2 = m.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), x2);
+    auto trans =
+        m.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), unpack2);
+    auto mbcast1 =
+        m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {16, 4, 16}}}), x3);
+    auto reshape1 = m.add_instruction(migraphx::make_op("reshape", {{"dims", {16, 64}}}), mbcast1);
+    auto mbcast2 =
+        m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {4, 16, 16}}}), x4);
+    auto reshape2 = m.add_instruction(migraphx::make_op("reshape", {{"dims", {64, 16}}}), mbcast2);
+    auto qdot =
+        m.add_instruction(migraphx::make_op("quant_dot"), unpack1, trans, reshape1, reshape2);
+    m.add_return({qdot});
+
+    auto s = migraphx::gpu::dump_mlir(m);
+    // Skip test if MLIR is not enabled
+    if(s.empty())
+        return;
+    auto mlir_output_with_attrs =
+        migraphx::interpolate_string(mlir_output, {{"attrs", get_attrs()}});
+    CHECK(encode(s) == encode(mlir_output_with_attrs));
+}
+
 TEST_CASE(mxfp4_gemm_compiles_gfx1250)
 {
     migraphx::module m;

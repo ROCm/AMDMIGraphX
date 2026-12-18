@@ -22,6 +22,10 @@ Full documentation for MIGraphX is available at
 
 * Changed `gather` symbolic evaluation to give the repeated value of data holding one value for every element without needing the indices, so a slice by a count read with a run-time index (as in the TensorFlow object detection postprocessing) stays static (#5513).
 
+### Changed
+
+* Added support for ONNX `If` branches that return outputs of different shapes with symbolic shapes, such as a decoder with and without a KV cache; the output takes the shape of the branch taken at run time (#5560).
+
 ### Resolved issues
 
 * Fixed wrong GPU results from QDQ models where a quantize/dequantize pair feeds an operator that is not quantized, such as `LRN`, `ReduceMean`, or an `Add` followed by `Relu`: `simplify_qdq` removed the pair, so that operator computed on values that were neither rounded nor clamped to the quantized range. CaffeNet, AlexNet, GoogLeNet and Inception-v1 from the ONNX model zoo failed on the GPU. `simplify_qdq` now removes a pair only when a quantize with the same scale and zero point applies the same rounding and clamping again (AIMIGRAPHX-1395).

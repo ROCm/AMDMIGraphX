@@ -2033,6 +2033,123 @@ TEST_CASE(simplify_unit_div_const_vec)
     EXPECT(m1 == m2);
 }
 
+TEST_CASE(simplify_unit_mult_bf16_near_one_preserved)
+{
+    migraphx::shape s{migraphx::shape::bf16_type, {1}};
+    for(float val : {1.0507f, 1.0078125f, 0.99609375f})
+    {
+        migraphx::module m_mul;
+        {
+            auto x = m_mul.add_parameter("x", s);
+            auto c = m_mul.add_literal(migraphx::literal{s, {val}});
+            m_mul.add_instruction(migraphx::make_op("mul"), x, c);
+        }
+        migraphx::module m_mul_expected = m_mul;
+        run_pass(m_mul);
+        EXPECT(m_mul == m_mul_expected);
+
+        migraphx::module m_div;
+        {
+            auto x = m_div.add_parameter("x", s);
+            auto c = m_div.add_literal(migraphx::literal{s, {val}});
+            m_div.add_instruction(migraphx::make_op("div"), x, c);
+        }
+        run_pass(m_div);
+
+        migraphx::module m_div_expected;
+        {
+            auto x = m_div_expected.add_parameter("x", s);
+            auto c = m_div_expected.add_literal(migraphx::literal{s, {val}});
+            auto r = m_div_expected.insert_instruction(std::next(c), migraphx::make_op("recip"), c);
+            m_div_expected.add_instruction(migraphx::make_op("mul"), x, r);
+        }
+        EXPECT(m_div == m_div_expected);
+    }
+}
+
+TEST_CASE(simplify_unit_mult_bf16_exact_one)
+{
+    migraphx::shape s{migraphx::shape::bf16_type, {1}};
+    for(const std::string& op : {"mul", "div"})
+    {
+        migraphx::module m1;
+        {
+            auto x = m1.add_parameter("x", s);
+            auto c = m1.add_literal(migraphx::literal{s, {1.0f}});
+            m1.add_instruction(migraphx::make_op(op), x, c);
+        }
+        run_pass(m1);
+
+        migraphx::module m2;
+        {
+            auto x = m2.add_parameter("x", s);
+            m2.add_instruction(migraphx::make_op("identity"), x);
+        }
+        EXPECT(m1 == m2);
+    }
+}
+
+TEST_CASE(simplify_unit_mult_half_near_one_preserved)
+{
+    migraphx::shape s{migraphx::shape::half_type, {1}};
+    migraphx::module m1;
+    {
+        auto x = m1.add_parameter("x", s);
+        auto c = m1.add_literal(migraphx::literal{s, {1.0009765625f}});
+        m1.add_instruction(migraphx::make_op("mul"), x, c);
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(simplify_neg_unit_mult_bf16_near_neg_one_preserved)
+{
+    migraphx::shape s{migraphx::shape::bf16_type, {1}};
+    migraphx::module m_mul;
+    {
+        auto x = m_mul.add_parameter("x", s);
+        auto c = m_mul.add_literal(migraphx::literal{s, {-1.0507f}});
+        m_mul.add_instruction(migraphx::make_op("mul"), x, c);
+    }
+    migraphx::module m_mul_expected = m_mul;
+    run_pass(m_mul);
+    EXPECT(m_mul == m_mul_expected);
+
+    migraphx::module m_div;
+    {
+        auto x = m_div.add_parameter("x", s);
+        auto c = m_div.add_literal(migraphx::literal{s, {-1.0507f}});
+        m_div.add_instruction(migraphx::make_op("div"), x, c);
+    }
+    run_pass(m_div);
+
+    migraphx::module m_div_expected;
+    {
+        auto x = m_div_expected.add_parameter("x", s);
+        auto c = m_div_expected.add_literal(migraphx::literal{s, {-1.0507f}});
+        auto r = m_div_expected.insert_instruction(std::next(c), migraphx::make_op("recip"), c);
+        m_div_expected.add_instruction(migraphx::make_op("mul"), x, r);
+    }
+    EXPECT(m_div == m_div_expected);
+
+    migraphx::module m_exact;
+    {
+        auto x = m_exact.add_parameter("x", s);
+        auto c = m_exact.add_literal(migraphx::literal{s, {-1.0f}});
+        m_exact.add_instruction(migraphx::make_op("mul"), x, c);
+    }
+    run_pass(m_exact);
+
+    migraphx::module m_expected;
+    {
+        auto x  = m_expected.add_parameter("x", s);
+        auto x2 = m_expected.add_instruction(migraphx::make_op("neg"), x);
+        m_expected.add_instruction(migraphx::make_op("identity"), x2);
+    }
+    EXPECT(m_exact == m_expected);
+}
+
 TEST_CASE(simplify_neg_unit_mult_const)
 {
     migraphx::module m1;

@@ -27,6 +27,7 @@
 #include <migraphx/check_shapes.hpp>
 #include <migraphx/config.hpp>
 #include <migraphx/argument.hpp>
+#include <migraphx/dyn_output.hpp>
 #include <migraphx/par_for.hpp>
 #include <migraphx/value.hpp>
 #include <cmath>
@@ -56,16 +57,19 @@ struct quantizelinear
 
     shape compute_shape(std::vector<shape> inputs) const
     {
-        check_shapes{inputs, *this}.same_dims().has(2, 3);
+        check_shapes{inputs, *this, true}.same_dims().has(2, 3);
         if(inputs[0].type() != inputs[1].type())
         {
             MIGRAPHX_THROW("QUANTIZELINEAR: Scales and input must be the same type");
         }
-        if(inputs.size() == 3)
-        {
-            return inputs[0].with_lens(inputs[2].type(), inputs[0].lens());
-        }
-        return inputs[0].with_lens(out_type.value_or(shape::uint8_type), inputs[0].lens());
+        auto output_type =
+            inputs.size() == 3 ? inputs[2].type() : out_type.value_or(shape::uint8_type);
+        const auto& input = inputs[0];
+        if(input.symbolic())
+            return input.with_lens(output_type, input.dyn_dims());
+        if(input.dynamic())
+            return {output_type, input.dyn_dims()};
+        return input.with_lens(output_type, input.lens());
     }
 
     template <class Output, class Input, class Scales, class ZeroPoints>
@@ -97,9 +101,10 @@ struct quantizelinear
         });
     }
 
-    argument compute(const shape& output_shape, std::vector<argument> args) const
+    argument compute(const dyn_output& dyn_out, std::vector<argument> args) const
     {
-        auto x       = args.at(0);
+        const auto& output_shape = dyn_out.computed_shape;
+        auto x                   = args.at(0);
         auto y_scale = args.at(1);
         std::vector<int8_t> zeros(output_shape.bytes(), 0);
         argument y_zero_point{output_shape, zeros.data()};

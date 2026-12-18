@@ -29,10 +29,7 @@
 #include <algorithm>
 #include <numeric>
 
-/**
- * FP8 activations times FP4 weights whose power-of-two block scales are shared by 16 values, which
- * gfx1250's v_wmma_scale16 reads.
- */
+// FP8 activations times FP4 weights with scales shared by 16 values
 struct test_mx_fp8_x_fp4_block16_gemm : verify_program<test_mx_fp8_x_fp4_block16_gemm>
 {
     migraphx::program create_program() const
@@ -80,7 +77,6 @@ struct test_mx_fp8_x_fp4_block16_gemm : verify_program<test_mx_fp8_x_fp4_block16
     }
     std::string section() const { return "gemm"; }
 
-    // Without a scaled GEMM (gfx1151, gfx950) the GPU drops the fake quantization, which the
-    // reference keeps, as in test_mxfp4_gemm
+    // Without a scaled GEMM the GPU drops the fake quantization that the reference keeps
     std::size_t get_tolerance() const { return 4e5; };
 };

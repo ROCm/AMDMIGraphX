@@ -27,10 +27,7 @@
 #include <migraphx/generate.hpp>
 #include <migraphx/make_op.hpp>
 
-/**
- * FP4 activations whose block scales are E4M3 values times a per-tensor scale, times FP8 weights
- * with power-of-two block scales, as AIMIGRAPHX-595 lists for gfx1250.
- */
+// FP4 activations with E4M3 block scales and a per-tensor scale, times FP8 weights
 struct test_mx_fp4_e4m3_x_fp8_gemm : verify_program<test_mx_fp4_e4m3_x_fp8_gemm>
 {
     migraphx::program create_program() const
@@ -38,8 +35,8 @@ struct test_mx_fp4_e4m3_x_fp8_gemm : verify_program<test_mx_fp4_e4m3_x_fp8_gemm>
         migraphx::program p;
         auto* mm = p.get_main_module();
         auto x   = mm->add_parameter("x", migraphx::shape{migraphx::shape::float_type, {32, 256}});
-        // Not powers of two, and different for the first and last four blocks along K. One row per
-        // row of x, since simplify_algebra fails on a broadcast of a {1, 8} scale.
+        // Not powers of two, and different for the first and last four blocks along K. Not a {1, 8}
+        // scale broadcast to {32, 8}, which simplify_algebra fails on.
         std::vector<float> row = {1.25f, 1.25f, 1.25f, 1.25f, 0.75f, 0.75f, 0.75f, 0.75f};
         std::vector<float> scales;
         for(int i = 0; i < 32; i++)
@@ -81,7 +78,6 @@ struct test_mx_fp4_e4m3_x_fp8_gemm : verify_program<test_mx_fp4_e4m3_x_fp8_gemm>
     }
     std::string section() const { return "gemm"; }
 
-    // Without a scaled GEMM (gfx1151, gfx950) the GPU drops the fake quantization, which the
-    // reference keeps, as in test_mxfp4_gemm
+    // Without a scaled GEMM the GPU drops the fake quantization that the reference keeps
     std::size_t get_tolerance() const { return 4e5; };
 };

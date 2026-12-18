@@ -1388,7 +1388,6 @@ TEST_CASE(dot_sym_2_d_both_test)
     EXPECT(migraphx::verify::verify_rms_range(results_vector, gold));
 }
 
-// A scaled GEMM of fp8e4m3fn and fp8e5m2 data with a float scale and an fp8e4m3fn scale
 TEST_CASE(quant_dot_scaled_mixed_types)
 {
     migraphx::program p;

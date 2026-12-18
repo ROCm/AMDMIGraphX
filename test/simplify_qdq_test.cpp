@@ -2596,7 +2596,6 @@ TEST_CASE(fp4x2_quant_dot_block16)
     EXPECT(m1 == m2);
 }
 
-// Scales repeated as s0 s1 s2 s3 s0 s1 ... along K are not blocks of consecutive values
 // A repeats its scales over 32 values and B over 16, so the GEMM reads them in blocks of 16
 TEST_CASE(fp4x2_quant_dot_block32_and_block16)
 {
@@ -3127,8 +3126,7 @@ TEST_CASE(fp4x2_quant_dot_scale_transposed_contiguous_reshape_lazy)
         m1.begin(), m1.end(), [](const auto& ins) { return ins.name() == "quant_dot"; }));
 }
 
-// fp8 data with E8M0 (float) scales times fp4 data with E4M3 scales: the E4M3 bytes go to the
-// scaled GEMM, and their per-tensor scale multiplies its output
+// The E4M3 bytes go to the scaled GEMM, and their per-tensor scale multiplies its output
 TEST_CASE(fp8_quant_dot_fp4_e4m3_scales)
 {
     migraphx::module m1;
@@ -3202,7 +3200,7 @@ TEST_CASE(fp8_quant_dot_fp4_e4m3_scales)
     EXPECT(m1 == m2);
 }
 
-// fp4 data with E4M3 scales times fp8 data; a per-tensor scale of 1 needs no multiply
+// A per-tensor scale of 1 needs no multiply
 TEST_CASE(fp4_e4m3_scales_quant_dot_fp8)
 {
     migraphx::module m1;
@@ -3271,7 +3269,6 @@ TEST_CASE(fp4_e4m3_scales_quant_dot_fp8)
     EXPECT(m1 == m2);
 }
 
-// fp4 with E4M3 scales on both sides, each with its own per-tensor scale
 TEST_CASE(fp4x2_quant_dot_e4m3_scales)
 {
     migraphx::module m1;
@@ -3496,7 +3493,6 @@ TEST_CASE(fp8_quant_dot_fp4_e4m3_scales_per_channel_scale)
     EXPECT(m1 == m2);
 }
 
-// fp8 times fp4 with E8M0 (float) scales becomes a mixed scaled GEMM where it is supported
 TEST_CASE(fp8_quant_dot_fp4)
 {
     migraphx::module m1;

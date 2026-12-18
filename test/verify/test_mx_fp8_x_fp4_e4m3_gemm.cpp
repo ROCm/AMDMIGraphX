@@ -28,10 +28,7 @@
 #include <migraphx/make_op.hpp>
 #include <algorithm>
 
-/**
- * FP8 activations with power-of-two block scales times FP4 weights whose block scales are E4M3
- * values times a per-tensor scale, as AIMIGRAPHX-595 lists for gfx1250.
- */
+// FP8 activations times FP4 weights with E4M3 block scales and a per-tensor scale
 struct test_mx_fp8_x_fp4_e4m3_gemm : verify_program<test_mx_fp8_x_fp4_e4m3_gemm>
 {
     migraphx::program create_program() const
@@ -79,7 +76,6 @@ struct test_mx_fp8_x_fp4_e4m3_gemm : verify_program<test_mx_fp8_x_fp4_e4m3_gemm>
     }
     std::string section() const { return "gemm"; }
 
-    // Without a scaled GEMM (gfx1151, gfx950) the GPU drops the fake quantization, which the
-    // reference keeps, as in test_mxfp4_gemm
+    // Without a scaled GEMM the GPU drops the fake quantization that the reference keeps
     std::size_t get_tolerance() const { return 4e5; };
 };

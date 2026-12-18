@@ -673,7 +673,6 @@ pack_fp4_along_k(module& m, instruction_ref pos, instruction_ref x, std::size_t 
     return x;
 }
 
-// Whether ins is a constant whose values all equal v
 bool is_constant_of(instruction_ref ins, float v)
 {
     auto l = ins->eval();
@@ -686,10 +685,8 @@ bool is_constant_of(instruction_ref ins, float v)
     return result;
 }
 
-// ONNX has no E4M3 scale type, so an E4M3 block scale is itself dequantized: the fp8e4m3fn
-// `values` times a per-tensor `global_scale`, reshaped and broadcast by `ops` to the block scale.
-// `global_scale` is empty when it is not one value (or there is a zero point), so it can't be
-// factored out of the GEMM.
+// ONNX has no E4M3 scale type, so a block scale is fp8e4m3fn `values` dequantized by a per-tensor
+// `global_scale`, and viewed by `ops`. `global_scale` is empty when it can't be factored out.
 struct e4m3_block_scale
 {
     instruction_ref values;
@@ -729,7 +726,6 @@ struct match_find_mx_quantizable_ops
     std::set<std::size_t> block_sizes;
     // The scaled GEMM can only read fp4 packed along K, as on gfx1250
     bool pack_along_k = false;
-    // The scaled GEMM also takes fp8 data, and E4M3 scales on fp4 data, as on gfx1250
     bool fp8_and_e4m3 = false;
 
     enum class mx_data
@@ -749,8 +745,7 @@ struct match_find_mx_quantizable_ops
         return mx_data::other;
     }
 
-    // The pairs rocMLIR's scaled GEMM takes: E4M3 scales only on fp4 data, and on both sides when
-    // both are fp4. Other scales are passed as float and become E8M0.
+    // E4M3 scales go only with fp4 data; other scales are passed as float and become E8M0
     bool is_supported_pair(mx_data a, bool a_e4m3, mx_data b, bool b_e4m3) const
     {
         if(not fp8_and_e4m3)
@@ -762,7 +757,6 @@ struct match_find_mx_quantizable_ops
         return a != mx_data::fp4 or b != mx_data::fp4 or a_e4m3 == b_e4m3;
     }
 
-    // The scale the scaled GEMM reads: the fp8e4m3fn values of an E4M3 scale, else the float scale
     static instruction_ref get_gemm_scale(module& m,
                                           instruction_ref dq,
                                           instruction_ref scale,
@@ -773,7 +767,7 @@ struct match_find_mx_quantizable_ops
         return insert_ops(m, dq, e4m3->ops, e4m3->values);
     }
 
-    // The per-tensor scale of an E4M3 scale factors out of the GEMM, so it multiplies the output
+    // The per-tensor scale factors out of the GEMM, so it multiplies the output
     static instruction_ref apply_global_scale(module& m,
                                               instruction_ref pos,
                                               instruction_ref gemm,
@@ -790,8 +784,7 @@ struct match_find_mx_quantizable_ops
         return m.insert_instruction(pos, make_op("mul"), gemm, g);
     }
 
-    // The scaled GEMM reads one scale per block along K, the same size for A and B, so both
-    // scales must repeat over a multiple of it. Returns the largest supported block that fits.
+    // The largest supported block that both scales repeat over
     std::optional<std::size_t> get_gemm_block_size(std::size_t n1, std::size_t n2) const
     {
         if(n1 < 2 or n2 < 2)

@@ -43,8 +43,7 @@ namespace op {
  * 4 input version:
  * Quantized GEMM with two sets of scales for A and B matricies.
  * inputs = {A_mat, B_mat, scale_A, scale_B}
- * The scales are broadcast to the shapes of A and B; the block size is how many consecutive values
- * along K share one scale, and is in the multibroadcast and reshape that make them.
+ * The scales are broadcast to the shapes of A and B, and the block size is the broadcast factor.
  */
 struct quant_dot
 {
@@ -57,8 +56,8 @@ struct quant_dot
         check_shapes{{inputs.at(0), inputs.at(1)}, *this, true}.same_ndims();
         if(inputs.size() == 4)
         {
-            // A scaled GEMM can mix fp8 formats (fp4 is unpacked to fp8e4m3fn), and E8M0 (float)
-            // with E4M3 scales
+            // fp8 formats can mix (fp4 is unpacked to fp8e4m3fn), and so can E8M0 (float) and E4M3
+            // scales
             const std::set<shape::type_t> fp8_data = {shape::fp8e4m3fn_type, shape::fp8e5m2_type};
             const std::set<shape::type_t> scale_types = {shape::float_type, shape::fp8e4m3fn_type};
             if(inputs.at(0).type() != inputs.at(1).type() and

@@ -72,7 +72,7 @@ jobs:
         CXXFLAGS: "/std:c++17"
       run: |
         rbuild prepare -d cget -s gh-win-cpu -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.configuration }} \
-          -DOpenMP_libomp_LIBRARY="$LLVM_PATH/lib/libomp.lib"
+          -DOpenMP_libomp_LIBRARY="$(cygpath -m "$LLVM_PATH")/lib/libomp.lib"
 
     - name: Build and test
       env:

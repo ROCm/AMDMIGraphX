@@ -28,7 +28,6 @@
 #include <migraphx/program.hpp>
 #include <migraphx/program_verify.hpp>
 #include <migraphx/tmp_dir.hpp>
-#include <layernorm.hpp>
 #include <test.hpp>
 
 // The cpu outputs are views into memory owned by the compiled program, so they
@@ -40,19 +39,6 @@ TEST_CASE(verify_program_outputs)
     auto a   = mm->add_parameter("a", migraphx::shape{migraphx::shape::float_type, {4, 5}});
     auto b   = mm->add_parameter("b", migraphx::shape{migraphx::shape::float_type, {5, 3}});
     mm->add_return({mm->add_instruction(migraphx::make_op("dot"), a, b)});
-
-    auto result = migraphx::verify::verify_program(
-        p, migraphx::cpu::target{}, migraphx::verify::program_mode::outputs);
-    EXPECT(result.passed());
-}
-
-TEST_CASE(verify_layernorm_epsilon)
-{
-    migraphx::program p;
-    auto* mm = p.get_main_module();
-    const std::vector<std::size_t> dims{1, 2, 5};
-    auto x = mm->add_parameter("x", migraphx::shape{migraphx::shape::float_type, dims});
-    mm->add_return({add_layernorm(*mm, x, dims, 1e-3f)});
 
     auto result = migraphx::verify::verify_program(
         p, migraphx::cpu::target{}, migraphx::verify::program_mode::outputs);

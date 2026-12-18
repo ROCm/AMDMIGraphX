@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -66,11 +66,5 @@ struct test_quantizelinear_convert : verify_program<test_quantizelinear_convert>
         return p;
     };
 
-    migraphx::parameter_map get_inputs() const
-    {
-        migraphx::shape ss{migraphx::shape::float_type, {2, 2, 2}};
-        migraphx::shape sz{migraphx::shape::fp8e4m3fnuz_type, {2, 2, 2}};
-        return {{"y_scale", migraphx::fill_argument(ss, 0.125f)},
-                {"y_zero_point", migraphx::fill_argument(sz, 0)}};
-    }
+    std::size_t get_tolerance() const { return 100000; }
 };

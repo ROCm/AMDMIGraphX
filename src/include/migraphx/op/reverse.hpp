@@ -57,7 +57,7 @@ struct reverse
     {
         value normalize;
         normalize["axes"] = value::array{normalize_attribute::include_min};
-        return {{"normalize_axes", normalize}};
+        return {{"normalize_axes", normalize}, {"moves_data", true}};
     }
 
     shape normalize_compute_shape(std::vector<shape> inputs) const

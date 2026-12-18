@@ -8,6 +8,7 @@ Full documentation for MIGraphX is available at
 ### Added
 
 * Added ONNX parser support for the `FLOAT8E4M3FN` and `FLOAT8E5M2` tensor element types.
+* Added MXFP4 scaled GEMMs (`quant_dot` with block scales) on gfx1250. Its scaled WMMA reads FP4 packed along K, so an FP4 operand packed along another axis, such as a weight stored `[K, N]`, is repacked along K, at compile time for constant weights.
 * Added `instruction::sym_eval_bounds`, which gives the range of the values of an instruction even when they depend on values only known at run time, such as the count of a comparison mask. Added symbolic compute for `min` and `max` (#5667).
 * Added a `read_only_binary_cache` backend option that names a binary cache, such as one shipped with an application, that is searched after the writable binary cache and never modified.
 
@@ -23,10 +24,14 @@ Full documentation for MIGraphX is available at
 
 ### Resolved issues
 
+* Fixed wrong GPU results from QDQ models where a quantize/dequantize pair feeds an operator that is not quantized, such as `LRN`, `ReduceMean`, or an `Add` followed by `Relu`: `simplify_qdq` removed the pair, so that operator computed on values that were neither rounded nor clamped to the quantized range. CaffeNet, AlexNet, GoogLeNet and Inception-v1 from the ONNX model zoo failed on the GPU. `simplify_qdq` now removes a pair only when a quantize with the same scale and zero point applies the same rounding and clamping again (AIMIGRAPHX-1395).
 * Fixed GPU compilation failures when a `concat` takes the same `pointwise` input more than once: `fuse_concat` now reuses the cloned pointwise submodule instead of creating duplicate modules with the same name, and the GPU `fused_concat` JIT compiler emits each pointwise helper once and delimits generated parameter names to avoid index collisions (#5712).
 * Fixed a parse failure in `HardSigmoid` and `HardSwish` when an input has a dynamic shape (#5701).
 * Fixed wrong results from a quantized `concat` that is requantized, the ONNX `QLinearConcat` pattern: `simplify_qdq` removed the quantize/dequantize pair on each branch, so the branches lost their rounding. It now folds the branch scales into the output scale, as it does for `add`, and keeps each branch's rounding (#5400)
+* Fixed wrong GPU results from a quantized `add` with a multiply by 1 (or a divide by 1, or an add or subtract of 0) between a `dequantizelinear` and the `add`, as in the residual blocks of yolov3: `simplify_qdq` did not recognize the quantized `add`, so it removed the quantize/dequantize pair on each input and the inputs lost their rounding and int8 saturation. It now removes these unit operations first (AIMIGRAPHX-1390).
 * Fixed a GPU performance regression on gfx9 (yolov10n fp16 36-66% slower on MI300X and MI350X) where depthwise convolutions in a channels-last model ran on rocMLIR, which is several times slower for them than in channels-first. The MIGraphX channelwise convolution kernel, which supports channels-last and until now was only used on gfx11 and gfx12, now also runs depthwise convolutions on gfx9 (ROCM-35296).
+* Fixed wrong results on gfx950 from an MXFP4 GEMM whose scales are shared by 16 values instead of 32, such as a `DequantizeLinear` with `block_size` 16: `simplify_qdq` made a scaled `quant_dot` from it, and rocMLIR, which reads one scale per 32 values, dropped every other scale. `simplify_qdq` now makes a scaled `quant_dot` only when the scales repeat in blocks of a size the target supports (32 on gfx950), and otherwise keeps the dequantized GEMM.
+* Fixed `contiguous` on `fp4x2` tensors, which threw "fp4x2_type cannot be visited" when evaluated on the CPU, such as a transposed FP4 constant folded at compile time.
 * Fixed wrong results from quantized average pooling, such as `QLinearGlobalAveragePool` or a QDQ `GlobalAveragePool`, after a uint8 quantize: `simplify_qdq` removed the quantize/dequantize pair in front of the pooling, so the pooling averaged values that were neither rounded nor clamped to the quantized range. When the zero point is 0 that clamp acts as a ReLU, so SqueezeNet INT8 gave too-low results on the GPU. `simplify_qdq` now folds the output scale into the pooling input, as it does for `add`, and keeps the rounding and clamping (AIMIGRAPHX-884).
 * Fixed the ONNX parser decoding `FLOAT8E4M3FNUZ` tensors stored in `int32_data` as numeric values instead of as 8-bit patterns.
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.

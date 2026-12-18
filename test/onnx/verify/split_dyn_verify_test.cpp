@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -53,6 +53,7 @@ TEST_CASE(split_dyn_input_fixed_split_axis_test)
 TEST_CASE(split_dyn_input_dyn_split_axis_test0)
 {
     migraphx::onnx_options options;
+    options.use_symbolic_shapes   = false;
     options.default_dyn_dim_value = {10, 30};
     auto p                        = read_onnx("split_dyn_input_dyn_split_axis_test.onnx", options);
     p.compile(migraphx::make_target("ref"));
@@ -78,6 +79,7 @@ TEST_CASE(split_dyn_input_dyn_split_axis_test0)
 TEST_CASE(split_dyn_input_dyn_split_axis_test1)
 {
     migraphx::onnx_options options;
+    options.use_symbolic_shapes   = false;
     options.default_dyn_dim_value = {10, 30};
     auto p                        = read_onnx("split_dyn_input_dyn_split_axis_test.onnx", options);
     p.compile(migraphx::make_target("ref"));

@@ -34,6 +34,7 @@ TEST_CASE(flatten_dyn_test)
     mm->add_return({ret});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes   = false;
     options.default_dyn_dim_value = {1, 4};
     auto prog                     = read_onnx("flatten_dyn_test.onnx", options);
     EXPECT(p == prog);

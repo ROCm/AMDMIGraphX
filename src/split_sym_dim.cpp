@@ -430,6 +430,12 @@ root_source_info find_root_sources(const module& m)
     root_source_info result;
     for(const auto& name : m.get_parameter_names())
         result.add(m.get_parameter(name));
+    // A submodule, such as a branch of an if, reads the values of its parent module directly;
+    // their symbolic dims resolve the roots as parameters do
+    for(auto ins : iterator_for(m))
+        for(auto input : ins->inputs())
+            if(not m.has_instruction(input))
+                result.add(input);
     for(auto ins : iterator_for(m))
     {
         if(ins->name() != "dyn_slice" or not is_data_dependent_output_slice(ins))
@@ -712,6 +718,14 @@ struct root_collection
                        root_spec{root, std::move(name), interval, {}, std::move(specializations)});
     }
 
+    // Returns false when a dimension cannot be collected
+    bool append_all(const std::vector<shape::dynamic_dimension>& dimensions)
+    {
+        for(const auto& dimension : dimensions)
+            append_direct(dimension);
+        return valid();
+    }
+
     bool valid() const { return specs.has_value(); }
 
     bool contains_roots_for(const shape::dynamic_dimension& dimension) const
@@ -740,13 +754,21 @@ std::optional<std::vector<root_spec>> collect_roots(const module& m,
             return std::nullopt;
         if(not s.symbolic())
             continue;
-        for(const auto& dimension : s.dyn_dims())
-            collected.append_direct(dimension);
-        if(not collected.valid())
+        if(not collected.append_all(s.dyn_dims()))
             return std::nullopt;
     }
+    std::vector<instruction_ref> outer_values;
     for(const auto& [root, source] : root_sources)
     {
+        // A value of the parent module, read by a submodule such as a branch of an if, gives
+        // its dims as a parameter does
+        if(not m.has_instruction(source))
+        {
+            if(not collected.append_all(source->get_shape().dyn_dims()))
+                return std::nullopt;
+            outer_values.push_back(source);
+            continue;
+        }
         if(source->name() == "@param")
             continue;
         const auto& dimensions = source->get_shape().dyn_dims();
@@ -764,12 +786,13 @@ std::optional<std::vector<root_spec>> collect_roots(const module& m,
     auto& root_specs = *collected.specs;
     if(root_specs.empty())
         return std::nullopt;
-    if(not all_of(parameters, [&](auto parameter) {
-           const auto& s = parameter->get_shape();
-           return not s.symbolic() or all_of(s.dyn_dims(), [&](const auto& dimension) {
-               return collected.contains_roots_for(dimension);
-           });
-       }))
+    auto gives_roots = [&](instruction_ref ins) {
+        const auto& s = ins->get_shape();
+        return not s.symbolic() or all_of(s.dyn_dims(), [&](const auto& dimension) {
+            return collected.contains_roots_for(dimension);
+        });
+    };
+    if(not all_of(parameters, gives_roots) or not all_of(outer_values, gives_roots))
         return std::nullopt;
 
     std::vector<root_spec> roots;

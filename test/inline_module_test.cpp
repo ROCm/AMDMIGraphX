@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -509,6 +509,159 @@ TEST_CASE(inline_tuple_false_test)
     auto p = create_program();
     run_pass(p);
     EXPECT(p == create_inline());
+}
+
+// Add a loop that adds its iteration number and offset to its state, and that stops after the
+// iteration number is 3
+static void add_loop(migraphx::program& p,
+                     migraphx::instruction_ref trip_count,
+                     migraphx::instruction_ref cond,
+                     migraphx::instruction_ref state,
+                     migraphx::instruction_ref offset)
+{
+    auto* mm = p.get_main_module();
+    migraphx::shape si{migraphx::shape::int64_type};
+    migraphx::shape sc{migraphx::shape::bool_type};
+    migraphx::shape s{migraphx::shape::int64_type, {1}};
+
+    auto* body = p.create_module("loop_module");
+    auto iter  = body->add_parameter("#loop_module_in_0", si);
+    body->add_parameter("#loop_module_in_1", sc);
+    auto in_v = body->add_parameter("#loop_module_in_2", s);
+    auto last = body->add_literal(migraphx::literal(si, {3}));
+    auto ad   = body->add_instruction(migraphx::make_op("add"), iter, offset);
+    auto val  = body->add_instruction(migraphx::make_op("add"), in_v, ad);
+    auto eq   = body->add_instruction(migraphx::make_op("equal"), iter, last);
+    auto beq  = body->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::bool_type}}), eq);
+    auto neq = body->add_instruction(migraphx::make_op("not"), beq);
+    body->add_return({neq, val, val});
+
+    auto rl = mm->add_instruction(
+        migraphx::make_op("loop", {{"max_iterations", 10}}), {trip_count, cond, state}, {body});
+    auto r0 = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), rl);
+    auto r1 = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), rl);
+    mm->add_return({r0, r1});
+}
+
+static migraphx::program create_constant_loop(int64_t trip_count)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape si{migraphx::shape::int64_type};
+    migraphx::shape sc{migraphx::shape::bool_type};
+    migraphx::shape s{migraphx::shape::int64_type, {1}};
+    auto iter   = mm->add_literal(migraphx::literal(si, {trip_count}));
+    auto cond   = mm->add_literal(migraphx::literal(sc, {1}));
+    auto state  = mm->add_literal(migraphx::literal(s, {1}));
+    auto offset = mm->add_literal(migraphx::literal(si, {3}));
+    add_loop(p, iter, cond, state, offset);
+    return p;
+}
+
+static migraphx::program create_loop_results(int64_t state, const std::vector<int64_t>& scan)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::int64_type, {1}};
+    migraphx::shape ss{migraphx::shape::int64_type, {10, 1}};
+    // The offset is still used by the loop body when dead_code_elimination runs on the main module
+    mm->add_literal(migraphx::literal(migraphx::shape{migraphx::shape::int64_type}, {3}));
+    auto l0 = mm->add_literal(migraphx::literal(s, {state}));
+    auto l1 = mm->add_literal(migraphx::literal(ss, scan));
+    mm->add_return({l0, l1});
+    return p;
+}
+
+TEST_CASE(eval_loop_trip_count_test)
+{
+    auto p = create_constant_loop(3);
+    run_pass(p);
+    EXPECT(p == create_loop_results(13, {4, 8, 13, 0, 0, 0, 0, 0, 0, 0}));
+}
+
+TEST_CASE(eval_loop_condition_test)
+{
+    auto p = create_constant_loop(10);
+    run_pass(p);
+    EXPECT(p == create_loop_results(19, {4, 8, 13, 19, 0, 0, 0, 0, 0, 0}));
+}
+
+TEST_CASE(eval_loop_no_iterations_test)
+{
+    auto p = create_constant_loop(0);
+    run_pass(p);
+    EXPECT(p == create_loop_results(1, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
+}
+
+TEST_CASE(cannot_eval_loop_over_max_iterations)
+{
+    auto p = create_constant_loop(11);
+    run_pass(p);
+    EXPECT(p == create_constant_loop(11));
+}
+
+TEST_CASE(cannot_eval_loop_state_parameter)
+{
+    auto create_program = [] {
+        migraphx::program p;
+        auto* mm = p.get_main_module();
+        migraphx::shape si{migraphx::shape::int64_type};
+        migraphx::shape sc{migraphx::shape::bool_type};
+        migraphx::shape s{migraphx::shape::int64_type, {1}};
+        auto iter   = mm->add_literal(migraphx::literal(si, {3}));
+        auto cond   = mm->add_literal(migraphx::literal(sc, {1}));
+        auto state  = mm->add_parameter("state", s);
+        auto offset = mm->add_literal(migraphx::literal(si, {3}));
+        add_loop(p, iter, cond, state, offset);
+        return p;
+    };
+
+    auto p = create_program();
+    run_pass(p);
+    EXPECT(p == create_program());
+}
+
+TEST_CASE(cannot_eval_loop_trip_count_parameter)
+{
+    auto create_program = [] {
+        migraphx::program p;
+        auto* mm = p.get_main_module();
+        migraphx::shape si{migraphx::shape::int64_type};
+        migraphx::shape sc{migraphx::shape::bool_type};
+        migraphx::shape s{migraphx::shape::int64_type, {1}};
+        auto iter   = mm->add_parameter("iter", si);
+        auto cond   = mm->add_literal(migraphx::literal(sc, {1}));
+        auto state  = mm->add_literal(migraphx::literal(s, {1}));
+        auto offset = mm->add_literal(migraphx::literal(si, {3}));
+        add_loop(p, iter, cond, state, offset);
+        return p;
+    };
+
+    auto p = create_program();
+    run_pass(p);
+    EXPECT(p == create_program());
+}
+
+TEST_CASE(cannot_eval_loop_body_uses_parameter)
+{
+    auto create_program = [] {
+        migraphx::program p;
+        auto* mm = p.get_main_module();
+        migraphx::shape si{migraphx::shape::int64_type};
+        migraphx::shape sc{migraphx::shape::bool_type};
+        migraphx::shape s{migraphx::shape::int64_type, {1}};
+        auto iter   = mm->add_literal(migraphx::literal(si, {3}));
+        auto cond   = mm->add_literal(migraphx::literal(sc, {1}));
+        auto state  = mm->add_literal(migraphx::literal(s, {1}));
+        auto offset = mm->add_parameter("offset", si);
+        add_loop(p, iter, cond, state, offset);
+        return p;
+    };
+
+    auto p = create_program();
+    run_pass(p);
+    EXPECT(p == create_program());
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

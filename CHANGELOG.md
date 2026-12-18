@@ -55,6 +55,10 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
 * Fixed GPU compilation failures when a `concat` takes the same `pointwise` input more than once: `fuse_concat` now reuses the cloned pointwise submodule instead of creating duplicate modules with the same name, and the GPU `fused_concat` JIT compiler emits each pointwise helper once and delimits generated parameter names to avoid index collisions (#5712).
 
+### Optimized
+
+* Improved the speed of loading and saving compiled programs with `migraphx::load` and `migraphx::save`. Loading no longer deep-copies msgpack values, the module tree and operator fields, and saving no longer copies the map of instruction names for every instruction. GPU code objects are now saved in the MXR as one binary instead of an array with one value per byte. MXR files saved by earlier versions still load, and earlier versions can load the new files. On a program with 7,920 code objects, loading drops from 6.5 s to 1.6 s and saving from 83 s to 2.5 s (#5732).
+
 ## MIGraphX 2.19 for ROCm 10.2.0
 
 ### Added

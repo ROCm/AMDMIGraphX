@@ -22,6 +22,7 @@
  * THE SOFTWARE.
  */
 #include <migraphx/serialize.hpp>
+#include <migraphx/msgpack.hpp>
 #include <migraphx/float_equal.hpp>
 #include <migraphx/functional.hpp>
 #include <test.hpp>
@@ -251,6 +252,73 @@ TEST_CASE(to_value_initializer_list_roundtrip)
     auto v   = migraphx::to_value({5, 10, 15, 20});
     auto vec = migraphx::from_value<std::vector<int>>(v);
     EXPECT(vec == std::vector<int>{5, 10, 15, 20});
+}
+
+struct binary_member_type
+{
+    migraphx::value::binary data{};
+    int n = 0;
+
+    template <class Self, class F>
+    static auto reflect(Self& self, F f)
+    {
+        return migraphx::pack(f(self.data, "data"), f(self.n, "n"));
+    }
+};
+
+TEST_CASE(binary_to_value_is_binary)
+{
+    migraphx::value::binary b{std::vector<std::uint8_t>{1, 2, 3, 255}};
+    auto v = migraphx::to_value(b);
+    EXPECT(v.is_binary());
+    EXPECT(migraphx::from_value<migraphx::value::binary>(v) == b);
+}
+
+TEST_CASE(binary_member_to_value_is_binary)
+{
+    binary_member_type x{migraphx::value::binary{std::vector<std::uint8_t>{7, 8, 9}}, 3};
+    auto v = migraphx::to_value(x);
+    EXPECT(v.at("data").is_binary());
+    auto y = migraphx::from_value<binary_member_type>(v);
+    EXPECT(y.data == x.data);
+    EXPECT(y.n == 3);
+}
+
+TEST_CASE(binary_from_byte_array)
+{
+    // Files saved before binaries were kept whole store them as an array of bytes
+    migraphx::value v = {{"data", {7, 8, 9}}, {"n", 3}};
+    migraphx::value::binary expected{std::vector<std::uint8_t>{7, 8, 9}};
+    EXPECT(migraphx::from_value<binary_member_type>(v).data == expected);
+    // Programs are loaded from msgpack
+    auto w = migraphx::from_msgpack(migraphx::to_msgpack(v));
+    EXPECT(migraphx::from_value<binary_member_type>(w).data == expected);
+}
+
+struct value_member_type
+{
+    migraphx::value data{};
+    migraphx::optional<migraphx::value> extra{};
+
+    template <class Self, class F>
+    static auto reflect(Self& self, F f)
+    {
+        return migraphx::pack(f(self.data, "data"), f(self.extra, "extra"));
+    }
+};
+
+TEST_CASE(value_member_from_value_drops_key)
+{
+    migraphx::value data  = {1, 2};
+    migraphx::value extra = {3, 4};
+    value_member_type x{data, extra};
+    auto v = migraphx::to_value(x);
+    auto y = migraphx::from_value<value_member_type>(v);
+    EXPECT(y.data.get_key().empty());
+    EXPECT(y.data == data);
+    EXPECT(migraphx::has_value(y.extra));
+    EXPECT(y.extra->get_key().empty());
+    EXPECT(*y.extra == extra);
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

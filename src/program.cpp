@@ -909,7 +909,7 @@ value program::to_value() const
         value nodes;
         mod_val["name"] = mod->name();
         names           = mod->print(
-            [&](auto ins, auto ins_names) {
+            [&](auto ins, const auto& ins_names) {
                 value node;
                 node["output"]     = ins_names.at(ins);
                 node["name"]       = ins->name();
@@ -941,16 +941,16 @@ value program::to_value() const
                 {
                     node["debug_symbols"] = migraphx::to_value(ins->get_debug_symbols());
                 }
-                nodes.push_back(node);
+                nodes.push_back(std::move(node));
             },
             names);
-        mod_val["nodes"] = nodes;
+        mod_val["nodes"] = std::move(nodes);
         if(mod->bypass())
             mod_val["bypass"] = true;
-        module_vals[mod->name()] = mod_val;
+        module_vals[mod->name()] = std::move(mod_val);
     }
 
-    result["modules"] = module_vals;
+    result["modules"] = std::move(module_vals);
 
     return result;
 }
@@ -965,13 +965,13 @@ static void mod_from_val(module_ref mod,
     {
         instruction_ref output;
         auto name       = node.at("name").to<std::string>();
-        auto fields     = node.at("operator");
+        const auto& fields = node.at("operator");
         auto normalized = node.at("normalized").to<bool>();
 
         if(name == "@param")
         {
             output = mod->insert_parameter(mod->end(),
-                                           fields["parameter"].to<std::string>(),
+                                           fields.at("parameter").to<std::string>(),
                                            migraphx::from_value<shape>(node.at("shape")));
         }
         else if(name == "@literal")
@@ -1065,7 +1065,7 @@ void program::from_value(const value& v, bool finalize, const fs::path& relative
         set_relative_path(this->impl->contexts, relative_path);
     }
 
-    auto module_vals = v.at("modules");
+    const auto& module_vals = v.at("modules");
     for(const auto& vv : module_vals)
     {
         const auto& name = vv.get_key();
@@ -1336,7 +1336,7 @@ void program::print_graph(std::ostream& os, bool brief) const
 
     os << "digraph {\n\tperipheries=0;\n";
 
-    mm->print([&](auto ins, auto ins_names) {
+    mm->print([&](auto ins, const auto& ins_names) {
         const auto& ins_name = graphviz::enclose_name(ins_names.at(ins));
 
         os << "\t" << ins_name << "[";

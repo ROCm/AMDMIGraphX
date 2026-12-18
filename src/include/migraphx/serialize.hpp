@@ -144,7 +144,9 @@ auto to_value_impl(rank<12>, const T& x)
     return v;
 }
 
-template <class T, MIGRAPHX_REQUIRES(std::is_same<T, value>{})>
+// A binary is kept as one binary value; otherwise it would match the container overload and turn
+// into an array with one value per byte
+template <class T, MIGRAPHX_REQUIRES(std::is_same<T, value>{} or std::is_same<T, value::binary>{})>
 value to_value_impl(rank<13>, const T& x)
 {
     return x;
@@ -183,8 +185,12 @@ auto from_value_impl(rank<3>, const value& v, T& x)
     x.clear();
     if(v.is_binary())
     {
-        for(auto&& e : v.get_binary())
-            x.insert(x.end(), e);
+        const auto& b = v.get_binary();
+        if constexpr(std::is_same<T, value::binary>{})
+            x = b;
+        else
+            for(auto e : b)
+                x.insert(x.end(), e);
     }
     else
     {
@@ -226,8 +232,9 @@ void from_value_impl(rank<5>, const value& v, T& x)
 {
     reflect_each(x, [&](auto& y, const std::string& name) {
         using type = std::decay_t<decltype(y)>;
+        // The field is read in place, so it still has its key
         if(v.contains(name))
-            y = from_value<type>(v.at(name).without_key());
+            y = from_value<type>(v.at(name));
     });
 }
 
@@ -258,10 +265,11 @@ auto from_value_impl(rank<10>, const value& v, T& x) -> decltype(migraphx_from_v
     migraphx_from_value(v, x);
 }
 
+// A stored value drops the key, since the value read may be a field of an object
 template <class T, MIGRAPHX_REQUIRES(std::is_same<T, value>{})>
 void from_value_impl(rank<11>, const value& v, T& x)
 {
-    x = v;
+    x = v.without_key();
 }
 
 } // namespace detail

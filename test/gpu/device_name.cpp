@@ -88,4 +88,47 @@ TEST_CASE(fp8ocp_intrinsics_other_gfx11)
     EXPECT(not migraphx::gpu::gfx_has_fp8ocp_intrinsics(migraphx::gpu::context{desc}));
 }
 
+TEST_CASE(mx_intrinsics)
+{
+    migraphx::gpu::device_description desc;
+    desc.arch = "gfx950";
+    EXPECT(migraphx::gpu::gfx_has_mx_intrinsics(migraphx::gpu::context{desc}));
+    desc.arch = "gfx1250";
+    EXPECT(migraphx::gpu::gfx_has_mx_intrinsics(migraphx::gpu::context{desc}));
+    desc.arch = "gfx1250-strict";
+    EXPECT(migraphx::gpu::gfx_has_mx_intrinsics(migraphx::gpu::context{desc}));
+}
+
+TEST_CASE(mx_intrinsics_other_gfx)
+{
+    migraphx::gpu::device_description desc;
+    desc.arch = "gfx942";
+    EXPECT(not migraphx::gpu::gfx_has_mx_intrinsics(migraphx::gpu::context{desc}));
+    desc.arch = "gfx1151";
+    EXPECT(not migraphx::gpu::gfx_has_mx_intrinsics(migraphx::gpu::context{desc}));
+    desc.arch = "gfx1201";
+    EXPECT(not migraphx::gpu::gfx_has_mx_intrinsics(migraphx::gpu::context{desc}));
+}
+
+TEST_CASE(k_packed_fp4)
+{
+    migraphx::gpu::device_description desc;
+    desc.arch = "gfx1250";
+    EXPECT(migraphx::gpu::gfx_needs_k_packed_fp4(migraphx::gpu::context{desc}));
+    desc.arch = "gfx1250-strict";
+    EXPECT(migraphx::gpu::gfx_needs_k_packed_fp4(migraphx::gpu::context{desc}));
+}
+
+// gfx950 repacks fp4 along K itself
+TEST_CASE(k_packed_fp4_other_gfx)
+{
+    migraphx::gpu::device_description desc;
+    desc.arch = "gfx950";
+    EXPECT(not migraphx::gpu::gfx_needs_k_packed_fp4(migraphx::gpu::context{desc}));
+    desc.arch = "gfx942";
+    EXPECT(not migraphx::gpu::gfx_needs_k_packed_fp4(migraphx::gpu::context{desc}));
+    desc.arch = "gfx1151";
+    EXPECT(not migraphx::gpu::gfx_needs_k_packed_fp4(migraphx::gpu::context{desc}));
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

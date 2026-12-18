@@ -36,8 +36,8 @@ namespace match {
 template <class M>
 auto unit_op(M x)
 {
-    auto mul_1 = name("mul")(either_arg(0, 1)(has_value(1.0f), x));
-    auto div_1 = name("div")(args(x, has_value(1.0f)));
+    auto mul_1 = name("mul")(either_arg(0, 1)(has_value(1.0f, {.atol = 0, .rtol = 0}), x));
+    auto div_1 = name("div")(args(x, has_value(1.0f, {.atol = 0, .rtol = 0})));
     auto add_0 = name("add")(either_arg(0, 1)(has_value(0.0f, {.atol = 0, .rtol = 0}), x));
     auto sub_0 = name("sub")(args(x, has_value(0.0f, {.atol = 0, .rtol = 0})));
     return any_of(mul_1, div_1, add_0, sub_0);

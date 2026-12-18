@@ -172,7 +172,7 @@ TEST_CASE(conv_chain_off_and_num_ctas_1_stay_unfused)
 
     auto src = make_conv_chain(64, 64);
 
-    auto p_off   = compile_gpu(src, false, 2);
+    auto p_off   = compile_gpu(src, false, 0);
     auto ops_off = mlir_code_objects(p_off);
     EXPECT(ops_off.size() == 2);
 

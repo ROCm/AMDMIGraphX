@@ -370,6 +370,23 @@ struct cpu_apply
         });
     }
 
+    auto fuse_layernorm() const
+    {
+        return match::make_match_finder(match::layernorm(), [this](auto&, const auto& r) {
+            float epsilon = 0;
+            if(contains(r.instructions, "eps"))
+            {
+                auto eps = read_scalar<float>(r.instructions["eps"]);
+                if(eps.empty())
+                    return;
+                epsilon = eps.front();
+            }
+            replace_dnnl(r.result,
+                         make_op("dnnl::layernorm", {{"epsilon", epsilon}}),
+                         {r.instructions["x"]});
+        });
+    }
+
     void init()
     {
         extend_dnnl_algos("dnnl::binary",
@@ -427,7 +444,7 @@ struct cpu_apply
                             fuse_match(match::gelu_tanh(),
                                        make_op("dnnl::eltwise", {{"algo", "eltwise_gelu_tanh"}}),
                                        {"x"}),
-                            fuse_match(match::layernorm(), make_op("dnnl::layernorm"), {"x"}));
+                            fuse_layernorm());
         // Apply these operators first so the inputs can be const folded
         for(auto it : iterator_for(*modl))
         {

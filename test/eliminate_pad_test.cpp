@@ -102,6 +102,57 @@ TEST_CASE(eliminate_pad)
         m.begin(), m.end(), [](const migraphx::instruction& ins) { return ins.name() == "pad"; }));
 }
 
+TEST_CASE(eliminate_pad_lpnorm)
+{
+    migraphx::shape s{migraphx::shape::float_type, {1, 1, 4, 4}};
+    migraphx::module m;
+    auto x = m.add_parameter("x", s);
+    auto padded =
+        m.add_instruction(migraphx::make_op("pad", {{"pads", {0, 0, 1, 0, 0, 0, 0, 2}}}), x);
+    auto pool = m.add_instruction(migraphx::make_op("pooling",
+                                                    {{"mode", migraphx::op::pooling_mode::lpnorm},
+                                                     {"lengths", {3, 3}},
+                                                     {"padding", {0, 1, 1, 0}}}),
+                                  padded);
+    m.add_return({pool});
+    run_pass(m);
+
+    migraphx::module expected;
+    auto input = expected.add_parameter("x", s);
+    auto output =
+        expected.add_instruction(migraphx::make_op("pooling",
+                                                   {{"mode", migraphx::op::pooling_mode::lpnorm},
+                                                    {"lengths", {3, 3}},
+                                                    {"padding", {1, 1, 1, 2}}}),
+                                 input);
+    expected.add_return({output});
+    migraphx::run_passes(expected, {migraphx::normalize_ops{}});
+    EXPECT(m == expected);
+}
+
+TEST_CASE(eliminate_pad_keeps_symbolic_pads)
+{
+    migraphx::module m;
+    auto x      = m.add_parameter("x", {migraphx::shape::float_type, {1, 1, 4, 4}});
+    auto pads   = m.add_parameter("pads", {migraphx::shape::int64_type, {8}});
+    auto n      = migraphx::sym::var("n", {1, 2});
+    auto padded = m.add_instruction(
+        migraphx::make_op(
+            "pad", {{"pads", migraphx::value::array{0, 0, 0, 0, 0, 0, migraphx::to_value(n), 0}}}),
+        x,
+        pads);
+    auto pool = m.add_instruction(
+        migraphx::make_op("pooling",
+                          {{"mode", migraphx::op::pooling_mode::lpnorm}, {"lengths", {3, 3}}}),
+        padded);
+    m.add_return({pool});
+
+    migraphx::module expected = m;
+    run_pass(m);
+    migraphx::run_passes(expected, {migraphx::normalize_ops{}});
+    EXPECT(m == expected);
+}
+
 TEST_CASE(eliminate_pad_im2col_asymmetric)
 {
     migraphx::module m;

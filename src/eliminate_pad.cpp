@@ -38,13 +38,13 @@ inline namespace MIGRAPHX_INLINE_NS {
 
 static void update_op(const instruction_ref& input, const instruction_ref& ins, module& m)
 {
-    auto pad_op = any_cast<op::pad>(input->get_operator());
+    auto pads = to_ints(any_cast<op::pad>(input->get_operator()).pads);
 
     auto kdims    = input->get_shape().lens().size() - 2;
-    auto kdims_it = pad_op.pads.begin() + 2;
+    auto kdims_it = pads.begin() + 2;
 
     std::vector<size_t> pads_l(kdims_it, kdims_it + kdims);
-    std::vector<size_t> pads_r(kdims_it + kdims + 2, pad_op.pads.end());
+    std::vector<size_t> pads_r(kdims_it + kdims + 2, pads.end());
 
     auto op = ins->get_operator();
     std::vector<size_t> padding(kdims * 2, 0);
@@ -72,13 +72,13 @@ static void update_pooling(const instruction_ref& input, const instruction_ref& 
     {
         return;
     }
-    auto pad_op = any_cast<op::pad>(input->get_operator());
+    auto pads = to_ints(any_cast<op::pad>(input->get_operator()).pads);
 
     auto kdims    = input->get_shape().lens().size() - 2;
-    auto kdims_it = pad_op.pads.begin() + 2;
+    auto kdims_it = pads.begin() + 2;
 
     std::vector<size_t> pads_l(kdims_it, kdims_it + kdims);
-    std::vector<size_t> pads_r(kdims_it + kdims + 2, pad_op.pads.end());
+    std::vector<size_t> pads_r(kdims_it + kdims + 2, pads.end());
 
     std::transform(
         pads_l.begin(), pads_l.end(), op.padding.begin(), op.padding.begin(), std::plus<size_t>());
@@ -108,6 +108,9 @@ void eliminate_pad::apply(module& m) const
         // Only support folding zero padding into convolution/im2col/pooling
         if(pad_op.mode != op::pad::pad_op_mode_t::constant_pad or
            not float_equal(pad_op.value, 0.0f))
+            continue;
+        // Symbolic pads are only known at run time
+        if(input->inputs().size() != 1 or not all_ints(pad_op.pads))
             continue;
         if(op_name == "convolution" or op_name == "im2col")
             update_op(input, ins, m);

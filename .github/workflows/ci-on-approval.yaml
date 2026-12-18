@@ -1,0 +1,64 @@
+name: CI on approval
+
+# Dependabot PRs run no CI until an owner, member or collaborator approves
+# them: the "CI gate" job in ci.yaml and windows.yaml fails and every other job
+# is skipped (see .github/actions/ci-gate). When such a review arrives, this
+# workflow re-runs those blocked runs; the gate then sees the approval and
+# runs everything. Re-running keeps the results under the original
+# pull_request runs, which is what the required checks track.
+on:
+  pull_request_review:
+    types:
+      - submitted
+
+permissions: {}
+
+jobs:
+  rerun:
+    name: Re-run CI for an approved Dependabot PR
+    if: >-
+      ${{ github.event.review.state == 'approved'
+      && github.event.pull_request.user.login == 'dependabot[bot]'
+      && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.review.author_association) }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Re-run blocked runs of ci.yaml and windows.yaml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          for workflow in ci.yaml windows.yaml; do
+            # The blocked run finishes within a minute, but the approval can
+            # arrive while it is still queued. Wait up to 15 minutes for it.
+            run=""
+            for _ in $(seq 1 30); do
+              run=$(gh api -X GET "repos/${REPO}/actions/workflows/${workflow}/runs" \
+                -f head_sha="${HEAD_SHA}" -f event=pull_request -f per_page=1 \
+                --jq '.workflow_runs[0] // empty | "\(.id) \(.status)"')
+              case "${run}" in
+                *" completed") break ;;
+              esac
+              sleep 30
+            done
+            if [ -z "${run}" ]; then
+              echo "::warning::No ${workflow} run for ${HEAD_SHA}"
+              continue
+            fi
+            read -r id status <<< "${run}"
+            if [ "${status}" != completed ]; then
+              echo "::warning::${workflow} run ${id} is still ${status}; re-run it once it finishes"
+              continue
+            fi
+            gate=$(gh api "repos/${REPO}/actions/runs/${id}/jobs?per_page=100" \
+              --jq '.jobs[] | select(.name == "CI gate") | .conclusion')
+            if [ "${gate}" != failure ]; then
+              echo "${workflow} run ${id} was not blocked by the gate (gate: ${gate:-none}); nothing to do."
+              continue
+            fi
+            echo "Re-running ${workflow} run ${id}"
+            gh api -X POST "repos/${REPO}/actions/runs/${id}/rerun" --silent
+          done

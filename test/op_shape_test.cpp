@@ -5562,10 +5562,47 @@ TEST_CASE(resize_single_input_err2)
 
 TEST_CASE(resize_single_dyn_input_err3)
 {
-    // single dynamic input not supported yet
+    // scales attribute's size must match rank of input X
     std::vector<migraphx::shape::dynamic_dimension> input_dims = {{4, 5}, {15, 16}};
     migraphx::shape input{migraphx::shape::float_type, input_dims};
-    throws_shape(migraphx::make_op("resize", {{"scales", {0.75, 0.25}}}), input);
+    throws_shape(migraphx::make_op("resize", {{"scales", {0.75}}}), input);
+}
+
+TEST_CASE(resize_single_dyn_input)
+{
+    migraphx::shape input{migraphx::shape::float_type, {{1, 4, {2}}, {4, 4}, {8, 8}, {8, 8}}};
+    expect_shape(
+        migraphx::shape{migraphx::shape::float_type, {{1, 4, {2}}, {4, 4}, {16, 16}, {16, 16}}},
+        migraphx::make_op("resize", {{"scales", {1.0f, 1.0f, 2.0f, 2.0f}}}),
+        input);
+    expect_shape(
+        migraphx::shape{migraphx::shape::float_type, {{1, 4, {2}}, {4, 4}, {4, 4}, {4, 4}}},
+        migraphx::make_op("resize", {{"scales", {1.0f, 1.0f, 0.5f, 0.5f}}}),
+        input);
+    expect_shape(
+        migraphx::shape{migraphx::shape::float_type, {{1, 4, {2}}, {4, 4}, {12, 12}, {12, 12}}},
+        migraphx::make_op("resize", {{"scales", {1.0f, 1.0f, 1.5f, 1.5f}}}),
+        input);
+    expect_shape(migraphx::shape{migraphx::shape::float_type, {2, 4, 16, 16}},
+                 migraphx::make_op("resize", {{"sizes", {2, 4, 16, 16}}}),
+                 input);
+}
+
+TEST_CASE(resize_single_dyn_input_sym)
+{
+    auto n = var("n", {1, 4});
+    migraphx::shape input{migraphx::shape::float_type, {dd{n}, dd{lit(4)}, dd{lit(8)}, dd{lit(8)}}};
+    expect_shape(
+        migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}, dd{lit(16)}, dd{lit(16)}}},
+        migraphx::make_op("resize", {{"scales", {1.0f, 1.0f, 2.0f, 2.0f}}}),
+        input);
+    expect_shape(
+        migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(4)}, dd{lit(4)}, dd{lit(4)}}},
+        migraphx::make_op("resize", {{"scales", {1.0f, 1.0f, 0.5f, 0.5f}}}),
+        input);
+    expect_shape(migraphx::shape{migraphx::shape::float_type, {{1, 6}, {4, 4}, {8, 8}, {8, 8}}},
+                 migraphx::make_op("resize", {{"scales", {1.5f, 1.0f, 1.0f, 1.0f}}}),
+                 input);
 }
 
 TEST_CASE(resize_multi_input)

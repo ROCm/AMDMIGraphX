@@ -1493,13 +1493,14 @@ TEST_CASE(nms_alternating_word_boundary_test)
     for(std::size_t i = 0; i < num_boxes; ++i)
     {
         // [y1, x1, y2, x2]: unit boxes that are 2 apart
-        const auto x1        = static_cast<float>(2 * (i / 2));
-        boxes_vec[i * 4 + 1] = x1;
-        boxes_vec[i * 4 + 2] = 1.0f;
-        boxes_vec[i * 4 + 3] = x1 + 1.0f;
-        scores_vec[i]        = 1.0f - 0.01f * static_cast<float>(i);
+        const auto pair_index = i / 2;
+        const auto x1         = 2.0f * static_cast<float>(pair_index);
+        boxes_vec[i * 4 + 1]  = x1;
+        boxes_vec[i * 4 + 2]  = 1.0f;
+        boxes_vec[i * 4 + 3]  = x1 + 1.0f;
+        scores_vec[i]         = 1.0f - 0.01f * static_cast<float>(i);
         if(i % 2 == 0)
-            gold[i / 2 * 3 + 2] = static_cast<int64_t>(i);
+            gold[pair_index * 3 + 2] = static_cast<int64_t>(i);
     }
     migraphx::parameter_map host_params;
     host_params["boxes"]  = migraphx::argument(boxes_s, boxes_vec.data());

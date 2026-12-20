@@ -29,6 +29,8 @@
 #include <migraphx/pass_manager.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/module.hpp>
+#include <migraphx/program.hpp>
+#include <migraphx/register_target.hpp>
 #include <migraphx/serialize.hpp>
 #include <migraphx/sym.hpp>
 #include <test.hpp>
@@ -97,6 +99,41 @@ TEST_CASE(dynamic_range_lowering_unbounded)
     auto m2 = m1;
     run_lowering(m1);
     EXPECT(m1 == m2);
+}
+
+// A caller can bind a fixed buffer large enough for the longest range.
+TEST_CASE(dynamic_range_fixed_output_buffer)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::int32_type, {1}};
+    auto start = mm->add_literal(migraphx::literal{s, {0}});
+    auto limit = mm->add_parameter("limit", s);
+    auto delta = mm->add_literal(migraphx::literal{s, {1}});
+    auto r     = mm->add_instruction(bounded_range(), start, limit, delta);
+    mm->add_return({r});
+
+    auto gpu = migraphx::make_target("gpu");
+    p.compile(gpu);
+    migraphx::shape capacity{migraphx::shape::int32_type, {8}};
+    auto output =
+        gpu.copy_to(migraphx::literal{capacity, {-1, -1, -1, -1, -1, -1, -1, -1}}.get_argument());
+    for(int32_t n : {3, 0})
+    {
+        auto input  = gpu.copy_to(migraphx::literal{s, {n}}.get_argument());
+        auto result = p.eval({{"limit", input}, {"main:#output_0", output}}).front();
+        p.finish();
+        EXPECT(result.get_shape() ==
+               migraphx::shape{migraphx::shape::int32_type, {static_cast<std::size_t>(n)}});
+        EXPECT(result.data() == output.data());
+        EXPECT(gpu.copy_from(output).to_vector<int32_t>() ==
+               std::vector<int32_t>{0, 1, 2, -1, -1, -1, -1, -1});
+    }
+    auto input = gpu.copy_to(migraphx::literal{s, {3}}.get_argument());
+    auto small = gpu.allocate(s);
+    EXPECT(test::throws<migraphx::exception>(
+        [&] { p.eval({{"limit", input}, {"main:#output_0", small}}); },
+        "hip::copy_to_gpu: output buffer is too small"));
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

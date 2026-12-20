@@ -19128,6 +19128,17 @@ def slice_select_less_symbolic_test():
 
 
 @onnx_test()
+def slice_select_other_input_symbolic_test():
+    # For the same N, the slice can end at 1 or 2 depending on the length of y.
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, ['K'])
+    return slice_select_end_graph([
+        helper.make_node('Shape', ['y'], ['y_shape']),
+        helper.make_node('Gather', ['y_shape', 'zero'], ['k'], axis=0),
+        helper.make_node('Less', ['n', 'k'], ['cond']),
+    ], 1, 2, inputs=[y])
+
+
+@onnx_test()
 def slice_select_unknown_sign_symbolic_test():
     # The end is 0 when N is 5, and N - 5 otherwise: N - 5 gives the same extent for every N, but
     # it counts from the end of the axis below 5 and from the start above

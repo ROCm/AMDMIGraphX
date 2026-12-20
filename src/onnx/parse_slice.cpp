@@ -106,8 +106,9 @@ static std::optional<sym::expr> resolve_bound(const sym::expr& bound,
             return false;
         const int64_t lo = bounds.min;
         const int64_t hi = bounds.max;
-        for(auto n = lo; n <= hi; ++n)
+        for(int64_t offset = 0; offset <= hi - lo; ++offset)
         {
+            const auto n                                    = lo + offset;
             std::unordered_map<sym::expr, sym::scalar> vars = {{len, sym::scalar{n}}};
             if(clipped_bound(sym::to<int64_t>(candidate.eval(vars)), n) !=
                clipped_bound(sym::to<int64_t>(bound.eval(vars)), n))

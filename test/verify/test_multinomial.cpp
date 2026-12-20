@@ -70,3 +70,20 @@ template struct test_multinomial<migraphx::shape::half_type>;
 //  template struct test_multinomial<migraphx::shape::fp8e5m2fnuz_type>;
 //  template struct test_multinomial<migraphx::shape::fp8e4m3fn_type>;
 //  template struct test_multinomial<migraphx::shape::fp8e5m2_type>;
+
+struct test_multinomial_runtime_seed : verify_program<test_multinomial_runtime_seed>
+{
+    migraphx::program create_program() const
+    {
+        migraphx::program p;
+        auto* mm  = p.get_main_module();
+        auto seed = mm->add_parameter("seed", {migraphx::shape::uint32_type, {1}});
+        auto data =
+            mm->add_literal(migraphx::generate_literal({migraphx::shape::float_type, {1, 32}}));
+        auto samples = mm->add_instruction(migraphx::make_op("random_uniform"), seed, data);
+        auto cdf     = mm->add_literal(
+            migraphx::literal{{migraphx::shape::float_type, {1, 4}}, {1.0f, 2.0f, 3.0f, 4.0f}});
+        mm->add_instruction(migraphx::make_op("multinomial"), cdf, samples);
+        return p;
+    }
+};

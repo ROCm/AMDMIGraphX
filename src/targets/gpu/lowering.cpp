@@ -121,8 +121,10 @@ struct miopen_apply
         add_scan_slice_op();
         add_fill_op();
         add_dyn_slice_op();
-        add_dimensions_of_op();
-        add_eval_expr_from_shape_op();
+        add_host_op("dimensions_of");
+        add_host_op("eval_expr_from_shape");
+        add_host_op("random_seed");
+        add_host_op("random_uniform");
     }
 
     void copy_params() const
@@ -755,23 +757,15 @@ struct miopen_apply
         apply_map.emplace("broadcast_with_dims", lower_runtime_bounds);
     }
 
-    // Get the argument's shape dimensions on host and then copy to gpu
-    void add_dimensions_of_op()
+    void add_host_op(const std::string& name)
     {
-        apply_map.emplace("dimensions_of", [=](instruction_ref ins) {
+        apply_map.emplace(name, [=](instruction_ref ins) {
+            auto inputs = ins->inputs();
+            // Only the seed needs a host read. The other inputs supply shape metadata.
+            if(ins->name() == "random_uniform")
+                inputs.front() = insert_host_scalar(ins, inputs.front());
             auto output   = insert_allocation(ins, ins->get_shape());
-            auto host_out = mod->insert_instruction(ins, ins->get_operator(), ins->inputs());
-            auto gpu_out =
-                mod->insert_instruction(ins, make_op("hip::copy_to_gpu"), host_out, output);
-            return mod->replace_instruction(ins, gpu_out);
-        });
-    }
-
-    void add_eval_expr_from_shape_op()
-    {
-        apply_map.emplace("eval_expr_from_shape", [=](instruction_ref ins) {
-            auto output   = insert_allocation(ins, ins->get_shape());
-            auto host_out = mod->insert_instruction(ins, ins->get_operator(), ins->inputs());
+            auto host_out = mod->insert_instruction(ins, ins->get_operator(), inputs);
             auto gpu_out =
                 mod->insert_instruction(ins, make_op("hip::copy_to_gpu"), host_out, output);
             return mod->replace_instruction(ins, gpu_out);

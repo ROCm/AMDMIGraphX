@@ -664,4 +664,27 @@ TEST_CASE(cannot_eval_loop_body_uses_parameter)
     EXPECT(p == create_program());
 }
 
+TEST_CASE(cannot_eval_loop_random_seed)
+{
+    migraphx::program p;
+    auto* mm   = p.get_main_module();
+    auto* body = p.create_module("body");
+    migraphx::shape si{migraphx::shape::int64_type};
+    migraphx::shape sc{migraphx::shape::bool_type};
+    auto trip = mm->add_literal(migraphx::literal{si, {3}});
+    auto cond = mm->add_literal(migraphx::literal{sc, {1}});
+    body->add_parameter("#body_in_0", si);
+    auto carry = body->add_parameter("#body_in_1", sc);
+    auto seed  = body->add_instruction(migraphx::make_op("random_seed"));
+    body->add_return({carry, seed});
+    auto loop = mm->add_instruction(
+        migraphx::make_op("loop", {{"max_iterations", 3}}), {trip, cond}, {body});
+    auto scan = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), loop);
+    mm->add_return({scan});
+
+    const auto expected = p;
+    run_pass(p);
+    EXPECT(p == expected);
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

@@ -769,6 +769,33 @@ struct root_collection
         return roots_fit_clone_limit(terms, max_clones);
     }
 
+    bool append_data_roots(root_source_info& sources, std::size_t max_clones)
+    {
+        // Keep a sum and its terms in the same specialization when they fit the clone limit.
+        for(const auto& [root, source] : sources.symbols)
+        {
+            if(root.name() == "+" and can_specialize_terms(root, max_clones))
+            {
+                sources.data_roots.erase(root);
+                sources.data_sources.erase(source);
+            }
+        }
+        for(const auto& root : sources.data_roots)
+        {
+            auto source            = sources.symbols.at(root);
+            const auto& dimensions = source->get_shape().dyn_dims();
+            auto found = std::find_if(dimensions.begin(), dimensions.end(), [&](const auto& d) {
+                return d.is_symbolic() and sym::as_symbol(d.sym_expr) == root;
+            });
+            if(found == dimensions.end())
+                return false;
+            append_direct(*found);
+            if(not valid())
+                return false;
+        }
+        return true;
+    }
+
     bool contains_roots_for(const shape::dynamic_dimension& dimension) const
     {
         if(not is_variable_axis(dimension))
@@ -800,28 +827,8 @@ std::optional<std::vector<root_spec>> collect_roots(root_source_info& sources,
         if(not collected.append_all(s.dyn_dims()))
             return std::nullopt;
     }
-    // Keep a sum and its terms in the same specialization when they fit the clone limit.
-    for(const auto& [root, source] : sources.symbols)
-    {
-        if(root.name() == "+" and collected.can_specialize_terms(root, max_clones))
-        {
-            sources.data_roots.erase(root);
-            sources.data_sources.erase(source);
-        }
-    }
-    for(const auto& root : sources.data_roots)
-    {
-        auto source            = sources.symbols.at(root);
-        const auto& dimensions = source->get_shape().dyn_dims();
-        auto found = std::find_if(dimensions.begin(), dimensions.end(), [&](const auto& d) {
-            return d.is_symbolic() and sym::as_symbol(d.sym_expr) == root;
-        });
-        if(found == dimensions.end())
-            return std::nullopt;
-        collected.append_direct(*found);
-        if(not collected.valid())
-            return std::nullopt;
-    }
+    if(not collected.append_data_roots(sources, max_clones))
+        return std::nullopt;
     auto& root_specs = *collected.specs;
     if(root_specs.empty())
         return std::nullopt;

@@ -266,6 +266,50 @@ TEST_CASE(if_allocate)
     }));
 }
 
+TEST_CASE(if_branch_inputs_and_outputs)
+{
+    migraphx::shape cond_s{migraphx::shape::bool_type, {1}};
+    migraphx::shape s{migraphx::shape::float_type, {5}};
+    migraphx::program p;
+    {
+        auto* m        = p.get_main_module();
+        auto cond      = m->add_parameter("cond", cond_s);
+        auto x         = m->add_parameter("x", s);
+        auto y         = m->add_parameter("y", s);
+        auto* then_mod = p.create_module("then");
+        auto param     = then_mod->add_parameter("param", s);
+        auto alloc     = then_mod->add_instruction(
+            migraphx::make_op("allocate", {{"shape", migraphx::to_value(s)}}));
+        then_mod->add_return({then_mod->add_instruction(test_copy{}, param, alloc)});
+        auto* else_mod = p.create_module("else");
+        else_mod->add_return({x});
+        auto result = m->add_instruction(migraphx::make_op("if"), {cond, y}, {then_mod, else_mod});
+        m->add_return({result});
+    }
+    run_pass(p, allocation_with_out_model{}, true);
+
+    migraphx::program expected;
+    {
+        auto* m        = expected.get_main_module();
+        auto cond      = m->add_parameter("cond", cond_s);
+        auto x         = m->add_parameter("x", s);
+        auto y         = m->add_parameter("y", s);
+        auto* then_mod = expected.create_module("then");
+        auto param     = then_mod->add_parameter("param", s);
+        auto then_out  = then_mod->add_parameter("then:#output_0", s);
+        then_mod->add_return({then_mod->add_instruction(test_copy{}, param, then_out)});
+        auto* else_mod = expected.create_module("else");
+        auto else_out  = else_mod->add_parameter("else:#output_0", s);
+        else_mod->add_return({else_mod->add_instruction(test_copy{}, x, else_out)});
+        auto a = m->add_instruction(allocation_with_out_model{}.allocate(s));
+        auto b = m->add_instruction(allocation_with_out_model{}.allocate(s));
+        auto result =
+            m->add_instruction(migraphx::make_op("if"), {cond, a, y, b}, {then_mod, else_mod});
+        m->add_return({result});
+    }
+    EXPECT(p.sort() == expected.sort());
+}
+
 TEST_CASE(allocate_copy_with_out)
 {
     migraphx::shape s{migraphx::shape::float_type, {5}};
@@ -369,6 +413,34 @@ TEST_CASE(allocate_out_dynamic_parameter_return_copy)
     m2.add_return({copy});
 
     EXPECT(m1.sort() == m2.sort());
+}
+
+TEST_CASE(allocate_out_symbolic_parameter_return_copy)
+{
+    using dd = migraphx::shape::dynamic_dimension;
+    auto n   = migraphx::sym::var("n", {1, 4});
+    migraphx::shape s{migraphx::shape::float_type, {dd{n}}};
+    migraphx::module m("sub");
+    auto x = m.add_parameter("x", s);
+    m.add_return({x});
+    run_pass(m, allocation_with_out_model{});
+
+    migraphx::module expected("sub");
+    auto input  = expected.add_parameter("x", s);
+    auto output = expected.add_parameter("sub:#output_0", {migraphx::shape::float_type, {4}});
+    auto dims   = expected.add_instruction(migraphx::make_op("dimensions_of", {{"end", 1}}), input);
+    auto zero   = migraphx::to_value(std::vector<migraphx::sym::expr>{migraphx::sym::lit(0)});
+    auto starts = expected.add_instruction(
+        migraphx::make_op("eval_expr_from_shape", {{"expressions", zero}}), input);
+    auto view = expected.add_instruction(
+        migraphx::make_op(
+            "dyn_slice",
+            {{"axes", {0}}, {"starts", zero}, {"ends", migraphx::to_value(s.sym_dims())}}),
+        output,
+        starts,
+        dims);
+    expected.add_return({expected.add_instruction(test_copy{}, input, view)});
+    EXPECT(m.sort() == expected.sort());
 }
 
 TEST_CASE(allocate_out_select_module_dynamic_parameter_return)

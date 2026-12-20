@@ -238,7 +238,7 @@ bool is_output_bound_module_input(module_ref root, module_ref submodule)
     modules.push_back(root);
     return any_of(modules, [&](module_ref mod) {
         return any_of(iterator_for(*mod), [&](instruction_ref ins) {
-            return contains({"select_module", "gpu::loop"}, ins->name()) and
+            return contains({"select_module", "gpu::loop", "if"}, ins->name()) and
                    contains(ins->module_inputs(), submodule);
         });
     });
@@ -260,11 +260,29 @@ instruction_ref insert_output_copy(module& m,
         std::iota(axes.begin(), axes.end(), 0);
         auto dims = m.insert_instruction(
             pos, make_op("dimensions_of", {{"end", input_shape.ndim()}}), input);
-        output = m.insert_instruction(
-            pos,
-            make_op("slice", {{"axes", axes}, {"starts", std::vector<int64_t>(axes.size(), 0)}}),
-            output,
-            dims);
+        if(input_shape.symbolic())
+        {
+            auto zeros  = to_value(std::vector<sym::expr>(axes.size(), sym::lit(int64_t{0})));
+            auto starts = m.insert_instruction(
+                pos, make_op("eval_expr_from_shape", {{"expressions", zeros}}), input);
+            output = m.insert_instruction(pos,
+                                          make_op("dyn_slice",
+                                                  {{"axes", axes},
+                                                   {"starts", zeros},
+                                                   {"ends", to_value(input_shape.sym_dims())}}),
+                                          output,
+                                          starts,
+                                          dims);
+        }
+        else
+        {
+            output = m.insert_instruction(
+                pos,
+                make_op("slice",
+                        {{"axes", axes}, {"starts", std::vector<int64_t>(axes.size(), 0)}}),
+                output,
+                dims);
+        }
     }
     return m.insert_instruction(pos, make_op(model.copy()), input, output);
 }
@@ -278,7 +296,7 @@ void insert_copy(module& m,
     std::unordered_set<instruction_ref> visited;
     for(auto ins : m.get_returns())
     {
-        if(not visited.insert(ins).second)
+        if(not m.has_instruction(ins) or not visited.insert(ins).second)
             continue;
         if(ins->get_shape().any_of_dynamic())
             continue;
@@ -328,7 +346,7 @@ void insert_copy(module& m,
 
 void insert_submod_allocations(instruction_ref ins, module& mod, const allocation_model& model)
 {
-    std::vector<instruction_ref> inputs = ins->inputs();
+    std::vector<instruction_ref> inputs = {ins->inputs().front()};
     std::vector<module_ref> mod_args    = ins->module_inputs();
 
     std::map<std::string, shape> name_shapes;
@@ -338,12 +356,14 @@ void insert_submod_allocations(instruction_ref ins, module& mod, const allocatio
         name_shapes.insert(ps.begin(), ps.end());
     }
 
-    for(const auto& pn : name_shapes)
+    // The if operator binds arguments in parameter name order across both branches.
+    std::size_t input = 1;
+    for(const auto& [name, s] : name_shapes)
     {
-        const auto& s = pn.second;
-        instruction_ref output{};
-        output = mod.insert_instruction(ins, model.allocate(s));
-        inputs.push_back(output);
+        if(contains(name, "#output_"))
+            inputs.push_back(mod.insert_instruction(ins, model.allocate(s)));
+        else
+            inputs.push_back(ins->inputs().at(input++));
     }
 
     mod.replace_instruction(ins, ins->get_operator(), inputs, mod_args);

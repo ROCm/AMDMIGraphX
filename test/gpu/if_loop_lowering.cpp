@@ -29,6 +29,8 @@
 #include <migraphx/instruction.hpp>
 #include <migraphx/literal.hpp>
 #include <migraphx/make_op.hpp>
+#include <migraphx/register_target.hpp>
+#include <migraphx/sym.hpp>
 #include <test.hpp>
 
 static void run_lowering(migraphx::module& m)
@@ -36,6 +38,46 @@ static void run_lowering(migraphx::module& m)
     auto ctx = migraphx::gpu::context{};
     migraphx::run_passes(m,
                          {migraphx::gpu::lowering{&ctx, false}, migraphx::dead_code_elimination{}});
+}
+
+TEST_CASE(if_branch_returns_outer_input)
+{
+    using dd = migraphx::shape::dynamic_dimension;
+    migraphx::program p;
+    auto* m = p.get_main_module();
+    migraphx::shape cond_s{migraphx::shape::bool_type, {1}};
+    migraphx::shape data_s{migraphx::shape::float_type,
+                           {dd{migraphx::sym::var("n", {1, 4})}, dd{migraphx::sym::lit(2)}}};
+    migraphx::shape weight_s{migraphx::shape::float_type, {2, 2}};
+    auto cond      = m->add_parameter("cond", cond_s);
+    auto x         = m->add_parameter("x", data_s);
+    auto weights   = m->add_parameter("weights", weight_s);
+    auto* then_mod = p.create_module("then");
+    auto w         = then_mod->add_parameter("w", weight_s);
+    then_mod->add_return({then_mod->add_instruction(migraphx::make_op("dot"), x, w)});
+    auto* else_mod = p.create_module("else");
+    else_mod->add_return({x});
+    auto result =
+        m->add_instruction(migraphx::make_op("if"), {cond, weights}, {then_mod, else_mod});
+    m->add_return(
+        {m->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), result)});
+
+    migraphx::compile_options options;
+    options.offload_copy = true;
+    p.compile(migraphx::make_target("gpu"), options);
+    migraphx::shape s{migraphx::shape::float_type, {3, 2}};
+    std::vector<float> data = {1, 2, 3, 4, 5, 6};
+    std::vector<float> swap = {0, 1, 1, 0};
+    for(bool flag : {false, true})
+    {
+        auto output = p.eval({{"cond", migraphx::argument{cond_s, &flag}},
+                              {"x", migraphx::argument{s, data.data()}},
+                              {"weights", migraphx::argument{weight_s, swap.data()}}})
+                          .front();
+        EXPECT(output.get_shape() == s);
+        auto expected = flag ? std::vector<float>{2, 1, 4, 3, 6, 5} : data;
+        EXPECT(output.to_vector<float>() == expected);
+    }
 }
 
 TEST_CASE(if_lowering_load_scalar)

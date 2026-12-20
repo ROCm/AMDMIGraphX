@@ -19135,7 +19135,10 @@ def slice_select_other_input_symbolic_test():
         helper.make_node('Shape', ['y'], ['y_shape']),
         helper.make_node('Gather', ['y_shape', 'zero'], ['k'], axis=0),
         helper.make_node('Less', ['n', 'k'], ['cond']),
-    ], 1, 2, inputs=[y])
+    ],
+                                  1,
+                                  2,
+                                  inputs=[y])
 
 
 @onnx_test()

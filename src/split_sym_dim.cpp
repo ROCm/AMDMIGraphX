@@ -2616,8 +2616,12 @@ struct block_frame
             {
                 auto parameter_name =
                     source->get_operator().to_value().at("parameter").to<std::string>();
-                params.emplace(std::move(parameter_name), input_index);
-                continue;
+                // A captured parameter can have the same name as a local parameter.
+                if(m.has_instruction(source) or used_names.insert(parameter_name).second)
+                {
+                    params.emplace(std::move(parameter_name), input_index);
+                    continue;
+                }
             }
             if(source->name() == "@literal")
             {

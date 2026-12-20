@@ -37,8 +37,18 @@ TEST_CASE(symbolic_reshape_cross_root_test)
         "symbolic_reshape_cross_root_test.onnx",
         {{"x", input_shape}},
         [&](migraphx::module& m, const std::vector<migraphx::instruction_ref>& args) {
-            auto x         = args.front();
-            auto flattened = m.add_instruction(migraphx::make_op("flatten", {{"axis", 0}}), x);
+            auto x                      = args.front();
+            const auto flat_expressions = std::vector<migraphx::sym::expr>{lit(1), batch * 4};
+            const migraphx::shape flat_shape{migraphx::shape::float_type,
+                                             {dd{lit(1)}, dd{batch * 4}}};
+            auto flat_dims = m.add_instruction(
+                migraphx::make_op("eval_expr_from_shape",
+                                  {{"expressions", migraphx::to_value(flat_expressions)}}),
+                x);
+            auto flat_allocation = m.add_instruction(
+                migraphx::make_op("allocate", {{"shape", migraphx::to_value(flat_shape)}}),
+                flat_dims);
+            auto flattened = m.add_instruction(migraphx::make_op("reshape"), x, flat_allocation);
             m.add_instruction(migraphx::make_op("dimensions_of", {{"start", 0}, {"end", 2}}), x);
             const auto expressions =
                 migraphx::to_value(std::vector<migraphx::sym::expr>{batch, lit(4)});

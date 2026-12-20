@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -181,6 +181,13 @@ TEST_CASE(test_msgpack_binary)
     auto buffer = migraphx::to_msgpack(bin);
     EXPECT(buffer == msgpack_buffer(bin));
     EXPECT(migraphx::from_msgpack(buffer) == bin);
+}
+
+TEST_CASE(test_msgpack_binary_chunks_mixed_types)
+{
+    // An array of two elements: a one-byte binary chunk, then the integer 5
+    std::vector<char> buffer = {char(0x92), char(0xc4), 0x01, 0x07, 0x05};
+    EXPECT(test::throws([&] { migraphx::from_msgpack(buffer); }));
 }
 
 #ifndef MIGRAPHX_DISABLE_LARGE_BUFFER_TESTS

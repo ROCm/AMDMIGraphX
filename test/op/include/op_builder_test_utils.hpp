@@ -37,16 +37,14 @@ inline migraphx::module make_op_module(const std::string& op_builder_name,
 {
     migraphx::module mm_op_built;
 
-    for(auto param : migraphx::range(params.rbegin(), params.rend()))
+    for(auto param : params)
     {
         auto param_name =
             migraphx::any_cast<migraphx::builtin::param>(param->get_operator()).parameter;
         mm_op_built.add_parameter(param_name, param->get_shape());
     }
 
-    const auto& params2 = mm_op_built.get_parameters();
-    const std::vector<migraphx::instruction_ref>& args2{params2.rbegin(), params2.rend()};
-    migraphx::op::builder::add(op_builder_name, mm_op_built, args2, options);
+    migraphx::op::builder::add(op_builder_name, mm_op_built, mm_op_built.get_parameters(), options);
 
     return mm_op_built;
 }

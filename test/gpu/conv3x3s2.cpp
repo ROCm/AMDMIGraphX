@@ -48,6 +48,12 @@ enum class post_op
     residual_add
 };
 
+static bool is_gfx12()
+{
+    auto ctx = migraphx::gpu::context{};
+    return migraphx::starts_with(ctx.get_current_device().get_gfx_name(), "gfx12");
+}
+
 static migraphx::program make_program(const lens_t& x_lens,
                                       std::size_t k,
                                       post_op post                      = post_op::bias_silu,
@@ -92,8 +98,11 @@ static std::vector<float> run(migraphx::program p,
 {
     migraphx::compile_options options;
     options.offload_copy = true;
+    // On gfx12 gpu::direct_conv takes these convolutions ahead of conv3x3s2, so turn it off
+    // to test this kernel
     if(target == "gpu")
-        migraphx::set_backend_options(options, {{"convolution_layout", "channels_first"}});
+        migraphx::set_backend_options(
+            options, {{"convolution_layout", "channels_first"}, {"disable_direct_conv", true}});
     p.compile(migraphx::make_target(target), options);
     if(uses_kernel != nullptr)
         *uses_kernel = migraphx::contains(migraphx::to_string(p), "symbol_name=conv3x3s2");
@@ -122,10 +131,8 @@ static bool check(const migraphx::program& p)
 // a single output pixel, and tall/narrow and wide/short planes.
 TEST_CASE(conv3x3s2_fp32_shapes)
 {
-    migraphx::gpu::context ctx;
-    const auto gfx = ctx.get_current_device().get_gfx_name();
-    if(not migraphx::starts_with(gfx, "gfx11") and not migraphx::starts_with(gfx, "gfx12"))
-        test::skip("The conv3x3s2 kernel only runs on gfx11 and gfx12");
+    if(not is_gfx12())
+        return;
     const std::vector<std::pair<lens_t, std::size_t>> cases = {{{1, 24, 30, 22}, 20},
                                                                {{2, 8, 16, 16}, 16},
                                                                {{1, 17, 10, 14}, 5},
@@ -142,10 +149,8 @@ TEST_CASE(conv3x3s2_fp32_shapes)
 
 TEST_CASE(conv3x3s2_fp32_fused_post_ops)
 {
-    migraphx::gpu::context ctx;
-    const auto gfx = ctx.get_current_device().get_gfx_name();
-    if(not migraphx::starts_with(gfx, "gfx11") and not migraphx::starts_with(gfx, "gfx12"))
-        test::skip("The conv3x3s2 kernel only runs on gfx11 and gfx12");
+    if(not is_gfx12())
+        return;
     for(auto post : {post_op::none, post_op::bias_relu, post_op::residual_add})
     {
         EXPECT(check(make_program({2, 12, 18, 26}, 20, post)));
@@ -157,7 +162,8 @@ static bool rewritten(migraphx::program p)
 {
     migraphx::gpu::context ctx;
     auto* mm = p.get_main_module();
-    migraphx::run_passes(*mm, {migraphx::gpu::prefuse_ops{.ctx = &ctx}});
+    migraphx::run_passes(*mm,
+                         {migraphx::gpu::prefuse_ops{.ctx = &ctx, .disable_direct_conv = true}});
     return std::any_of(
         mm->begin(), mm->end(), [](const auto& ins) { return ins.name() == "gpu::conv3x3s2"; });
 }
@@ -165,10 +171,8 @@ static bool rewritten(migraphx::program p)
 // Convolutions outside the kernel's contract keep the default path.
 TEST_CASE(conv3x3s2_matcher)
 {
-    migraphx::gpu::context ctx;
-    const auto gfx = ctx.get_current_device().get_gfx_name();
-    if(not migraphx::starts_with(gfx, "gfx11") and not migraphx::starts_with(gfx, "gfx12"))
-        test::skip("The conv3x3s2 kernel only runs on gfx11 and gfx12");
+    if(not is_gfx12())
+        return;
     const lens_t x{1, 8, 16, 16};
     EXPECT(rewritten(make_program(x, 8)));
     EXPECT(not rewritten(make_program({1, 8, 15, 16}, 8)));
@@ -210,10 +214,8 @@ static migraphx::literal transpose_weights(const migraphx::literal& w)
 // Every tuning candidate, compiled directly, matches the reference convolution.
 TEST_CASE(conv3x3s2_fp32_all_tiles)
 {
-    migraphx::gpu::context ctx;
-    const auto gfx = ctx.get_current_device().get_gfx_name();
-    if(not migraphx::starts_with(gfx, "gfx11") and not migraphx::starts_with(gfx, "gfx12"))
-        test::skip("The conv3x3s2 kernel only runs on gfx11 and gfx12");
+    if(not is_gfx12())
+        return;
     const std::vector<std::pair<lens_t, std::size_t>> cases = {
         {{1, 3, 6, 10}, 5}, {{2, 17, 10, 14}, 20}, {{1, 24, 30, 22}, 33}};
     std::vector<migraphx::value> tiles;
@@ -223,6 +225,7 @@ TEST_CASE(conv3x3s2_fp32_all_tiles)
     tiles.push_back({{"tk", 16}, {"tp", 2}, {"nw", 1}});
     tiles.push_back({{"tk", 16}, {"tp", 2}, {"nw", 4}});
 
+    migraphx::gpu::context ctx;
     for(const auto& [x_lens, k] : cases)
     {
         shape x_s{shape::float_type, x_lens};

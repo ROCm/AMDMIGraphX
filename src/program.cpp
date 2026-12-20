@@ -870,7 +870,7 @@ value program::to_value(const serialize_context& sctx) const
         value nodes;
         mod_val["name"] = mod->name();
         names           = mod->print(
-            [&](auto ins, auto ins_names) {
+            [&](auto ins, const auto& ins_names) {
                 value node;
                 node["output"]     = ins_names.at(ins);
                 node["name"]       = ins->name();
@@ -902,16 +902,16 @@ value program::to_value(const serialize_context& sctx) const
                 {
                     node["debug_symbols"] = migraphx::to_value(ins->get_debug_symbols());
                 }
-                nodes.push_back(node);
+                nodes.push_back(std::move(node));
             },
             names);
-        mod_val["nodes"] = nodes;
+        mod_val["nodes"] = std::move(nodes);
         if(mod->bypass())
             mod_val["bypass"] = true;
-        module_vals[mod->name()] = mod_val;
+        module_vals[mod->name()] = std::move(mod_val);
     }
 
-    result["modules"] = module_vals;
+    result["modules"] = std::move(module_vals);
 
     return result;
 }
@@ -927,14 +927,22 @@ static void mod_from_val(module_ref mod,
     {
         instruction_ref output;
         auto name       = node.at("name").to<std::string>();
-        auto fields     = node.at("operator");
+        const auto& fields = node.at("operator");
         auto normalized = node.at("normalized").to<bool>();
 
         if(name == "@param")
         {
-            output = mod->insert_parameter(mod->end(),
-                                           fields["parameter"].to<std::string>(),
-                                           migraphx::from_value<shape>(node.at("shape")));
+            auto param = migraphx::from_value<builtin::param>(fields);
+            auto s     = migraphx::from_value<shape>(node.at("shape"));
+            // Files saved by #5643-era builds keep the order on the node
+            if(not fields.contains("order") and node.contains("order"))
+                param.order = node.at("order").to<std::uint32_t>();
+            // A file saved without an order numbers its parameters by their position
+            if(fields.contains("order") or node.contains("order"))
+                output = mod->insert_parameter(mod->end(), std::move(param), std::move(s));
+            else
+                output =
+                    mod->insert_parameter(mod->end(), std::move(param.parameter), std::move(s));
         }
         else if(name == "@literal")
         {
@@ -1031,7 +1039,7 @@ void program::from_value(const value& v, bool finalize, const serialize_context&
             this->impl->contexts[i].from_value(ctx_vals[i]);
     }
 
-    auto module_vals = v.at("modules");
+    const auto& module_vals = v.at("modules");
     for(const auto& vv : module_vals)
     {
         const auto& name = vv.get_key();
@@ -1302,7 +1310,7 @@ void program::print_graph(std::ostream& os, bool brief) const
 
     os << "digraph {\n\tperipheries=0;\n";
 
-    mm->print([&](auto ins, auto ins_names) {
+    mm->print([&](auto ins, const auto& ins_names) {
         const auto& ins_name = graphviz::enclose_name(ins_names.at(ins));
 
         os << "\t" << ins_name << "[";

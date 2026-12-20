@@ -1126,6 +1126,10 @@ static void replace_inserted_device_ops(context& ctx,
     }
     cm.compile();
     assert(cm.cps.empty());
+    // Replacing a kernel leaves its precompile_op unused. Remove it here, since a benchmark
+    // program is saved right after this and would fail to run with it.
+    for(auto* m : mods)
+        run_passes(*m, {dead_code_elimination{}});
 }
 
 /// The root module and every module reachable from it, each once, skipping bypassed modules as

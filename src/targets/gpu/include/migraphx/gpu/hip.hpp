@@ -30,6 +30,7 @@
 #include <migraphx/check_shapes.hpp>
 #include <migraphx/functional.hpp>
 #include <migraphx/dyn_output.hpp>
+#include <migraphx/stringutils.hpp>
 #include <migraphx/value.hpp>
 #include <cassert>
 #include <utility>
@@ -273,7 +274,19 @@ struct hip_copy
         {
             result = result.reshape(args[0].get_shape());
         }
-        gpu_copy(ctx, args[0], result);
+        argument input = args[0].share();
+        // A standard input with the output's element count but other lens is viewed with the
+        // output's lens: its elements are in memory order, so this copies in logical order
+        const auto& in_shape  = input.get_shape();
+        const auto& out_shape = result.get_shape();
+        if(in_shape.lens() != out_shape.lens())
+        {
+            if(not in_shape.standard() or in_shape.elements() != out_shape.elements())
+                MIGRAPHX_THROW("hip::copy: cannot copy " + to_string(in_shape) + " into " +
+                               to_string(out_shape));
+            input = input.reshape(shape{in_shape.type(), out_shape.lens()});
+        }
+        gpu_copy(ctx, input, result);
         return args[1];
     }
     std::vector<std::size_t> output_alias(const std::vector<shape>&) const { return {1}; }

@@ -125,7 +125,8 @@ struct analyze_gather : analyzer<analyze_gather>
 
         const auto data     = args.front();
         const auto indices  = args.back();
-        auto runtime_extent = add_runtime_extent(m, extent.sym_expr, context);
+        auto runtime_extent =
+            add_runtime_extent(m, extent.sym_expr.subs(*context.root_substitutions), context);
         if(indices->get_shape().type() != shape::int64_type)
             runtime_extent = m.add_instruction(
                 make_op("convert", {{"target_type", indices->get_shape().type()}}), runtime_extent);

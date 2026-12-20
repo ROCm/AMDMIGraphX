@@ -81,13 +81,6 @@ std::unordered_map<instruction_ref, std::string> create_output_names(const modul
         }
     }
     // Preserve main module output buffer naming across migraphx versions
-    else if(mod.name() == "main")
-    {
-        for(auto ins : alloc_aliases)
-        {
-            mod_output_names[ins] = mod.name() + ":#output_" + std::to_string(index++);
-        }
-    }
     else
     {
         for(auto ins : alloc_aliases)

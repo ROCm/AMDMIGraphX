@@ -672,6 +672,20 @@ bool has_bounded_interval(const sym::expr& expression)
            sym::to<int64_t>(interval.max) != std::numeric_limits<int64_t>::max();
 }
 
+bool roots_fit_clone_limit(const std::vector<const root_spec*>& roots, std::size_t max_clones)
+{
+    std::size_t clone_count = 1;
+    for(const auto* root : roots)
+    {
+        if(root->specializations.size() > std::numeric_limits<std::size_t>::max() / clone_count)
+            return false;
+        clone_count *= root->specializations.size();
+        if(max_clones != 0 and clone_count > max_clones)
+            return false;
+    }
+    return true;
+}
+
 struct root_collection
 {
     std::optional<std::unordered_map<sym::expr, root_spec>> specs =
@@ -741,6 +755,20 @@ struct root_collection
 
     bool valid() const { return specs.has_value(); }
 
+    bool can_specialize_terms(const sym::expr& sum, std::size_t max_clones) const
+    {
+        assert(valid());
+        std::vector<const root_spec*> terms;
+        for(const auto& variable : sym::find_variables(sum))
+        {
+            auto it = specs->find(variable);
+            if(it == specs->end())
+                return false;
+            terms.push_back(&it->second);
+        }
+        return roots_fit_clone_limit(terms, max_clones);
+    }
+
     bool contains_roots_for(const shape::dynamic_dimension& dimension) const
     {
         if(not is_variable_axis(dimension))
@@ -758,7 +786,8 @@ struct root_collection
 
 // Collect the independent symbols that enter through module parameters or data-dependent slices.
 // Each symbol's min, optimals, and max partition its runtime interval into specialization buckets.
-std::optional<std::vector<root_spec>> collect_roots(const root_source_info& sources)
+std::optional<std::vector<root_spec>> collect_roots(root_source_info& sources,
+                                                    std::size_t max_clones)
 {
     root_collection collected;
     for(auto input : sources.inputs)
@@ -770,6 +799,15 @@ std::optional<std::vector<root_spec>> collect_roots(const root_source_info& sour
             continue;
         if(not collected.append_all(s.dyn_dims()))
             return std::nullopt;
+    }
+    // Keep a sum and its terms in the same specialization when they fit the clone limit.
+    for(const auto& [root, source] : sources.symbols)
+    {
+        if(root.name() == "+" and collected.can_specialize_terms(root, max_clones))
+        {
+            sources.data_roots.erase(root);
+            sources.data_sources.erase(source);
+        }
     }
     for(const auto& root : sources.data_roots)
     {
@@ -869,20 +907,6 @@ void append_shape_roots(std::unordered_set<sym::expr>& result,
         result.merge(find_extent_roots(d.sym_expr, data_roots));
     for(const auto& stride : s.dyn_strides())
         result.merge(find_extent_roots(stride, data_roots));
-}
-
-bool roots_fit_clone_limit(const std::vector<const root_spec*>& roots, std::size_t max_clones)
-{
-    std::size_t clone_count = 1;
-    for(const auto* root : roots)
-    {
-        if(root->specializations.size() > std::numeric_limits<std::size_t>::max() / clone_count)
-            return false;
-        clone_count *= root->specializations.size();
-        if(max_clones != 0 and clone_count > max_clones)
-            return false;
-    }
-    return true;
 }
 
 std::optional<std::vector<const root_spec*>>
@@ -3042,7 +3066,7 @@ void split_sym_dim::apply(module_pass_manager& mpm) const
     root_info          = find_root_sources(m);
     auto& root_sources = root_info.symbols;
 
-    auto roots = collect_roots(root_info);
+    auto roots = collect_roots(root_info, max_clones);
     if(not roots.has_value())
         return;
 

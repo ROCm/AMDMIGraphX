@@ -5581,6 +5581,42 @@ TEST_CASE(split_sym_dim_captures_only_the_sum)
     EXPECT(matches_expected(p, expected));
 }
 
+TEST_CASE(split_sym_dim_keeps_captured_sum_with_its_terms)
+{
+    auto a = var("a", {1, 2});
+    auto b = var("b", {1, 2});
+    migraphx::program p;
+    auto* m        = p.get_main_module();
+    auto cond      = m->add_parameter("cond", {migraphx::shape::bool_type, {1}});
+    auto x         = m->add_parameter("x", {migraphx::shape::float_type, {dd{a}, dd{a + b}}});
+    auto y         = m->add_parameter("y", {migraphx::shape::float_type, {dd{a + b}, dd{b}}});
+    auto* then_mod = p.create_module("then");
+    then_mod->add_return({then_mod->add_instruction(migraphx::make_op("dot"), x, y)});
+    auto* else_mod = p.create_module("else");
+    auto neg       = else_mod->add_instruction(migraphx::make_op("neg"), x);
+    else_mod->add_return({else_mod->add_instruction(migraphx::make_op("dot"), neg, y)});
+    auto result = m->add_instruction(migraphx::make_op("if"), {cond}, {then_mod, else_mod});
+    m->add_return(
+        {m->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), result)});
+
+    run_pass(p);
+
+    std::size_t dots = 0;
+    for(auto* mod : p.get_modules())
+    {
+        for(const auto& ins : *mod)
+        {
+            if(ins.name() != "dot")
+                continue;
+            const auto& lhs = ins.inputs().front()->get_shape().lens();
+            const auto& rhs = ins.inputs().back()->get_shape().lens();
+            EXPECT(lhs[1] == lhs[0] + rhs[1]);
+            ++dots;
+        }
+    }
+    EXPECT(dots == 8);
+}
+
 TEST_CASE(split_sym_dim_checks_all_captures)
 {
     auto n = var("n", {1, 8}, {2});

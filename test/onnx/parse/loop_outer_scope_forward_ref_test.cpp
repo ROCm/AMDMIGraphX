@@ -43,8 +43,8 @@ TEST_CASE(loop_outer_scope_forward_ref_test)
     body->add_parameter("iteration_num", si);
     auto cond = body->add_parameter("keep_going_inp", sc);
     auto var  = body->add_parameter("b_in", su);
-    auto ad   = body->add_instruction(migraphx::make_op("add"), a2, var);
     auto id   = body->add_instruction(migraphx::make_op("identity"), cond);
+    auto ad   = body->add_instruction(migraphx::make_op("add"), a2, var);
     body->add_return({id, ad});
 
     auto lp = mm->add_instruction(

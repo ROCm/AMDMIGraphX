@@ -590,34 +590,27 @@ static std::vector<size_t> toposort(const onnx::GraphProto& graph)
     return sorted_nodes;
 }
 
+// The names visible from the enclosing graphs are the keys of outer_scope
 static bool check_sorted(const onnx::GraphProto& graph,
-                         std::unordered_set<std::string>& parent_input_nodes)
+                         const std::unordered_map<std::string, instruction_ref>& outer_scope)
 {
     std::unordered_set<std::string> visited_nodes;
 
-    // first visit all graph inputs and initializers,
-    // keep track globally since subgraph nodes may depend on parent inputs
     for(auto&& input : graph.input())
     {
         const std::string& input_name = input.name();
 
-        // ONNX specification does not specify how to deal with the
-        // scenario that a nested subgraph contains a parameter with the
-        // same name in its parent graph.
-        // In the current implementation, MIGraphX throws an exception for that.
-        if(contains(parent_input_nodes, input_name))
+        // ONNX does not allow a subgraph to shadow a name that is visible from an outer scope
+        if(contains(outer_scope, input_name))
             MIGRAPHX_THROW("subgraph \"" + graph.name() + "\" has parameter name \"" + input_name +
                            "\" existing in parent graph!");
-        parent_input_nodes.insert(input_name);
+        visited_nodes.insert(input_name);
     }
 
     for(auto&& initializer : graph.initializer())
     {
-        parent_input_nodes.insert(initializer.name());
+        visited_nodes.insert(initializer.name());
     }
-
-    // propagate parent graph input nodes into visited nodes
-    visited_nodes.insert(parent_input_nodes.begin(), parent_input_nodes.end());
 
     std::unordered_set<std::string> node_outputs;
     for(auto&& node : graph.node())
@@ -628,7 +621,8 @@ static bool check_sorted(const onnx::GraphProto& graph,
         for(auto&& input : node.input())
         {
             // operators like resize can use empty strings to skip unused inputs
-            if(not input.empty() and not contains(visited_nodes, input))
+            if(not input.empty() and not contains(visited_nodes, input) and
+               not contains(outer_scope, input))
                 return false;
         }
         // Values read by a subgraph must be produced before the node when they come from this graph
@@ -690,7 +684,7 @@ onnx_parser::parse_graph(module* mod, const onnx::GraphProto& graph, bool inlini
 {
     std::vector<size_t> node_indices(graph.node_size());
 
-    if(check_sorted(graph, parent_input_nodes))
+    if(check_sorted(graph, instructions))
     {
         std::iota(node_indices.begin(), node_indices.end(), 0);
     }

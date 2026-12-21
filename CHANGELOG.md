@@ -36,6 +36,7 @@ Full documentation for MIGraphX is available at
 * Fixed GPU compile hanging in `simplify_algebra` when the branches of an `if` use the same value of the enclosing module, for example a `MatMul` of the same input in both branches: the horizontal dot fusion and `find_splits` now only take the users in the module being simplified (#5546).
 * Fixed a GPU memory access fault when a single-element constant is converted to a wider type (for example an `int32` index or a `float` `Loop` trip count converted to `int64`): `propagate_constant` folds the `convert` again instead of leaving it to run on the host (regression from #5138).
 * Fixed fp16 attention blocks that `fuse_attention` leaves unfused, such as a decode step with a kv cache built by `Concat`, giving `NaN`: q.k^T was written as fp16 before the scale and could overflow. When MLIR takes the `dot`, the convert to float that a promoted softmax starts with is now fused into it, so it writes the float result (#5583).
+* Fixed a GPU `Loop` scan output staying all zeros when the loop body returns one of its parameters, a constant or a value of the outer graph as that scan output, for example a `Range` exported as a `Loop`. The loop now copies such a value into the slot of the current iteration when the body did not write it there.
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

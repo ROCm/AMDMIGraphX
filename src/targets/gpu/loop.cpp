@@ -26,6 +26,8 @@
 #include <migraphx/gpu/loop.hpp>
 #include <migraphx/gpu/context.hpp>
 #include <migraphx/gpu/hip.hpp>
+#include <migraphx/ranges.hpp>
+#include <cassert>
 #include <unordered_map>
 
 namespace migraphx {
@@ -57,12 +59,35 @@ struct gpu_loop
         copy_to_gpu(ctx, arg_src, dst);
     }
 
-    void append(const std::vector<argument>&,
-                const std::vector<argument>&,
-                const std::vector<int64_t>&,
-                int64_t,
-                int64_t) const
+    // The body writes each scan output through its `#output_N` parameter, which `run_loop`
+    // points at the slot of the current iteration, so no copy is needed then. A body that returns
+    // one of its parameters, a literal or a value of the outer graph as a scan output (for
+    // example a `Range` exported as a `Loop` returning `prev`) does not write that slot, so copy
+    // the value into it.
+    void append(context& ctx,
+                const std::vector<argument>& iter_state,
+                const std::vector<argument>& concatenated_outputs,
+                const std::vector<int64_t>& scan_output_dirs,
+                int64_t curr_iter,
+                int64_t num_iters) const
     {
+        assert(iter_state.size() == concatenated_outputs.size());
+        for(auto i : range(iter_state.size()))
+        {
+            const auto& iter_stat = iter_state.at(i);
+            const auto& scan_out  = concatenated_outputs.at(i);
+
+            auto dir = scan_output_dirs.empty() ? 0 : scan_output_dirs[i];
+            auto idx = (1 - dir) * curr_iter + dir * (num_iters - 1 - curr_iter);
+            // The slot is standard even if the body returned a view, such as a transpose
+            shape slot_shape{iter_stat.get_shape().type(), iter_stat.get_shape().lens()};
+            auto size = slot_shape.bytes();
+            assert((idx + 1) * size <= scan_out.get_shape().bytes());
+            argument slot{slot_shape, scan_out.data() + idx * size};
+            if(iter_stat.data() == slot.data())
+                continue;
+            gpu_copy(ctx, iter_stat, slot);
+        }
     }
 
     void set_zero(context& ctx, const std::vector<argument>& concatenated_outputs, int iter) const

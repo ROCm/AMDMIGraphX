@@ -46,21 +46,14 @@ extern "C" {
 
 MIGRAPHX_GLOBAL void nms_sort_kernel(${params})
 {
-    make_tensors()(${args})([](auto boxes,
-                               auto scores,
-                               auto sorted_scores,
-                               auto sorted_boxes,
-                               auto sorted_box_indices) {
+    // xs is boxes, scores, the score threshold if it is an input, sorted_scores,
+    // sorted_boxes and sorted_box_indices
+    make_tensors()(${args})([](auto... xs) {
         nonmaxsuppression_sort<${center_point_box},
                                ${num_batches},
                                ${num_classes},
                                ${num_boxes},
-                               ${aligned_num_boxes}>(
-           boxes,
-           scores,
-           sorted_scores,
-           sorted_boxes,
-           sorted_box_indices);
+                               ${aligned_num_boxes}>(xs...);
     });
 }
 
@@ -136,7 +129,8 @@ MIGRAPHX_GLOBAL void nms_compact_kernel(${params})
 } // namespace migraphx
 )__migraphx__";
 
-// `inputs` is the precompile_op input list:  [boxes, scores, sorted_alloc].
+// `inputs` is the precompile_op input list:  [boxes, scores, sorted_alloc] or
+// [boxes, scores, thr, sorted_alloc].
 struct nms_sort_compiler : compiler<nms_sort_compiler>
 {
     std::vector<std::string> names() const { return {"gpu::nms_sort"}; }

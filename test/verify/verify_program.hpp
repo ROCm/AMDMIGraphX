@@ -40,6 +40,7 @@ struct program_info
     std::function<migraphx::parameter_map()> get_inputs;
     migraphx::compile_options compile_options;
     std::unordered_map<std::string, migraphx::shape> test_dims;
+    bool ref_with_double = false;
 };
 
 void register_program_info(const program_info& pi);
@@ -70,6 +71,7 @@ struct register_verify_program_action
         pi.get_inputs      = [x] { return x.get_inputs(); };
         pi.compile_options = x.get_compile_options();
         pi.test_dims       = x.get_test_dims();
+        pi.ref_with_double = x.ref_with_double();
         register_program_info(pi);
     }
 };
@@ -85,6 +87,8 @@ struct verify_program : auto_register_verify_program<T>
     migraphx::parameter_map get_inputs() const { return {}; };
     std::size_t get_tolerance() const { return 80; };
     std::unordered_map<std::string, migraphx::shape> get_test_dims() const { return {}; };
+    // Compute the ref program in double. The outputs keep their types.
+    bool ref_with_double() const { return false; };
 };
 
 #endif

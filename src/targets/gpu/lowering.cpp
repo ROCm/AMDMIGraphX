@@ -677,24 +677,29 @@ struct miopen_apply
                            });
 
             std::vector<instruction_ref> inputs = ins->inputs();
-            // Each input is bound to a parameter of the submodules, so an input in another layout
-            // is copied into the layout of that parameter
-            auto sm = any_cast<op::select_module>(ins->get_operator());
+            const auto shapes                   = to_shapes(inputs);
+            auto sm                             = any_cast<op::select_module>(ins->get_operator());
             for(const_module_ref sub : ins->module_inputs())
             {
                 auto names = sm.get_input_parameter_names(sub);
-                for(std::size_t i = 0; i < names.size(); i++)
-                {
-                    auto expected      = sub->get_parameter_shape(names[i]);
-                    const auto& actual = inputs[i]->get_shape();
-                    if(expected.dynamic() or actual.dynamic() or
-                       op::select_module::compatible_input_shape(actual, expected))
-                        continue;
-                    inputs[i] = mod->insert_instruction(ins,
-                                                        make_op("gpu::contiguous"),
-                                                        inputs[i],
-                                                        insert_allocation(ins, expected));
-                }
+                if(names.size() != inputs.size() or
+                   not op::select_module::accepts_inputs(sub, names, shapes))
+                    continue;
+                std::transform(inputs.begin(),
+                               inputs.end(),
+                               names.begin(),
+                               inputs.begin(),
+                               [&](auto input, const auto& name) {
+                                   auto expected      = sub->get_parameter_shape(name);
+                                   const auto& actual = input->get_shape();
+                                   if(expected.dynamic() or actual.dynamic() or
+                                      op::select_module::compatible_input_shape(actual, expected))
+                                       return input;
+                                   auto copy =
+                                       expected.standard() ? "gpu::contiguous" : "hip::copy";
+                                   return mod->insert_instruction(
+                                       ins, make_op(copy), input, insert_allocation(ins, expected));
+                               });
             }
             inputs.insert(inputs.end(), outputs.begin(), outputs.end());
             return mod->replace_instruction(ins, ins->get_operator(), inputs, ins->module_inputs());

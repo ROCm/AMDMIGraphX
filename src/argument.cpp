@@ -100,7 +100,7 @@ void argument::assign_buffer(std::function<char*()> d)
                        ss.sub_shapes().end(),
                        std::back_inserter(subs),
                        [&](auto child) { return self(child); });
-        result.sub = subs;
+        result.sub = std::make_shared<const std::vector<data_t>>(std::move(subs));
         return result;
     })(s);
 }
@@ -144,7 +144,7 @@ char* argument::data() const
     return m_data.get();
 }
 
-bool argument::empty() const { return not m_data.get and m_data.sub.empty(); }
+bool argument::empty() const { return not m_data.get and m_data.subs().empty(); }
 
 const shape& argument::get_shape() const { return this->m_shape; }
 
@@ -161,6 +161,12 @@ argument argument::convert(shape::type_t t) const
     return result;
 }
 
+const std::vector<argument::data_t>& argument::data_t::subs() const
+{
+    static const std::vector<data_t> none{};
+    return sub == nullptr ? none : *sub;
+}
+
 argument::data_t argument::data_t::share() const
 {
     data_t result;
@@ -169,18 +175,26 @@ argument::data_t argument::data_t::share() const
         auto self  = std::make_shared<data_t>(*this);
         result.get = [self]() mutable { return self->get(); };
     }
-    std::transform(sub.begin(), sub.end(), std::back_inserter(result.sub), [](const auto& d) {
-        return d.share();
-    });
+    if(sub != nullptr)
+    {
+        std::vector<data_t> subs;
+        subs.reserve(sub->size());
+        std::transform(sub->begin(), sub->end(), std::back_inserter(subs), [](const auto& d) {
+            return d.share();
+        });
+        result.sub = std::make_shared<const std::vector<data_t>>(std::move(subs));
+    }
     return result;
 }
 
 argument::data_t argument::data_t::from_args(const std::vector<argument>& args)
 {
     data_t result;
-    std::transform(args.begin(), args.end(), std::back_inserter(result.sub), [](auto&& arg) {
-        return arg.m_data;
-    });
+    std::vector<data_t> subs;
+    subs.reserve(args.size());
+    std::transform(
+        args.begin(), args.end(), std::back_inserter(subs), [](auto&& arg) { return arg.m_data; });
+    result.sub = std::make_shared<const std::vector<data_t>>(std::move(subs));
     return result;
 }
 
@@ -204,10 +218,10 @@ argument argument::share() const { return {m_shape, m_data.share()}; }
 std::vector<argument> argument::get_sub_objects() const
 {
     std::vector<argument> result;
-    assert(m_shape.sub_shapes().size() == m_data.sub.size());
+    assert(m_shape.sub_shapes().size() == m_data.subs().size());
     std::transform(m_shape.sub_shapes().begin(),
                    m_shape.sub_shapes().end(),
-                   m_data.sub.begin(),
+                   m_data.subs().begin(),
                    std::back_inserter(result),
                    [](auto&& s, auto&& d) { return argument{s, d}; });
     return result;
@@ -215,8 +229,8 @@ std::vector<argument> argument::get_sub_objects() const
 
 argument argument::get_sub_object(std::size_t index) const
 {
-    assert(m_shape.sub_shapes().size() == m_data.sub.size());
-    return {m_shape.sub_shapes().at(index), m_data.sub.at(index)};
+    assert(m_shape.sub_shapes().size() == m_data.subs().size());
+    return {m_shape.sub_shapes().at(index), m_data.subs().at(index)};
 }
 
 argument argument::element(std::size_t i) const

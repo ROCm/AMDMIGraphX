@@ -689,6 +689,65 @@ TEST_CASE(channelwise_conv_float_tuning_keeps_largest_channel_tile)
         {{"tile_h", 4}, {"tile_w", 16}, {"noutputs", 4}, {"tile_c", 32}, {"nrows", 1}}));
 }
 
+// A channels-last depthwise 7x7 convolution over 256 channels, as in yolov10n
+static migraphx::instruction_ref add_channelwise_conv_7x7(migraphx::program& p,
+                                                          const migraphx::operation& op)
+{
+    std::vector<int64_t> perm = {0, 2, 3, 1};
+    auto x_shape =
+        migraphx::shape::from_permutation(migraphx::shape::half_type, {1, 256, 20, 20}, perm);
+    auto w_shape =
+        migraphx::shape::from_permutation(migraphx::shape::half_type, {256, 1, 7, 7}, perm);
+    auto out_shape = conv_output(x_shape, w_shape, conv_attrs{{3, 3, 3, 3}});
+    auto* mm       = p.get_main_module();
+    auto x         = mm->add_parameter("x", x_shape);
+    auto w         = mm->add_parameter("w", w_shape);
+    auto alloc     = mm->add_parameter("output", out_shape);
+    return mm->add_instruction(make_precompile_op(op), x, w, alloc);
+}
+
+// The kernel unrolls the halo copy into shared memory and asserts fewer than 256 iterations
+// per lane, so no solution may need more. Every channel tile here is smaller than the 256
+// channels, so the copy moves one element per step.
+TEST_CASE(channelwise_conv_exhaustive_tuning_copies_halo)
+{
+    migraphx::program p;
+    auto op  = migraphx::make_op("gpu::channelwise_conv", conv_attrs{{3, 3, 3, 3}}.to_value());
+    auto ins = add_channelwise_conv_7x7(p, op);
+    migraphx::gpu::context ctx;
+    auto tc = migraphx::gpu::get_tuning_config(ctx, ins, op, true);
+    EXPECT(tc.has_value());
+    EXPECT(not tc->solutions.empty());
+    EXPECT(std::all_of(tc->solutions.begin(), tc->solutions.end(), [](const migraphx::value& s) {
+        auto get     = [&](const char* k) { return s.at(k).to<std::size_t>(); };
+        auto tile_c  = get("tile_c");
+        auto threads = get("tile_h") * get("tile_w") * (tile_c / get("cvec"));
+        auto halo    = ((get("tile_h") * get("nrows") - 1) + 7) *
+                       ((get("tile_w") * get("noutputs") - 1) + 7) * tile_c;
+        return (halo - 1) / threads + 1 < 256;
+    }));
+}
+
+// Every exhaustive solution is compiled and benchmarked, so the search stays in the
+// hundreds, and it keeps the default solutions so it never does worse than default tuning
+TEST_CASE(channelwise_conv_exhaustive_tuning_is_bounded)
+{
+    migraphx::program p;
+    auto op  = migraphx::make_op("gpu::channelwise_conv", conv_attrs{{3, 3, 3, 3}}.to_value());
+    auto ins = add_channelwise_conv_7x7(p, op);
+    migraphx::gpu::context ctx;
+    auto exhaustive = migraphx::gpu::get_tuning_config(ctx, ins, op, true);
+    auto defaults   = migraphx::gpu::get_tuning_config(ctx, ins, op, false);
+    EXPECT(exhaustive.has_value() and defaults.has_value());
+    EXPECT(unique_solutions(exhaustive->solutions));
+    EXPECT(exhaustive->solutions.size() < 2048);
+    EXPECT(std::all_of(
+        defaults->solutions.begin(), defaults->solutions.end(), [&](const migraphx::value& s) {
+            return std::find(exhaustive->solutions.begin(), exhaustive->solutions.end(), s) !=
+                   exhaustive->solutions.end();
+        }));
+}
+
 // Dilation and padding of 16 keep the shapes of dilation and padding of 1 but grow the
 // halo past shared memory, so the tuning key must tell them apart. Symmetric padding
 // written once or per side is the same problem and keeps the same key.

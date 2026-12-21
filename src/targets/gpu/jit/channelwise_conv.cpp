@@ -29,6 +29,7 @@
 #include <migraphx/permutation.hpp>
 #include <migraphx/ranges.hpp>
 #include <migraphx/algorithm.hpp>
+#include <algorithm>
 #include <array>
 #include <numeric>
 #include <set>
@@ -241,6 +242,37 @@ struct channelwise_conv_problem
             });
         return halo * (multiplier() > 1 ? 1 : tile_c) * inputs.front().type_size();
     }
+
+    // Elements one step of the halo copy moves. Like halo_vector_for in spatial_tiler.hpp, a
+    // whole channel vector when the halo has every input channel, contiguous and vector
+    // aligned; this returns one element whenever that is not certain, so it never undercounts
+    // the copy loop.
+    std::size_t halo_copy_vector(std::size_t tile_c, std::size_t cvec) const
+    {
+        const auto& x = inputs.front();
+        if(cvec < 2 or multiplier() > 1 or not channels_last() or tile_c != x.lens()[1])
+            return 1;
+        const auto& strides = x.strides();
+        if(strides[1] != 1 or strides.back() != x.lens()[1] or x.lens()[1] % cvec != 0)
+            return 1;
+        if(std::any_of(strides.begin(), strides.end(), [&](auto s) { return s % cvec != 0; }))
+            return 1;
+        return cvec;
+    }
+
+    // Iterations each lane runs to copy the halo into shared memory
+    std::size_t halo_copy_iterations(std::size_t tile_h,
+                                     std::size_t tile_w,
+                                     std::size_t noutputs,
+                                     std::size_t tile_c,
+                                     std::size_t nrows,
+                                     std::size_t cvec,
+                                     std::size_t block_size) const
+    {
+        auto elements = halo_bytes(tile_h, tile_w, noutputs, tile_c, nrows) /
+                        inputs.front().type_size() / halo_copy_vector(tile_c, cvec);
+        return (elements - 1) / block_size + 1;
+    }
 };
 
 // Candidate tuning solutions for a channelwise conv problem
@@ -252,8 +284,12 @@ struct channelwise_conv_solutions
     std::set<std::array<std::size_t, 6>> seen = {};
 
     static constexpr std::size_t max_block = 1024;
+    // The kernel unrolls the halo copy and allows fewer iterations per lane than this
+    // (max_stride_iterations in index.hpp)
+    static constexpr std::size_t max_copy_iterations = 256;
 
-    // Add a solution when its block fills whole waves and its halo fits in shared memory
+    // Add a solution when its block fills whole waves and its halo fits in shared memory and
+    // can be copied by the kernel
     void add(std::size_t tile_h,
              std::size_t tile_w,
              std::size_t noutputs,
@@ -271,6 +307,9 @@ struct channelwise_conv_solutions
         if(block_size < wave or block_size > max_block or (block_size % wave) != 0)
             return;
         if(problem.halo_bytes(tile_h, tile_w, noutputs, tile_c, nrows) > problem.max_lds_bytes)
+            return;
+        if(problem.halo_copy_iterations(
+               tile_h, tile_w, noutputs, tile_c, nrows, cvec, block_size) >= max_copy_iterations)
             return;
         // Clamping can collapse distinct candidates into the same solution
         if(not seen.insert({tile_h, tile_w, noutputs, tile_c, nrows, cvec}).second)
@@ -300,35 +339,34 @@ struct channelwise_conv_solutions
         return {1};
     }
 
-    // Every outputs-per-lane, row-run and channel-vector variant of a lane tile
-    void add_variants(std::size_t tile_h, std::size_t tile_w, std::size_t tile_c)
-    {
-        for(auto opt : {1, 2, 4, 8})
-        {
-            for(auto nrows : row_runs())
-            {
-                for(auto cvec : problem.channel_vectors(tile_c))
-                    add(tile_h, tile_w, opt, tile_c, nrows, cvec);
-            }
-        }
-    }
-
+    // The default solutions plus a power-of-two grid of lane tiles; every solution is compiled
+    // and benchmarked, so a finer grid over every channel tile is too slow to tune
     void add_exhaustive()
     {
-        std::vector<std::size_t> sizes;
         if(problem.channels_last())
-            sizes = {1, 2};
-        transform(range(1, 64), std::back_inserter(sizes), [](auto i) { return i * 4; });
+            add_channels_last();
+        else
+            add_channels_first();
+        std::vector<std::size_t> sizes = {1, 2, 4, 8, 16, 32, 64, 128, 256};
         // 1-D convolutions have no row dim to tile
         std::vector<std::size_t> hsizes = {1};
         if(problem.num_spatial > 1)
             hsizes = sizes;
-        for(auto tile_c : problem.channel_tiles(64))
+        auto tile_cs = problem.default_channel_tiles();
+        if(not contains(tile_cs, 1))
+            tile_cs.push_back(1);
+        for(auto tile_c : tile_cs)
         {
             for(auto tile_h : hsizes)
             {
                 for(auto tile_w : sizes)
-                    add_variants(tile_h, tile_w, tile_c);
+                {
+                    for(auto opt : {1, 2, 4, 8})
+                    {
+                        for(auto nrows : row_runs())
+                            add(tile_h, tile_w, opt, tile_c, nrows);
+                    }
+                }
             }
         }
     }

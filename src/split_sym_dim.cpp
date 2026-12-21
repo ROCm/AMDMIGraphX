@@ -2641,7 +2641,8 @@ struct block_frame
     }
 
     // Values an earlier block already produced are read as inputs instead of being absorbed.
-    void collect_body(instruction_ref ins,
+    void collect_body(const module& m,
+                      instruction_ref ins,
                       const block_dependency_graph& graph,
                       const symbolic_op_plans& plans,
                       const std::unordered_set<instruction_ref>& planned_instructions,
@@ -2654,11 +2655,17 @@ struct block_frame
         if(plan != nullptr and plan->info.force_static_parameters)
             force_static_parameters = true;
         auto ins_inputs = plans.clone_inputs_for(ins, graph.is_planned(ins));
+        // An instruction of an enclosing module, read by a submodule, stays an input of the block
         for(const auto& input : ins_inputs)
-            if(not contains(produced, input.source) and
+            if(m.has_instruction(input.source) and not contains(produced, input.source) and
                graph.assignment.is_absorbable(input.source, planned_instructions, plans))
-                collect_body(
-                    input.source, graph, plans, planned_instructions, produced, body_instructions);
+                collect_body(m,
+                             input.source,
+                             graph,
+                             plans,
+                             planned_instructions,
+                             produced,
+                             body_instructions);
         for(auto input : ins_inputs)
             add_input(std::move(input));
         // Keep projections of a cloned tuple in the body so select_module exposes flat outputs.
@@ -2667,7 +2674,7 @@ struct block_frame
             for(auto output : ins->outputs())
                 if(output->name() == "get_tuple_elem" and not graph.is_planned(output))
                     collect_body(
-                        output, graph, plans, planned_instructions, produced, body_instructions);
+                        m, output, graph, plans, planned_instructions, produced, body_instructions);
         }
     }
 
@@ -2690,6 +2697,15 @@ struct block_frame
                 MIGRAPHX_THROW("SPLIT_SYM_DIM: block output was not specialized before use");
             input.select_input = found->second;
         }
+        // Give a computed view and its clone parameters the same stable layout.
+        for(const auto& param : params)
+        {
+            auto& arg     = inputs.at(param.second).select_input;
+            const auto& s = arg->get_shape();
+            if(arg->name() != "@param" and s.type() != shape::tuple_type and not s.dynamic() and
+               not s.standard())
+                arg = replacements.target->add_instruction(make_op("contiguous"), arg);
+        }
     }
 
     static auto build(const module& m,
@@ -2706,7 +2722,7 @@ struct block_frame
         std::unordered_set<instruction_ref> body_instructions;
         for(const auto* plan : block.ops)
             result.collect_body(
-                plan->info.ins, graph, plans, planned_instructions, produced, body_instructions);
+                m, plan->info.ins, graph, plans, planned_instructions, produced, body_instructions);
 
         std::size_t next_input = 0;
         while(next_input < result.inputs.size())
@@ -2715,7 +2731,7 @@ struct block_frame
             auto source_block = graph.find_block(source);
             if(source_block == block_number and not contains(body_instructions, source))
                 result.collect_body(
-                    source, graph, plans, planned_instructions, produced, body_instructions);
+                    m, source, graph, plans, planned_instructions, produced, body_instructions);
         }
         auto module_instructions = iterator_for(m);
         std::copy_if(module_instructions.begin(),
@@ -2790,10 +2806,9 @@ struct block_frame
         for(const auto& [parameter_name, input_index] : params)
         {
             const auto& input = inputs.at(input_index);
-            auto parameter    = clone_module.add_parameter(
-                parameter_name,
-                clone_parameter_shape(
-                    input.select_input->get_shape(), subrange_symbols, frozen_symbols));
+            auto parameter_shape = clone_parameter_shape(
+                input.select_input->get_shape(), subrange_symbols, frozen_symbols);
+            auto parameter = clone_module.add_parameter(parameter_name, parameter_shape);
             values.set(input.clone_value, parameter);
         }
         for(auto input_index : literals)

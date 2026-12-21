@@ -4331,18 +4331,17 @@ TEST_CASE(reduce_unsqueeze_pointwise)
         auto relu = m1.add_instruction(migraphx::make_op("relu"), add);
         m1.add_return({relu});
     }
-    // TODO:  Enable a rewrite for this case. For now just check that we dont crash
-    migraphx::module m2 = m1;
-    // {
-    //     auto x          = m2.add_parameter("x", s1);
-    //     auto y          = m2.add_parameter("y", s2);
-    //     auto unsqueeze =
-    //         m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {3, 4}}}), x);
-    //     auto reduce_sum = m2.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {2, 3,
-    //     4}}}), unsqueeze); auto add  = m2.add_instruction(migraphx::make_op("add"), reduce_sum,
-    //     y); auto relu = m2.add_instruction(migraphx::make_op("relu"), add);
-    //     m2.add_return({relu});
-    // }
+    migraphx::module m2;
+    {
+        auto x         = m2.add_parameter("x", s1);
+        auto y         = m2.add_parameter("y", s2);
+        auto unsqueeze = m2.add_instruction(migraphx::make_op("unsqueeze", {{"axes", {3, 4}}}), x);
+        auto reduce_sum =
+            m2.add_instruction(migraphx::make_op("reduce_sum", {{"axes", {2, 3, 4}}}), unsqueeze);
+        auto add  = m2.add_instruction(migraphx::make_op("add"), reduce_sum, y);
+        auto relu = m2.add_instruction(migraphx::make_op("relu"), add);
+        m2.add_return({relu});
+    }
     run_pass(m1);
     EXPECT(m1.sort() == m2.sort());
 }

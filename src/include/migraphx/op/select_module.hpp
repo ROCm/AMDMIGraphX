@@ -114,11 +114,51 @@ struct select_module
     reshape_outputs(const std::vector<argument>& results,
                     const std::unordered_map<sym::expr, std::size_t>& values) const;
 
-    shape compute_shape(const std::vector<shape>& inputs, const std::vector<module_ref>&) const
+    // A mismatched layout can be copied, but a different type or length rules out the candidate.
+    static bool accepts_inputs(const_module_ref sub,
+                               const std::vector<std::string>& names,
+                               const std::vector<shape>& inputs)
+    {
+        return names.size() <= inputs.size() and
+               std::equal(names.begin(),
+                          names.end(),
+                          inputs.begin(),
+                          [&](const auto& name, const auto& input) {
+                              auto expected = sub->get_parameter_shape(name);
+                              if(input.type() != expected.type())
+                                  return false;
+                              if(input.type() == shape::tuple_type)
+                                  return input == expected;
+                              return input.dynamic() or shape::is_compatible_lens(input, expected);
+                          });
+    }
+
+    shape compute_shape(const std::vector<shape>& inputs,
+                        const std::vector<module_ref>& submodules) const
     {
         check_shapes{inputs, *this, true}.has_at_least(1);
         if(input_shapes.size() > inputs.size())
             MIGRAPHX_THROW("SELECT_MODULE: symbolic input shapes were not captured");
+        // Once lowered, the output buffers follow the inputs and each input is bound to a
+        // parameter of the compiled submodules, so a static input must keep that layout
+        for(const_module_ref sub : submodules)
+        {
+            auto names = get_input_parameter_names(sub);
+            // Before lowering there are no output buffers, and while the submodules are compiled
+            // they can have parameters, such as scratch, that are not inputs
+            if(inputs.size() != names.size() + num_outputs() or
+               not accepts_inputs(sub, names, inputs))
+                continue;
+            for(std::size_t i = 0; i < names.size(); i++)
+            {
+                auto expected = sub->get_parameter_shape(names[i]);
+                if(inputs[i].dynamic() or expected.dynamic())
+                    continue;
+                if(not compatible_input_shape(inputs[i], expected))
+                    MIGRAPHX_THROW("SELECT_MODULE: input " + std::to_string(i) +
+                                   " does not have the layout of parameter " + names[i]);
+            }
+        }
         return shape{output_dyn_shapes};
     }
 

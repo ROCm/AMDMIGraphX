@@ -43,7 +43,7 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
 * Fixed fp16 attention blocks that `fuse_attention` leaves unfused, such as a decode step with a kv cache built by `Concat`, giving `NaN`: q.k^T was written as fp16 before the scale and could overflow. When MLIR takes the `dot`, the convert to float that a promoted softmax starts with is now fused into it, so it writes the float result (#5583).
 * Fixed ONNX `ConvTranspose` with a nonzero `output_padding` and a nonzero end pad writing zeros, or only the bias, to the `output_padding` positions instead of their computed values (#5638).
-* Fixed the Python `migraphx.shape` constructor giving a shape with no elements when `lens` is empty, such as for a 0-d PyTorch tensor. It now gives a scalar shape with one element. An argument made with it for a 0-d input, such as the `timestep` of the sd-turbo UNet, no longer fails with "Incorrect shape".
+* Fixed the Python `migraphx.shape` constructor giving a shape with no elements when `lens` is empty, such as for a 0-d PyTorch tensor. It now gives a scalar shape with one element. An argument made with it for a 0-d input, such as the `timestep` of the sd-turbo UNet, no longer fails with "Incorrect shape" (#5743).
 
 ### Optimized
 

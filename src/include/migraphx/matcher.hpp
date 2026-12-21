@@ -1269,17 +1269,17 @@ inline bool literal_has_value(const migraphx::literal& l, T x, value_tolerance t
         auto window = eps * (atol + rtol * std::fabs(target));
         if(migraphx::float_equal(window, 0))
         {
-            // float_equal compares in the common type of val and x, so a floating x
-            // is never cast to an integral literal type, where it could wrap. A negative
-            // element never equals an unsigned x, which an unsigned common type would
-            // wrap it to.
+            // Compare in the common type of val and x, so a floating x is never cast to an
+            // integral literal type, where it could wrap. A negative element never equals an
+            // unsigned x, which an unsigned common type would wrap it to.
             b = std::all_of(v.begin(), v.end(), [&](auto val) {
                 if constexpr(std::is_unsigned<T>{} and std::is_signed<type>{})
                 {
                     if(val < 0)
                         return false;
                 }
-                return migraphx::float_equal(val, x);
+                using ct = common_type<type, T>;
+                return static_cast<ct>(val) == static_cast<ct>(x);
             });
         }
         else
@@ -1295,8 +1295,8 @@ inline bool literal_has_value(const migraphx::literal& l, T x, value_tolerance t
 }
 } // namespace detail
 
-/// Matches a literal holding `x`, using the per-type defaults so that a constant in a narrow type
-/// is held to a window that cannot reach the neighboring representable value.
+/// Matches a literal holding `x` using `value_tolerance::get_default_tols` for the literal's
+/// type. Pass `{.atol = 0, .rtol = 0}` via the overload below when an exact match is required.
 template <class T>
 inline auto has_value(T x)
 {

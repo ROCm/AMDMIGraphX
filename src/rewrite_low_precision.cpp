@@ -35,8 +35,9 @@ struct find_pow2_div
 
     auto pow2() const
     {
-        auto pow2 = match::name("pow")(match::arg(0)(match::any().bind("x")),
-                                       match::arg(1)(match::has_value(2.0f)));
+        auto pow2 = match::name("pow")(
+            match::arg(0)(match::any().bind("x")),
+            match::arg(1)(match::has_value(2.0f, {.atol = 0, .rtol = 0})));
         auto x_square =
             match::name("mul")(match::same_inputs(), match::arg(0)(match::any().bind("x")));
         return match::any_of(pow2, x_square);

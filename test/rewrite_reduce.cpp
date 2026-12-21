@@ -1372,6 +1372,26 @@ TEST_CASE(reduce_mean_variance_pow_x_minus)
     EXPECT(m1.sort() == m2.sort());
 }
 
+TEST_CASE(reduce_mean_variance_near_two_bf16_unchanged)
+{
+    migraphx::shape s{migraphx::shape::bf16_type, {1, 3, 9}};
+    migraphx::module m1;
+    {
+        auto x    = m1.add_parameter("x", s);
+        auto mean = m1.add_instruction(migraphx::make_op("reduce_mean", {{"axes", {2}}}), x);
+        auto meanb =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), mean);
+        auto sub      = m1.add_instruction(migraphx::make_op("sub"), x, meanb);
+        auto near_two = m1.add_literal(migraphx::literal{migraphx::shape::bf16_type, {2.0625f}});
+        auto pow      = migraphx::add_common_op(m1, migraphx::make_op("pow"), {sub, near_two});
+        auto variance = m1.add_instruction(migraphx::make_op("reduce_mean", {{"axes", {2}}}), pow);
+        m1.add_return({mean, variance});
+    }
+    auto m2 = m1;
+    run_pass(m1);
+    EXPECT(m1.sort() == m2.sort());
+}
+
 TEST_CASE(reduce_mean_variance_diff_inputs)
 {
     migraphx::shape s{migraphx::shape::float_type, {1, 3, 9}};

@@ -24,6 +24,7 @@ Full documentation for MIGraphX is available at
 
 ### Resolved issues
 
+* Fixed wrong results from `quantize_bf16` and `quantize_fp16` where `simplify_algebra`'s positive and negative unit-op (`mul`/`div`) simplification matched constants near ±1 within the default tolerance window and dropped or negated scaling operations; unit-op matching now requires exact ±1 and 0 constants (#5735).
 * Fixed wrong GPU results from QDQ models where a quantize/dequantize pair feeds an operator that is not quantized, such as `LRN`, `ReduceMean`, or an `Add` followed by `Relu`: `simplify_qdq` removed the pair, so that operator computed on values that were neither rounded nor clamped to the quantized range. CaffeNet, AlexNet, GoogLeNet and Inception-v1 from the ONNX model zoo failed on the GPU. `simplify_qdq` now removes a pair only when a quantize with the same scale and zero point applies the same rounding and clamping again (AIMIGRAPHX-1395).
 * Fixed GPU compilation failures when a `concat` takes the same `pointwise` input more than once: `fuse_concat` now reuses the cloned pointwise submodule instead of creating duplicate modules with the same name, and the GPU `fused_concat` JIT compiler emits each pointwise helper once and delimits generated parameter names to avoid index collisions (#5712).
 * Fixed a parse failure in `HardSigmoid` and `HardSwish` when an input has a dynamic shape (#5701).

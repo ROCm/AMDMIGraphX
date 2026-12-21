@@ -81,4 +81,76 @@ TEST_CASE(select_module_lowering_copies_input_to_parameter_layout)
     EXPECT(m1 == m2);
 }
 
+TEST_CASE(select_module_lowering_nonstandard_destination)
+{
+    migraphx::shape standard{migraphx::shape::float_type, {2, 3}};
+    migraphx::shape transposed{migraphx::shape::float_type, {2, 3}, {1, 2}};
+    migraphx::program p;
+    auto* sub = p.create_module("sub");
+    auto data = sub->add_parameter("data", transposed);
+    sub->add_return({sub->add_instruction(migraphx::make_op("neg"), data)});
+    auto op = migraphx::make_op(
+        "select_module",
+        {{"output_dyn_shapes",
+          migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{standard}})}});
+
+    migraphx::module m;
+    auto x      = m.add_parameter("x", standard);
+    auto select = m.add_instruction(op, {x}, {sub});
+    m.add_return({m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select)});
+    run_lowering(m);
+
+    migraphx::module expected;
+    auto input  = expected.add_parameter("x", standard);
+    auto output = expected.add_instruction(
+        migraphx::make_op("allocate", {{"shape", migraphx::to_value(standard)}}));
+    auto buffer = expected.add_instruction(
+        migraphx::make_op("allocate", {{"shape", migraphx::to_value(transposed)}}));
+    auto copy     = expected.add_instruction(migraphx::make_op("hip::copy"), input, buffer);
+    auto selected = expected.add_instruction(op, {copy, output}, {sub});
+    expected.add_return(
+        {expected.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), selected)});
+    EXPECT(m == expected);
+}
+
+TEST_CASE(select_module_lowering_checks_all_inputs_before_copying)
+{
+    migraphx::program p;
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    auto* first = p.create_module("first");
+    first->add_parameter("a", {migraphx::shape::float_type, {2, 3}, {1, 2}});
+    auto small = first->add_parameter("b", {migraphx::shape::float_type, {1, 3}});
+    first->add_return({first->add_instruction(migraphx::make_op("neg"), small)});
+    auto* second = p.create_module("second");
+    auto a       = second->add_parameter("a", s);
+    auto b       = second->add_parameter("b", s);
+    second->add_return({second->add_instruction(migraphx::make_op("add"), a, b)});
+    auto* scratch = p.create_module("scratch");
+    auto temp     = scratch->add_parameter("a", s);
+    scratch->add_parameter("b", s);
+    scratch->add_parameter("scratch", {migraphx::shape::int8_type, {64}});
+    scratch->add_return({scratch->add_instruction(migraphx::make_op("neg"), temp)});
+    auto op =
+        migraphx::make_op("select_module",
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{s}})}});
+
+    migraphx::module m;
+    auto x      = m.add_parameter("x", s);
+    auto y      = m.add_parameter("y", s);
+    auto select = m.add_instruction(op, {x, y}, {first, scratch, second});
+    m.add_return({m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select)});
+    run_lowering(m);
+
+    migraphx::module expected;
+    auto ex = expected.add_parameter("x", s);
+    auto ey = expected.add_parameter("y", s);
+    auto output =
+        expected.add_instruction(migraphx::make_op("allocate", {{"shape", migraphx::to_value(s)}}));
+    auto selected = expected.add_instruction(op, {ex, ey, output}, {first, scratch, second});
+    expected.add_return(
+        {expected.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), selected)});
+    EXPECT(m == expected);
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

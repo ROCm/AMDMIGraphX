@@ -105,6 +105,43 @@ TEST_CASE(select_module_output_parameter_reshapes_larger_buffer)
     EXPECT(results.front().to_vector<float>() == std::vector<float>{-1, -2, -3, -4});
 }
 
+TEST_CASE(select_module_skips_incompatible_static_candidate)
+{
+    migraphx::program p;
+    migraphx::shape small{migraphx::shape::float_type, {1, 4}};
+    migraphx::shape large{migraphx::shape::float_type, {2, 4}};
+    auto* first = p.create_module("first");
+    auto a      = first->add_parameter("data", small);
+    auto a_out  = first->add_parameter("first:#output_0", small);
+    first->add_return({first->add_instruction(copy_into_op{}, a, a_out)});
+    auto* second = p.create_module("second");
+    auto b       = second->add_parameter("data", large);
+    auto b_out   = second->add_parameter("second:#output_0", large);
+    auto neg     = second->add_instruction(migraphx::make_op("neg"), b);
+    second->add_return({second->add_instruction(copy_into_op{}, neg, b_out)});
+
+    auto* mm    = p.get_main_module();
+    auto data   = mm->add_parameter("data", large);
+    auto output = mm->add_parameter("output", large);
+    auto select = mm->add_instruction(
+        migraphx::make_op(
+            "select_module",
+            {{"output_dyn_shapes",
+              migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{large}})}}),
+        {data, output},
+        {first, second});
+    mm->add_return(
+        {mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select)});
+
+    finalize_program(p);
+    std::vector<float> input{1, 2, 3, 4, 5, 6, 7, 8};
+    std::vector<float> buffer(large.elements());
+    auto result = p.eval({{"data", migraphx::argument{large, input.data()}},
+                          {"output", migraphx::argument{large, buffer.data()}}})
+                      .front();
+    EXPECT(result.to_vector<float>() == std::vector<float>{-1, -2, -3, -4, -5, -6, -7, -8});
+}
+
 // Once lowered, each input is bound to a parameter of the compiled submodules, so a static input
 // whose layout differs from the parameter is rejected rather than read in the wrong order
 TEST_CASE(select_module_lowered_input_layout_mismatch_error)

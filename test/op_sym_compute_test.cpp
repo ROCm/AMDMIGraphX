@@ -159,6 +159,50 @@ TEST_CASE(op_sym_convert_from_bool)
                                 {value}) == value);
 }
 
+TEST_CASE(op_sym_convert_float_whole_numbers)
+{
+    const auto s = var("S", {1, 16});
+    // To float and back, through a whole-number literal as a float min would leave it
+    EXPECT(symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::float_type}}),
+                            shape{shape::float_type, {1}},
+                            {shape{shape::int32_type, {1}}},
+                            {symbolic_tensor_value{s}}) == symbolic_tensor_value{s});
+    EXPECT(symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::int32_type}}),
+                            shape{shape::int32_type, {1}},
+                            {shape{shape::float_type, {1}}},
+                            {symbolic_tensor_value{migraphx::sym::min(lit(5.0), s)}}) ==
+           symbolic_tensor_value{migraphx::sym::min(lit(5), s)});
+    // A fraction would be truncated at run time
+    EXPECT(not symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::int64_type}}),
+                                shape{shape::int64_type, {1}},
+                                {shape{shape::float_type, {1}}},
+                                {symbolic_tensor_value{lit(0.5)}})
+                   .has_value());
+}
+
+TEST_CASE(op_sym_convert_float_inexact_literals)
+{
+    const auto s = var("S", {1, 16});
+    auto to_type = [&](shape::type_t from, shape::type_t to, const migraphx::sym::expr& e) {
+        return symbolic_compute(migraphx::make_op("convert", {{"target_type", to}}),
+                                shape{to, {1}},
+                                {shape{from, {1}}},
+                                {symbolic_tensor_value{e}});
+    };
+    // A whole number that no integer holds, or no number at all
+    EXPECT(not to_type(shape::double_type, shape::int64_type, lit(1e30)).has_value());
+    EXPECT(not to_type(shape::double_type,
+                       shape::int64_type,
+                       lit(std::numeric_limits<double>::infinity()))
+                   .has_value());
+    // 0.1 is not 0.1f, so only whole literals are kept in float
+    EXPECT(not to_type(shape::double_type, shape::float_type, migraphx::sym::min(lit(0.1), s))
+                   .has_value());
+    EXPECT(to_type(shape::double_type, shape::float_type, migraphx::sym::min(lit(5.0), s)) ==
+           symbolic_tensor_value{migraphx::sym::min(lit(5), s)});
+    EXPECT(to_type(shape::int64_type, shape::double_type, s) == symbolic_tensor_value{s});
+}
+
 TEST_CASE(op_sym_gather)
 {
     const auto s = var("S", {1, 16});
@@ -168,6 +212,28 @@ TEST_CASE(op_sym_gather)
         {shape{shape::int64_type, {3}}, shape{shape::int64_type, {2}}},
         {symbolic_tensor_value{lit(10), s, lit(30)}, symbolic_tensor_value{lit(-2), lit(0)}});
     EXPECT(result == symbolic_tensor_value{s, lit(10)});
+}
+
+TEST_CASE(op_sym_gather_repeated_value_unknown_indices)
+{
+    const auto s = var("S", {1, 16});
+    EXPECT(symbolic_compute(migraphx::make_op("gather", {{"axis", 0}}),
+                            shape{shape::int64_type, {2}},
+                            {shape{shape::int64_type, {3}}, shape{shape::int64_type, {2}}},
+                            {symbolic_tensor_value{s, s, s}, std::nullopt}) ==
+           symbolic_tensor_value{s, s});
+    EXPECT(not symbolic_compute(migraphx::make_op("gather", {{"axis", 0}}),
+                                shape{shape::int64_type, {2}},
+                                {shape{shape::int64_type, {3}}, shape{shape::int64_type, {2}}},
+                                {symbolic_tensor_value{s, s, lit(2)}, std::nullopt})
+                   .has_value());
+    // An index known to be out of range is still rejected
+    EXPECT(not symbolic_compute(
+                   migraphx::make_op("gather", {{"axis", 0}}),
+                   shape{shape::int64_type, {2}},
+                   {shape{shape::int64_type, {3}}, shape{shape::int64_type, {2}}},
+                   {symbolic_tensor_value{s, s, s}, symbolic_tensor_value{lit(0), lit(7)}})
+                   .has_value());
 }
 
 TEST_CASE(op_sym_gather_rejects_wrong_output_size)
@@ -276,15 +342,20 @@ TEST_CASE(op_sym_slice_rejects_wrong_output_size)
                    .has_value());
 }
 
-TEST_CASE(op_sym_slice_rejects_non_vector_data)
+TEST_CASE(op_sym_slice_multidimensional)
 {
     const auto s = var("S", {1, 16});
-    EXPECT(not symbolic_compute(
-                   migraphx::make_op("slice", {{"axes", {0}}, {"starts", {0}}, {"ends", {1}}}),
-                   shape{shape::int64_type, {2}},
-                   {shape{shape::int64_type, {2, 2}}},
-                   {symbolic_tensor_value{lit(1), s, lit(3), lit(4)}})
-                   .has_value());
+    const shape matrix{shape::int64_type, {2, 2}};
+    const symbolic_tensor_value values{lit(1), s, lit(3), lit(4)};
+    const auto full =
+        migraphx::make_op("slice", {{"axes", {0, 1}}, {"starts", {0, 0}}, {"ends", {2, 2}}});
+    EXPECT(symbolic_compute(full, matrix, {matrix}, {values}) == values);
+
+    const auto row = migraphx::make_op("slice", {{"axes", {0}}, {"starts", {0}}, {"ends", {1}}});
+    EXPECT(not symbolic_compute(row, row.compute_shape({matrix}), {matrix}, {values}).has_value());
+    EXPECT(not symbolic_compute(row, matrix, {matrix}, {values}).has_value());
+    EXPECT(
+        not symbolic_compute(row, shape{shape::int64_type, {2}}, {matrix}, {values}).has_value());
 }
 
 TEST_CASE(op_sym_add)
@@ -334,6 +405,32 @@ TEST_CASE(op_sym_sub_int32)
                             inputs,
                             {symbolic_tensor_value{lit(10)}, symbolic_tensor_value{s}}) ==
            symbolic_tensor_value{lit(10) - s});
+}
+
+TEST_CASE(op_sym_min_max_float)
+{
+    const auto s = var("S", {1, 16});
+    const shape output{shape::float_type, {1}};
+    const std::vector<shape> inputs = {shape{shape::float_type, {1}},
+                                       shape{shape::float_type, {1}}};
+    const symbolic_inputs values    = {symbolic_tensor_value{lit(5.0)}, symbolic_tensor_value{s}};
+    EXPECT(symbolic_compute(migraphx::make_op("min"), output, inputs, values) ==
+           symbolic_tensor_value{migraphx::sym::min(lit(5.0), s)});
+    EXPECT(symbolic_compute(migraphx::make_op("max"), output, inputs, values) ==
+           symbolic_tensor_value{migraphx::sym::max(lit(5.0), s)});
+}
+
+TEST_CASE(op_sym_add_mul_float)
+{
+    const auto s = var("S", {1, 16});
+    const shape output{shape::float_type, {1}};
+    const std::vector<shape> inputs = {shape{shape::float_type, {1}},
+                                       shape{shape::float_type, {1}}};
+    const symbolic_inputs values    = {symbolic_tensor_value{s}, symbolic_tensor_value{lit(2.0)}};
+    EXPECT(symbolic_compute(migraphx::make_op("add"), output, inputs, values) ==
+           symbolic_tensor_value{s + lit(2.0)});
+    EXPECT(symbolic_compute(migraphx::make_op("mul"), output, inputs, values) ==
+           symbolic_tensor_value{s * lit(2.0)});
 }
 
 TEST_CASE(op_sym_mul)
@@ -478,13 +575,8 @@ TEST_CASE(op_sym_compute_unsupported)
 
 TEST_CASE(op_sym_convert_rejects_unsupported_cases)
 {
-    EXPECT(not symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::int64_type}}),
-                                shape{shape::int64_type, {1}},
-                                {shape{shape::float_type, {1}}},
-                                {symbolic_tensor_value{lit(1.0)}})
-                   .has_value());
-    EXPECT(not symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::float_type}}),
-                                shape{shape::float_type, {1}},
+    EXPECT(not symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::half_type}}),
+                                shape{shape::half_type, {1}},
                                 {shape{shape::int64_type, {1}}},
                                 {symbolic_tensor_value{lit(1)}})
                    .has_value());

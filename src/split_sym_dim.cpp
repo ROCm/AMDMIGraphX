@@ -2727,6 +2727,15 @@ struct block_frame
                 MIGRAPHX_THROW("SPLIT_SYM_DIM: block output was not specialized before use");
             input.select_input = found->second;
         }
+        // Give a computed view and its clone parameters the same stable layout.
+        for(const auto& param : params)
+        {
+            auto& arg     = inputs.at(param.second).select_input;
+            const auto& s = arg->get_shape();
+            if(arg->name() != "@param" and s.type() != shape::tuple_type and not s.dynamic() and
+               not s.standard())
+                arg = replacements.target->add_instruction(make_op("contiguous"), arg);
+        }
     }
 
     static auto build(const module& m,
@@ -2826,16 +2835,8 @@ struct block_frame
         for(const auto& [parameter_name, input_index] : params)
         {
             const auto& input = inputs.at(input_index);
-            // A static view that another instruction computes gets the standard layout: passes
-            // after this one can still change the layout of that instruction, and lowering
-            // copies it into this layout. A module parameter, or an input whose strides depend
-            // on the symbols, keeps its strides.
-            const auto& input_shape = input.select_input->get_shape();
-            auto parameter_shape =
-                clone_parameter_shape(input_shape, subrange_symbols, frozen_symbols);
-            if(input.select_input->name() != "@param" and not input_shape.dynamic() and
-               not input_shape.standard())
-                parameter_shape = shape{parameter_shape.type(), parameter_shape.lens()};
+            auto parameter_shape = clone_parameter_shape(
+                input.select_input->get_shape(), subrange_symbols, frozen_symbols);
             auto parameter = clone_module.add_parameter(parameter_name, parameter_shape);
             values.set(input.clone_value, parameter);
         }

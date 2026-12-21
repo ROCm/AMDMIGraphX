@@ -363,8 +363,12 @@ def setupstaticdriver = {
 //
 // A waiting build holds no executor: every GATE_POLL_MINUTES it checks GitHub on any node for a
 // few seconds. It stops as NOT_BUILT when the PR is closed or gets a newer commit (Jenkins
-// builds that commit separately), and gives up after GATE_MAX_WAIT_HOURS. Fork and Dependabot
-// PRs show the gate's state in the "Jenkins - CI gate" commit status.
+// builds that commit separately), and gives up GATE_MAX_WAIT_HOURS after the build started. Fork
+// and Dependabot PRs show the gate's state in the "Jenkins - CI gate" commit status.
+//
+// If GitHub can't be reached GATE_API_ERRORS_BEFORE_FALLBACK times in a row, a PR from a branch
+// of this repository (not Dependabot) runs anyway, since it needs no approval; fork and
+// Dependabot PRs keep waiting.
 //
 // "Restart from Stage" skips the gate; see ciAllowed().
 GITHUB_REPO = 'ROCm/AMDMIGraphX'
@@ -372,6 +376,7 @@ GATE_NODE_LABEL = '(rocmtest || migraphx)'
 GATE_STATUS_CONTEXT = 'Jenkins - CI gate'
 GATE_POLL_MINUTES = 10
 GATE_MAX_WAIT_HOURS = 168
+GATE_API_ERRORS_BEFORE_FALLBACK = 3
 TRUSTED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR']
 DEPENDABOT_LOGIN = 'dependabot[bot]'
 
@@ -459,13 +464,38 @@ def gateDecision(String sha) {
 
 // Whether the stages after the CI gate may run. "Restart from Stage" skips the gate, so CI_RUN
 // is unset then: allow that only for branch builds and PRs from branches of this repository,
-// so a restart can never run unapproved fork code. Rebuild a fork PR instead; the gate lets it
-// through at once if its commit is approved.
+// so a restart can never run unapproved fork code. A fork PR restart ends as NOT_BUILT; rebuild
+// the PR instead, and the gate lets it through at once if its commit is approved.
 def ciAllowed() {
     if (env.CI_RUN != null) {
         return env.CI_RUN == 'true'
     }
-    return !env.CHANGE_FORK
+    if (env.CHANGE_FORK) {
+        echo 'CI gate: "Restart from Stage" skips the gate, so it is not allowed for fork PRs. Rebuild the PR instead.'
+        currentBuild.result = 'NOT_BUILT'
+        env.CI_RUN = 'false'
+        return false
+    }
+    return true
+}
+
+// Posts the gate's commit status, trying 3 times. Returns whether it was posted. A failure must
+// neither fail nor hold the build: a waiting build posts again on its next check.
+def postGateStatus(String sha, String state, String description) {
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        try {
+            setCommitStatus(sha, state, GATE_STATUS_CONTEXT, description, true)
+            return true
+        } catch (InterruptedException ex) {
+            throw ex   // aborted
+        } catch (Exception ex) {
+            echo "CI gate: could not post the commit status (attempt ${attempt} of 3): ${ex.message}"
+            if (attempt < 3) {
+                sleep(time: 10, unit: 'SECONDS')
+            }
+        }
+    }
+    return false
 }
 
 // Waits until this build may run; returns the final decision.
@@ -476,7 +506,9 @@ def ciGate() {
 
     def sha = null
     def posted = null
-    int waitedMinutes = 0
+    int apiErrors = 0
+    // Wall-clock deadline, so time spent waiting for a node or retrying GitHub counts too.
+    long deadline = currentBuild.startTimeInMillis + GATE_MAX_WAIT_HOURS * 3600L * 1000L
     while (true) {
         def decision = null
         node(GATE_NODE_LABEL) {
@@ -489,32 +521,36 @@ def ciGate() {
                     return
                 }
                 decision = gateDecision(sha)
-                if (decision.notify && decision.reason != posted) {
-                    try {
-                        setCommitStatus(sha, decision.action == 'run' ? 'success' : 'pending', GATE_STATUS_CONTEXT, decision.reason, true)
-                        posted = decision.reason
-                    } catch (InterruptedException ex) {
-                        throw ex   // aborted
-                    } catch (Exception ex) {
-                        echo "CI gate: could not post the commit status, retrying on the next check: ${ex.message}"
-                    }
+                apiErrors = 0
+                if (decision.notify && decision.reason != posted &&
+                        postGateStatus(sha, decision.action == 'run' ? 'success' : 'pending', decision.reason)) {
+                    posted = decision.reason
                 }
             } catch (InterruptedException ex) {
                 throw ex   // aborted
             } catch (Exception ex) {
-                // A GitHub API error must neither fail nor start the build: check again soon.
-                echo "CI gate: could not check the PR: ${ex.message}"
-                decision = [action: 'retry', notify: false, reason: 'GitHub API error']
+                // A GitHub API error must not fail the build, nor start a build that needs approval:
+                // check again soon. A PR from a branch of this repository needs no approval, so it
+                // runs after GATE_API_ERRORS_BEFORE_FALLBACK errors in a row (e.g. an expired token).
+                apiErrors++
+                echo "CI gate: could not check the PR (${apiErrors} error(s) in a row): ${ex.message}"
+                if (apiErrors >= GATE_API_ERRORS_BEFORE_FALLBACK && !env.CHANGE_FORK && env.CHANGE_AUTHOR != DEPENDABOT_LOGIN) {
+                    decision = [action: 'run', notify: false, reason: 'GitHub API unavailable; a PR from a branch of this repository needs no approval']
+                } else {
+                    decision = [action: 'retry', notify: false, reason: 'GitHub API error']
+                }
             }
         }
         if (decision.action == 'run' || decision.action == 'stop') {
             return decision
         }
-        if (waitedMinutes >= GATE_MAX_WAIT_HOURS * 60) {
+        if (System.currentTimeMillis() >= deadline) {
             def reason = "Gave up after waiting ${GATE_MAX_WAIT_HOURS}h: push a commit or rebuild"
             if (sha && posted) {
                 node(GATE_NODE_LABEL) {
-                    setCommitStatus(sha, 'error', GATE_STATUS_CONTEXT, reason)
+                    if (!postGateStatus(sha, 'error', reason)) {
+                        echo 'CI gate: the gate status still shows the last state'
+                    }
                 }
             }
             return [action: 'stop', reason: reason]
@@ -522,7 +558,6 @@ def ciGate() {
         def minutes = decision.action == 'retry' ? 1 : GATE_POLL_MINUTES
         echo "CI gate: ${decision.reason}. Checking again in ${minutes} minute(s)."
         sleep(time: minutes, unit: 'MINUTES')
-        waitedMinutes += minutes
     }
 }
 

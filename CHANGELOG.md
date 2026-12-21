@@ -8,11 +8,13 @@ Full documentation for MIGraphX is available at
 ### Added
 
 * Added ONNX parser support for the `FLOAT8E4M3FN` and `FLOAT8E5M2` tensor element types.
+* Added MXFP4 scaled GEMMs (`quant_dot` with block scales) on gfx1250. Its scaled WMMA reads FP4 packed along K, so an FP4 operand packed along another axis, such as a weight stored `[K, N]`, is repacked along K, at compile time for constant weights.
 * Added `instruction::sym_eval_bounds`, which gives the range of the values of an instruction even when they depend on values only known at run time, such as the count of a comparison mask. Added symbolic compute for `min` and `max` (#5667).
 * Added a `read_only_binary_cache` backend option that names a binary cache, such as one shipped with an application, that is searched after the writable binary cache and never modified.
 
 ### Changed
 
+* Changed symbolic evaluation to preserve values through full multidimensional slices and reversals of length-one axes.
 * Changed ONNX `Range` parsing to give the output a bounded symbolic dimension when the range of a run-time limit (such as a count of selected elements) can be inferred, and to set `dynamic_range`'s `max_output` to that bound, instead of an unbounded length (#5667).
 * Changed symbolic evaluation of `convert` to also cover `float` and `double` for whole-number values, and extended it to `float` and `double` results of the binary operators (`add`, `sub`, `mul`, `div`, `min`, `max`), so a size computed as `int(min(limit, float(n)))`, as tf2onnx exports a TensorFlow `minimum`, keeps a symbolic value (#5515).
 
@@ -22,24 +24,33 @@ Full documentation for MIGraphX is available at
 
 ### Resolved issues
 
+* Fixed wrong GPU results from QDQ models where a quantize/dequantize pair feeds an operator that is not quantized, such as `LRN`, `ReduceMean`, or an `Add` followed by `Relu`: `simplify_qdq` removed the pair, so that operator computed on values that were neither rounded nor clamped to the quantized range. CaffeNet, AlexNet, GoogLeNet and Inception-v1 from the ONNX model zoo failed on the GPU. `simplify_qdq` now removes a pair only when a quantize with the same scale and zero point applies the same rounding and clamping again (AIMIGRAPHX-1395).
 * Fixed GPU compilation failures when a `concat` takes the same `pointwise` input more than once: `fuse_concat` now reuses the cloned pointwise submodule instead of creating duplicate modules with the same name, and the GPU `fused_concat` JIT compiler emits each pointwise helper once and delimits generated parameter names to avoid index collisions (#5712).
 * Fixed `dynamic_range` on the GPU reading its inputs from GPU memory on the host without a copy or a stream sync, which gave a wrong length or faulted: a bounded `dynamic_range` now runs on the host into an output allocated for its bound (#5522).
+* Fixed incorrect output (for example, rows that are all 0) from layer norm, group norm and instance norm in models compiled with `quantize_fp16` (`--fp16`). The variance `mean(x*x) - mean(x)^2` is now calculated in float for low precision types. In the eager compile mode, rows with values more than 256 in magnitude can still be 0 (#5714).
 * Fixed a parse failure in `HardSigmoid` and `HardSwish` when an input has a dynamic shape (#5701).
 * Fixed wrong results from a quantized `concat` that is requantized, the ONNX `QLinearConcat` pattern: `simplify_qdq` removed the quantize/dequantize pair on each branch, so the branches lost their rounding. It now folds the branch scales into the output scale, as it does for `add`, and keeps each branch's rounding (#5400)
+* Fixed wrong GPU results from a quantized `add` with a multiply by 1 (or a divide by 1, or an add or subtract of 0) between a `dequantizelinear` and the `add`, as in the residual blocks of yolov3: `simplify_qdq` did not recognize the quantized `add`, so it removed the quantize/dequantize pair on each input and the inputs lost their rounding and int8 saturation. It now removes these unit operations first (AIMIGRAPHX-1390).
 * Fixed a GPU performance regression on gfx9 (yolov10n fp16 36-66% slower on MI300X and MI350X) where depthwise convolutions in a channels-last model ran on rocMLIR, which is several times slower for them than in channels-first. The MIGraphX channelwise convolution kernel, which supports channels-last and until now was only used on gfx11 and gfx12, now also runs depthwise convolutions on gfx9 (ROCM-35296).
+* Fixed wrong results on gfx950 from an MXFP4 GEMM whose scales are shared by 16 values instead of 32, such as a `DequantizeLinear` with `block_size` 16: `simplify_qdq` made a scaled `quant_dot` from it, and rocMLIR, which reads one scale per 32 values, dropped every other scale. `simplify_qdq` now makes a scaled `quant_dot` only when the scales repeat in blocks of a size the target supports (32 on gfx950), and otherwise keeps the dequantized GEMM.
+* Fixed `contiguous` on `fp4x2` tensors, which threw "fp4x2_type cannot be visited" when evaluated on the CPU, such as a transposed FP4 constant folded at compile time.
 * Fixed wrong results from quantized average pooling, such as `QLinearGlobalAveragePool` or a QDQ `GlobalAveragePool`, after a uint8 quantize: `simplify_qdq` removed the quantize/dequantize pair in front of the pooling, so the pooling averaged values that were neither rounded nor clamped to the quantized range. When the zero point is 0 that clamp acts as a ReLU, so SqueezeNet INT8 gave too-low results on the GPU. `simplify_qdq` now folds the output scale into the pooling input, as it does for `add`, and keeps the rounding and clamping (AIMIGRAPHX-884).
 * Fixed the ONNX parser decoding `FLOAT8E4M3FNUZ` tensors stored in `int32_data` as numeric values instead of as 8-bit patterns.
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
 * Fixed a GPU `Loop` with more than 10 body outputs aborting with `stoi` while reading the output index from the padded parameter name (`#output_:00010`) (#5536).
+* Fixed `migraphx-driver run` and `perf` aborting with "Tuple cannot be visited" on a program with a tuple output parameter, such as a GPU `NonZero` (#5533).
 * Fixed ref `convert` to bool narrowing the value like `int8` instead of testing for nonzero (so `0.5` became false and `256` became 127), which also affected casts to bool folded as constants on every target (#5530).
 * Fixed parsing ONNX `Tile` of an input with symbolic dimensions, which failed with "lens() called on a dynamic shape" even with constant repeats (#5574).
 * Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
 * Fixed fp16 attention blocks that `fuse_attention` leaves unfused, such as a decode step with a kv cache built by `Concat`, giving `NaN`: q.k^T was written as fp16 before the scale and could overflow. When MLIR takes the `dot`, the convert to float that a promoted softmax starts with is now fused into it, so it writes the float result (#5583).
+* Fixed ONNX `ConvTranspose` with a nonzero `output_padding` and a nonzero end pad writing zeros, or only the bias, to the `output_padding` positions instead of their computed values (#5638).
 
 ### Optimized
 
 * Improved convolution performance on large inputs by having the default `channels_auto` value of the `convolution_layout` backend option weigh each layout and contiguous copy by the bytes it moves instead of counting copies, so full-resolution activation copies no longer make it pick `channels_last` over a faster `channels_first`. This applies on gfx11 and gfx12; other GPUs keep counting copies (#5503).
 * Changed GPU tuning to time candidates as HIP graphs when every candidate for a problem launches only kernels. This removes host launch gaps from the measurements of kernels that run for a few microseconds, so tuning picks faster solutions (#5485).
+* Improved the speed of loading and saving compiled programs with `migraphx::load` and `migraphx::save`. Loading no longer deep-copies msgpack values, the module tree and operator fields, and saving no longer copies the map of instruction names for every instruction. GPU code objects are now saved in the MXR as one binary instead of an array with one value per byte. MXR files saved by earlier versions still load, and earlier versions can load the new files. On a program with 7,920 code objects, loading drops from 6.5 s to 1.6 s and saving from 83 s to 2.5 s (#5732).
+* Improved the run time of programs that read tuple outputs many times, such as the `select_module` outputs of a program compiled with a symbolic batch dimension (`--enable-symbolic`). Copying a tuple argument now shares its elements instead of copying each one.
 
 ## MIGraphX 2.20 for ROCm 10.3.0
 

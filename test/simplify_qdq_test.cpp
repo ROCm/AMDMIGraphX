@@ -4441,29 +4441,30 @@ static void quantized_fp16_scale_overflow()
         auto z2  = m2.add_literal(std::uint8_t{255});
         auto z3  = m2.add_literal(std::uint8_t{20});
         auto one = m2.add_literal(1.0f);
+        auto d1  = add_quantize_op(m2, "dequantizelinear", x1, s1);
+        auto d2  = add_quantize_op(m2, "dequantizelinear", x2, s2, z2);
         auto cvt = migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}});
         auto div = migraphx::make_op("div");
-        auto a1  = m2.add_instruction(cvt, s1);
-        auto b1  = m2.add_instruction(cvt, s3);
-        auto r1  = m2.add_instruction(div, a1, b1);
-        auto d1  = add_quantize_op(m2, "dequantizelinear", x1, r1);
-        auto z2b = broadcast_shift(m2, z2, sh.lens());
-        auto a2  = m2.add_instruction(cvt, s2);
-        auto b2  = m2.add_instruction(cvt, s3);
-        auto r2  = m2.add_instruction(div, a2, b2);
-        auto d2  = add_quantize_op(m2, "dequantizelinear", x2, r2, z2b);
+        auto v1  = m2.add_instruction(cvt, d1);
+        auto o1  = m2.add_instruction(cvt, s3);
+        auto o1b = broadcast_shift(m2, o1, sh.lens());
+        auto b1  = m2.add_instruction(div, v1, o1b);
+        auto v2  = m2.add_instruction(cvt, d2);
+        auto o2  = m2.add_instruction(cvt, s3);
+        auto o2b = broadcast_shift(m2, o2, sh.lens());
+        auto b2  = m2.add_instruction(div, v2, o2b);
         if constexpr(Concat)
         {
             auto z3b  = broadcast_shift(m2, z3, {2, 4});
             auto unit = broadcast_shift(m2, one, {2, 4});
-            auto q1   = add_quantize_slice(m2, d1, unit, z3b, 0, 1);
-            auto q2   = add_quantize_slice(m2, d2, unit, z3b, 1, 2);
+            auto q1   = add_quantize_slice(m2, b1, unit, z3b, 0, 1);
+            auto q2   = add_quantize_slice(m2, b2, unit, z3b, 1, 2);
             m2.add_return({m2.add_instruction(op, q1, q2)});
         }
         else
         {
             auto z3b = broadcast_shift(m2, z3, sh.lens());
-            auto sum = m2.add_instruction(op, d1, d2);
+            auto sum = m2.add_instruction(op, b1, b2);
             m2.add_return({add_quantize_op(m2, "quantizelinear", sum, one, z3b)});
         }
     }
@@ -4471,6 +4472,58 @@ static void quantized_fp16_scale_overflow()
 }
 TEST_CASE_REGISTER(quantized_fp16_scale_overflow<false>);
 TEST_CASE_REGISTER(quantized_fp16_scale_overflow<true>);
+
+TEST_CASE(quantized_fp16_broadcast_scale_safe)
+{
+    migraphx::shape sh{migraphx::shape::uint8_type, {4096, 4096}};
+    migraphx::shape s_bcast{migraphx::shape::half_type, {4096, 4096}, {0, 0}};
+    auto s_float = migraphx::literal{migraphx::shape{migraphx::shape::float_type, {1}}, {1.0f}};
+    migraphx::module m1;
+    {
+        auto x1 = m1.add_parameter("x1", sh);
+        auto x2 = m1.add_parameter("x2", sh);
+        auto s1 = m1.add_literal(s_bcast);
+        auto s2 = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::half_type}}),
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sh.lens()}}),
+                               m1.add_literal(s_float)));
+        auto s3  = m1.add_literal(migraphx::half{1.0f / 8});
+        auto z1  = m1.add_literal(std::uint8_t{0});
+        auto z2  = m1.add_literal(std::uint8_t{0});
+        auto z3  = m1.add_literal(std::uint8_t{20});
+        auto d1  = add_quantize_op(m1, "dequantizelinear", x1, s1, z1);
+        auto d2  = add_quantize_op(m1, "dequantizelinear", x2, s2, z2);
+        auto sum = m1.add_instruction(migraphx::make_op("add"), d1, d2);
+        m1.add_return({add_quantize_op(m1, "quantizelinear", sum, s3, z3)});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x1  = m2.add_parameter("x1", sh);
+        auto x2  = m2.add_parameter("x2", sh);
+        auto s1  = m2.add_literal(s_bcast);
+        auto s2  = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::half_type}}),
+            m2.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sh.lens()}}),
+                               m2.add_literal(s_float)));
+        auto s3  = m2.add_literal(migraphx::half{1.0f / 8});
+        auto z3  = m2.add_literal(std::uint8_t{20});
+        auto one = m2.add_literal(migraphx::half{1});
+        auto s3b1 =
+            m2.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sh.lens()}}), s3);
+        auto r1 = m2.add_instruction(migraphx::make_op("div"), s1, s3b1);
+        auto d1 = add_quantize_op(m2, "dequantizelinear", x1, r1);
+        auto s3b2 =
+            m2.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sh.lens()}}), s3);
+        auto r2  = m2.add_instruction(migraphx::make_op("div"), s2, s3b2);
+        auto d2  = add_quantize_op(m2, "dequantizelinear", x2, r2);
+        auto sum = m2.add_instruction(migraphx::make_op("add"), d1, d2);
+        auto z3b = broadcast_shift(m2, z3, sh.lens());
+        m2.add_return({add_quantize_op(m2, "quantizelinear", sum, one, z3b)});
+    }
+    EXPECT(m1 == m2);
+}
 
 TEST_CASE(concat_quantized)
 {

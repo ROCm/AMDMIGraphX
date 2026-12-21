@@ -61,7 +61,6 @@ TEST_CASE(fp32_values_working)
     MIGRAPHX_CHECK_FLOAT(std::numeric_limits<float>::signaling_NaN(), fp32::snan());
 }
 
-// A type that has an infinity keeps the usual result for a double past the float range
 TEST_CASE(fp32_double_overflow_is_inf)
 {
     EXPECT(fp32{1.0e300}.is_inf());

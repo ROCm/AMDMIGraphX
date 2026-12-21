@@ -54,7 +54,6 @@ TEST_CASE(cast_e8m0_test)
     EXPECT(p == prog);
 }
 
-// round_mode nearest is the convert itself
 TEST_CASE(cast_e8m0_nearest_test)
 {
     migraphx::program p;

@@ -24,6 +24,8 @@
 #include <cmath>
 #include <migraphx/float_equal.hpp>
 #include <migraphx/float8_e8m0.hpp>
+#include <migraphx/generate.hpp>
+#include <migraphx/shape.hpp>
 #include <migraphx/type_traits.hpp>
 #include "test.hpp"
 
@@ -176,6 +178,18 @@ TEST_CASE(test_stream_op)
     ss = std::stringstream();
     ss << std::numeric_limits<e8m0>::quiet_NaN();
     EXPECT(std::string("nan") == ss.str());
+}
+
+TEST_CASE(test_generate_has_no_nan)
+{
+    migraphx::shape s{migraphx::shape::fp8e8m0fnu_type, {64}};
+    for(auto mode : {migraphx::random_mode::legacy, migraphx::random_mode::random})
+    {
+        auto a = migraphx::generate_argument(s, 3, mode);
+        a.visit([&](auto v) {
+            EXPECT(std::none_of(v.begin(), v.end(), [](auto x) { return std::isnan(float(x)); }));
+        });
+    }
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

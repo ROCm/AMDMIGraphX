@@ -1289,7 +1289,8 @@ def castlike_e8m0_nearest_test():
     node = onnx.helper.make_node('CastLike',
                                  inputs=['0', '1'],
                                  outputs=['out'],
-                                 round_mode='nearest')
+                                 round_mode='nearest',
+                                 saturate=1)
 
     return ([node], [input, target_type], [output])
 

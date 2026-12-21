@@ -55,7 +55,6 @@ template <class T, MIGRAPHX_REQUIRES(std::is_same<T, fp8::fp8e8m0fnu>{})>
 constexpr T normalize(unsigned long z, random_mode m)
 {
     const unsigned long n = (m == random_mode::legacy) ? 16 : 64;
-    // Expected output: a power of two between 2^(-n/2) and 2^(n/2 - 1)
     return T(static_cast<uint8_t>(127 - n / 2 + z % n), T::from_bits());
 }
 

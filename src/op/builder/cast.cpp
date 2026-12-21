@@ -22,6 +22,7 @@
  * THE SOFTWARE.
  */
 #include <migraphx/common.hpp>
+#include <migraphx/enum.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/ranges.hpp>
@@ -40,9 +41,11 @@ namespace builder {
 // result is a power of two, so up and down are exact corrections of it by one step.
 struct cast : op_builder<cast>
 {
-    shape::type_t target_type = shape::float_type;
-    std::string round_mode    = "up";
-    bool saturate             = true;
+    MIGRAPHX_NESTED_ENUM_CLASS(round_mode_type, up, down, nearest)
+
+    shape::type_t target_type  = shape::float_type;
+    round_mode_type round_mode = round_mode_type::up;
+    bool saturate              = true;
 
     template <class Self, class F>
     static auto reflect(Self& self, F f)
@@ -59,8 +62,6 @@ struct cast : op_builder<cast>
 
     instruction_ref cast_to_e8m0(module& m, instruction_ref ins, instruction_ref x) const
     {
-        if(not contains({"up", "down", "nearest"}, round_mode))
-            MIGRAPHX_THROW("CAST: unsupported round_mode " + round_mode);
         if(x->get_shape().type() == shape::fp8e8m0fnu_type)
             return x;
         const auto to_float = make_op("convert", {{"target_type", shape::float_type}});
@@ -69,11 +70,11 @@ struct cast : op_builder<cast>
             x = m.insert_instruction(ins, to_float, x);
         auto y = m.insert_instruction(ins, make_op("abs"), x);
         auto e = m.insert_instruction(ins, to_e8m0, y);
-        if(round_mode == "nearest" and saturate)
+        if(round_mode == round_mode_type::nearest and saturate)
             return e;
         auto nearest = m.insert_instruction(ins, to_float, e);
         instruction_ref rounded;
-        if(round_mode == "nearest")
+        if(round_mode == round_mode_type::nearest)
         {
             // Without saturation, values that round past 2^127 are NaN
             auto in_range =
@@ -81,7 +82,7 @@ struct cast : op_builder<cast>
             auto nan = float_literal(m, std::numeric_limits<float>::quiet_NaN());
             rounded  = insert_common_op(m, ins, "where", in_range, nearest, nan);
         }
-        else if(round_mode == "up")
+        else if(round_mode == round_mode_type::up)
         {
             auto below   = insert_common_op(m, ins, "less", nearest, y);
             auto stepped = insert_common_op(m, ins, "mul", nearest, float_literal(m, 2.0f));

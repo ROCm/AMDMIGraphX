@@ -261,7 +261,6 @@ TEST_CASE(convert_e8m0_transposed_test)
     auto result = p.eval({}).back();
     std::vector<float> results_vector;
     result.visit([&](auto output) { results_vector.assign(output.begin(), output.end()); });
-    // Stored column by column, so the elements in order are 1, 4, 2, 8
     std::vector<float> gold = {1.0f, 4.0f, 2.0f, 8.0f};
     EXPECT(migraphx::verify::verify_rms_range(results_vector, gold));
 }

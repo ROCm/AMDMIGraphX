@@ -89,12 +89,9 @@ constexpr float32_parts get_parts(float f) { return migraphx::bit_cast<float32_p
 struct generic_float_flags
 {
     static constexpr unsigned int none = 0u;
-    // No infinity, and the only nan is the one with every exponent and mantissa bit set. Values
-    // past the largest finite one saturate when converted from float.
-    static constexpr unsigned int finite = 1u;
-    // No sign bit
+    // No infinity: the only nan has every exponent and mantissa bit set, and values saturate
+    static constexpr unsigned int finite  = 1u;
     static constexpr unsigned int no_sign = 2u;
-    // The smallest exponent is an ordinary one, so there is no zero or subnormal value
     static constexpr unsigned int no_zero = 4u;
 };
 
@@ -136,7 +133,6 @@ struct __attribute__((packed, may_alias)) generic_float
         return has_sign ? (data >> (MantissaSize + ExponentSize)) & 1u : 0u;
     }
 
-    // The magnitude bits of the nan, or of infinity when there is no nan with a payload
     static constexpr unsigned int top_bits()
     {
         return (all_ones<ExponentSize>() << MantissaSize) |
@@ -153,8 +149,7 @@ struct __attribute__((packed, may_alias)) generic_float
 
     explicit constexpr generic_float(float f = 0.0) noexcept : data(0) { from_float(get_parts(f)); }
 
-    // A double past the float range would narrow to infinity, which is not the nearest value of a
-    // type that has none. A type that has one keeps that result.
+    // A double past the float range must not narrow to infinity for a type that has none
     template <class U,
               MIGRAPHX_REQUIRES(std::is_floating_point<U>{} and not std::is_same<U, float>{})>
     explicit constexpr generic_float(U d) noexcept : data(0)
@@ -200,8 +195,6 @@ struct __attribute__((packed, may_alias)) generic_float
 
         if(not has_zero)
         {
-            // The exponent field is the whole value, and it can be below the smallest float32
-            // normal, in which case the float32 is subnormal
             const int fe = int(exponent()) + float32_parts::exponent_bias() - exponent_bias();
             if(fe >= 1)
             {
@@ -252,8 +245,7 @@ struct __attribute__((packed, may_alias)) generic_float
         return f.to_float();
     }
 
-    // Shift `significand` right by `drop` bits, rounding to nearest with ties to even.
-    // This is the rounding the hardware conversions use.
+    // Rounds to nearest with ties to even, like the hardware conversions
     static constexpr std::uint32_t rne_shift(std::uint32_t significand, int drop) noexcept
     {
         if(drop <= 0)
@@ -265,15 +257,13 @@ struct __attribute__((packed, may_alias)) generic_float
         return (significand + (1u << (udrop - 1u)) - 1u + lsb) >> udrop;
     }
 
-    // The exponent field of the nearest power of two, which is the whole value. It rounds half up
-    // and clamps to the finite range.
+    // Rounds half up
     static constexpr unsigned int round_exponent_field(float32_parts f) noexcept
     {
         constexpr const int diff = float32_parts::exponent_bias() - exponent_bias();
         int field                = 0;
         if(f.exponent == 0)
         {
-            // A float32 subnormal is mantissa * 2^-149 and has no implicit leading one
             if(f.mantissa == 0)
                 return 0;
             const int msb      = 31 - countl_zero(std::uint32_t(f.mantissa));
@@ -312,8 +302,7 @@ struct __attribute__((packed, may_alias)) generic_float
             return;
         }
 
-        // Without a sign every negative value, and -0, clamps to the smallest value, which is
-        // all zero bits
+        // Without a sign every negative value clamps to the smallest one
         if(not has_sign and s != 0)
         {
             data = 0;
@@ -326,21 +315,15 @@ struct __attribute__((packed, may_alias)) generic_float
             return;
         }
 
-        // A float32 subnormal has no implicit leading one, but it shares the exponent of the
-        // smallest float32 normal.
         const bool subnormal = f.exponent == 0;
         const int e          = int(subnormal ? 1u : f.exponent) - diff;
         const std::uint32_t significand =
             f.mantissa | (subnormal ? 0u : 1u << float32_parts::mantissa_width());
 
-        // Every exponent step below the target's minimum drops one more significand bit.
         const auto m = rne_shift(significand, drop + std::max(0, 1 - e));
-        // The significand's leading one lands in the exponent field, so a rounding carry out of
-        // the significand bumps the exponent for free, and a result that is subnormal in the
-        // target just leaves the exponent field at zero.
+        // A rounding carry bumps the exponent, and a target subnormal leaves it at zero
         const std::uint32_t bits = (std::uint32_t(std::max(e, 1) - 1) << MantissaSize) + m;
 
-        // Past the largest finite value, round to infinity, or saturate when there is none
         data = pack(s, bits >= top_bits() ? top_bits() - (finite_only ? 1u : 0u) : bits);
     }
 
@@ -396,13 +379,11 @@ struct __attribute__((packed, may_alias)) generic_float
         return generic_float{pack(0, has_zero ? 1u << MantissaSize : 0u), from_bits()};
     }
 
-    // Without subnormals the smallest value is the smallest normal
     static constexpr generic_float denorm_min()
     {
         return generic_float{pack(0, has_zero ? 1u : 0u), from_bits()};
     }
 
-    // Without a sign the lowest value is the smallest one, all zero bits
     static constexpr generic_float lowest()
     {
         return generic_float{pack(1, has_sign ? top_bits() - 1u : 0u), from_bits()};
@@ -416,7 +397,7 @@ struct __attribute__((packed, may_alias)) generic_float
     static constexpr generic_float epsilon()
     {
         generic_float x{1.0};
-        x.data++;
+        ++x.data;
         return generic_float{x.to_float() - 1.0f};
     }
 // NOLINTNEXTLINE
@@ -461,7 +442,6 @@ struct __attribute__((packed, may_alias)) generic_float
         if(not x.is_finite() or not y.is_finite())
             return false;
 
-        // +0 and -0 are equal
         constexpr unsigned int magnitude = all_ones<MantissaSize + ExponentSize>();
         if(has_zero and (x.data & magnitude) == 0 and (y.data & magnitude) == 0)
         {

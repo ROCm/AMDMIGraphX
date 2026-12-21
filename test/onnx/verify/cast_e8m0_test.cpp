@@ -28,7 +28,6 @@
 #include <cmath>
 #include <limits>
 
-// Runs a Cast to FLOAT8E8M0 model on ref and returns the e8m0 bytes
 static std::vector<uint8_t> run_cast_e8m0(const std::string& file)
 {
     migraphx::program p = read_onnx(file);

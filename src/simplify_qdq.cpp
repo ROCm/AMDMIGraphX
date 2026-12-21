@@ -744,8 +744,7 @@ struct match_find_mx_quantizable_ops
             return;
 
         // quant_dot needs both scales of one type, so an e8m0 scale next to a float one is
-        // converted. This is after the checks above, so a gemm that is left alone gets no new
-        // instructions.
+        // converted after the checks above, so a gemm that is left alone gets no new instructions
         if(scale1->get_shape().type() != scale2->get_shape().type())
         {
             auto to_float = make_op("convert", {{"target_type", shape::float_type}});

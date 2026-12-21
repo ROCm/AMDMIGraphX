@@ -161,7 +161,6 @@ TEST_CASE(bf16_values)
     EXPECT(bfloat(1.0f).data == 0x3F80);
     EXPECT(bfloat(-1.0f).data == 0xBF80);
     EXPECT(bfloat(1.0078125f).data == 0x3F81);
-    // Ties go to even
     EXPECT(bfloat(1.00390625f).data == 0x3F80);
     EXPECT(bfloat(1.01171875f).data == 0x3F82);
     EXPECT(bfloat::max().data == 0x7F7F);

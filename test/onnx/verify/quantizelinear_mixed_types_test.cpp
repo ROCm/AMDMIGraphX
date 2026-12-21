@@ -53,7 +53,6 @@ static std::vector<float> run_mixed_types(const std::string& file, const migraph
     return result_vector;
 }
 
-// fp16 x with float scales
 TEST_CASE(quantizelinear_mixed_types_fp4_test)
 {
     std::vector<float> scale = {0.5, 1, 2, 4};
@@ -65,7 +64,6 @@ TEST_CASE(quantizelinear_mixed_types_fp4_test)
     }));
 }
 
-// fp16 x with E8M0 scales (bytes 126 to 129 are 0.5, 1, 2 and 4)
 TEST_CASE(quantizelinear_mixed_types_e8m0_fp4_test)
 {
     std::vector<uint8_t> scale = {126, 127, 128, 129};

@@ -31,6 +31,7 @@
 #include <migraphx/dyn_output.hpp>
 #include <migraphx/op/normalize_attribute.hpp>
 #include <migraphx/normalize_attributes.hpp>
+#include <migraphx/ranges.hpp>
 #include <migraphx/sym.hpp>
 #include <migraphx/sym_argument.hpp>
 #include <algorithm>
@@ -428,9 +429,22 @@ struct slice
     sym_argument symbolic_compute(const shape& output_shape,
                                   const std::vector<sym_argument>& args) const
     {
-        if(args.empty() or args[0].get_shape().dynamic() or args[0].get_shape().ndim() != 1 or
-           args[0].empty())
+        if(args.empty() or args[0].get_shape().dynamic() or args[0].empty())
             return {};
+
+        if(args[0].get_shape().ndim() != 1)
+        {
+            if(args.size() != 1 or args[0].get_shape() != output_shape or axes.empty() or
+               starts.size() != axes.size() or ends.size() != axes.size())
+                return {};
+            // Only full ranges preserve the input view and its symbolic values.
+            const bool full = all_of(range(axes.size()), [&](std::size_t i) {
+                const std::size_t axis = axes[i];
+                return axis < output_shape.ndim() and starts[i] == 0 and
+                       ends[i] == output_shape.lens()[axis];
+            });
+            return full ? args[0] : sym_argument{};
+        }
 
         const auto set_attributes = get_set_attributes();
         std::size_t input_index   = 1;

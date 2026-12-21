@@ -102,7 +102,7 @@ Re-runs the CI of a Dependabot pull request once it is approved.
     A pull request review is submitted. The job only runs when the review approves a Dependabot PR and the reviewer is an owner, member or collaborator.
 
 - ## Jobs
-     - `rerun`: finds the `ci.yaml` and `windows.yaml` runs for the PR's head commit whose `CI gate` job failed (blocked waiting for approval) and re-runs them. The gate then sees the approval and runs every job.
+     - `rerun`: finds the `ci.yaml` and `windows.yaml` runs for the PR's head commit whose `CI gate` job failed (blocked waiting for approval) and re-runs them. The gate then sees the approval and runs every job. If the gate already passed, for example on a re-approval while CI is running, it stops right away; it waits up to 15 minutes in total for runs that are still queued.
 
 ---
 ## `clean-closed-pr-caches.yaml`

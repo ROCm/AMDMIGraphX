@@ -31,32 +31,51 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          # A blocked run finishes within a minute, but the approval can arrive
+          # while a run is still queued. Poll for up to 15 minutes in total:
+          # stop as soon as a run's gate has passed (CI is already running in
+          # full), and wait for a blocked run to finish, because only finished
+          # runs can be re-run.
+          deadline=$((SECONDS + 15 * 60))
           for workflow in ci.yaml windows.yaml; do
-            # The blocked run finishes within a minute, but the approval can
-            # arrive while it is still queued. Wait up to 15 minutes for it.
-            run=""
-            for _ in $(seq 1 30); do
+            id=""
+            status=""
+            gate=""
+            while :; do
               run=$(gh api -X GET "repos/${REPO}/actions/workflows/${workflow}/runs" \
                 -f head_sha="${HEAD_SHA}" -f event=pull_request -f per_page=1 \
                 --jq '.workflow_runs[0] // empty | "\(.id) \(.status)"')
-              case "${run}" in
-                *" completed") break ;;
-              esac
+              if [ -n "${run}" ]; then
+                read -r id status <<< "${run}"
+                # Empty until the gate job exists, "pending" until it finishes.
+                gate=$(gh api "repos/${REPO}/actions/runs/${id}/jobs?per_page=100" \
+                  --jq '.jobs[] | select(.name == "CI gate") | .conclusion // "pending"')
+                if [ "${status}" = completed ]; then
+                  break
+                fi
+                if [ -n "${gate}" ] && [ "${gate}" != pending ] && [ "${gate}" != failure ]; then
+                  break
+                fi
+              fi
+              if [ "${SECONDS}" -ge "${deadline}" ]; then
+                break
+              fi
               sleep 30
             done
-            if [ -z "${run}" ]; then
+            if [ -z "${id}" ]; then
               echo "::warning::No ${workflow} run for ${HEAD_SHA}"
               continue
             fi
-            read -r id status <<< "${run}"
-            if [ "${status}" != completed ]; then
-              echo "::warning::${workflow} run ${id} is still ${status}; re-run it once it finishes"
+            if [ -z "${gate}" ] || [ "${gate}" = pending ]; then
+              echo "::warning::${workflow} run ${id} is ${status} and has no CI gate result yet; re-run it if the gate fails"
               continue
             fi
-            gate=$(gh api "repos/${REPO}/actions/runs/${id}/jobs?per_page=100" \
-              --jq '.jobs[] | select(.name == "CI gate") | .conclusion')
             if [ "${gate}" != failure ]; then
-              echo "${workflow} run ${id} was not blocked by the gate (gate: ${gate:-none}); nothing to do."
+              echo "${workflow} run ${id} was not blocked by the gate (gate: ${gate}); nothing to do."
+              continue
+            fi
+            if [ "${status}" != completed ]; then
+              echo "::warning::${workflow} run ${id} is still ${status}; re-run it once it finishes"
               continue
             fi
             echo "Re-running ${workflow} run ${id}"

@@ -73,8 +73,9 @@
 #ifdef _WIN32
 #include <Windows.h>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
-#include <sstream>
+#include <iterator>
 #include <optional>
 #else
 #include <cerrno>
@@ -195,16 +196,61 @@ class pipe
     HANDLE m_write = nullptr, m_read = nullptr;
 };
 
+// "NAME=" of a NAME=value entry in upper case, since Windows variable names are not case
+// sensitive.
+static std::string environment_key(const std::string& entry)
+{
+    return to_upper(entry.substr(0, entry.find('=') + 1));
+}
+
+// The C runtime's table rather than GetEnvironmentStringsA, which returns OEM characters that
+// CreateProcessA would read back as ANSI.
+static std::vector<std::string> get_environment()
+{
+    // A program that starts in wmain only gets the table once the environment is read
+    (void)std::getenv("PATH");
+    char** entries = _environ;
+    if(entries == nullptr)
+        return {};
+    return std::vector<std::string>(entries, find_sentinel(entries, nullptr));
+}
+
+// The lpEnvironment block for CreateProcess: our environment, with every variable named in envs
+// replaced by the value given there. A block of only envs would leave the child without PATH.
+static std::vector<char> make_environment_block(const std::vector<std::string>& envs)
+{
+    std::vector<std::string> keys;
+    std::transform(envs.begin(), envs.end(), std::back_inserter(keys), &environment_key);
+
+    auto entries = get_environment();
+    entries.erase(std::remove_if(entries.begin(),
+                                 entries.end(),
+                                 [&](const std::string& entry) {
+                                     return contains(keys, environment_key(entry));
+                                 }),
+                  entries.end());
+    entries.insert(entries.end(), envs.begin(), envs.end());
+
+    std::vector<char> block;
+    for(const auto& entry : entries)
+    {
+        block.insert(block.end(), entry.begin(), entry.end());
+        block.push_back('\0');
+    }
+    block.push_back('\0');
+    return block;
+}
+
 // clang-format off
 template <typename F>
 int exec(const std::string& cmd, const std::string& cwd, const std::string& args,
-         const std::string& envs, F f)
+         const std::vector<std::string>& envs, F f)
 // clang-format on
 {
     if(enabled(MIGRAPHX_TRACE_CMD_EXECUTE{}))
     {
         std::cout << "[cwd=" << cwd << "];  cmd='" << cmd << "\'; args='" << args << "'; envs='"
-                  << envs << "'\n";
+                  << join_strings(envs, " ") << "'\n";
     }
 
     // See CreateProcess() WIN32 documentation for details.
@@ -224,19 +270,10 @@ int exec(const std::string& cmd, const std::string& cwd, const std::string& args
     if(cmdline.size() < CMDLINE_LENGTH)
         cmdline.resize(CMDLINE_LENGTH, '\0');
 
-    // Build lpEnvironment parameter.
-    std::vector<TCHAR> environment{};
+    // Build lpEnvironment parameter. Without envs the child inherits our environment.
+    std::vector<char> environment{};
     if(not envs.empty())
-    {
-        std::istringstream iss{envs};
-        std::string str;
-        while(iss >> str)
-        {
-            environment.insert(environment.end(), str.begin(), str.end());
-            environment.push_back('\0');
-        }
-        environment.push_back('\0');
-    }
+        environment = make_environment_block(envs);
 
     try
     {
@@ -333,7 +370,7 @@ int exec(const std::string& cmd, const std::string& cwd, const std::string& args
 
 // clang-format off
 int exec(const std::string& cmd, const std::string& cwd, const std::string& args,
-         const std::string& envs, HANDLE std_out)
+         const std::vector<std::string>& envs, HANDLE std_out)
 {
     TCHAR buffer[MIGRAPHX_PROCESS_BUFSIZE];
     return (std_out == nullptr or std_out == INVALID_HANDLE_VALUE)
@@ -353,7 +390,7 @@ int exec(const std::string& cmd, const std::string& cwd, const std::string& args
 }
 
 int exec(const std::string& cmd, const std::string& cwd, const std::string& args,
-         const std::string& envs, std::function<void(process::writer)> std_in)
+         const std::vector<std::string>& envs, std::function<void(process::writer)> std_in)
 {
     return exec(cmd, cwd, args, envs,
         [&](const pipe<direction::input>& input, const pipe<direction::output>&) {
@@ -1353,11 +1390,8 @@ struct process_impl
     template <class T>
     int run(T&& io) const
     {
-        return migraphx::exec(command,
-                              options.cwd.string(),
-                              args(),
-                              join_strings(options.envs, " "),
-                              std::forward<T>(io));
+        return migraphx::exec(
+            command, options.cwd.string(), args(), options.envs, std::forward<T>(io));
     }
 #else
     int read(const process::writer& std_out) const

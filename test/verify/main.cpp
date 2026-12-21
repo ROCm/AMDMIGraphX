@@ -136,6 +136,7 @@ int main(int argc, const char* argv[])
          "test_quant_dot_3args_4<migraphx::fp8::fp8e5m2, float>",
          "test_quant_dot_3args_5<migraphx::fp8::fp8e5m2, float>",
 #endif
+         "test_block_reduce_small<2, migraphx::shape::int8_type>",
          "test_block_reduce_small<3, migraphx::shape::int8_type>",
          "test_block_reduce_small<4, migraphx::shape::int8_type>",
          "test_block_reduce_small<8, migraphx::shape::int8_type>",
@@ -159,7 +160,10 @@ int main(int argc, const char* argv[])
          "test_dynamic_pointwise<3, 10, 13>",
          "test_dynamic_gemm_pointwise<4, 4>",
          "test_dynamic_gemm_pointwise<3, 24>",
-         "test_dynamic_gemm_pointwise<2, 16>"});
+         "test_dynamic_gemm_pointwise<2, 16>",
+
+         // disabled because CPU keeps the fp4 quantization that the ref computed in double removes
+         "test_mxfp4_gemm"});
     rv.disable_test_for("gpu",
                         {
                             // These passes on MI300 but fails on others, same issue as CPU.

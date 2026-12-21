@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -30,6 +30,10 @@
 
 #include <test.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+
 TEST_CASE(pointwise_test)
 {
     migraphx::program p;
@@ -44,6 +48,7 @@ TEST_CASE(pointwise_test)
         auto add = pm->add_instruction(migraphx::make_op("add"), x1, x2);
         pm->add_return({add});
     }
+    pm->set_bypass();
     mm->add_instruction(migraphx::make_op("pointwise"), {l1, l2}, {pm});
     p.compile(migraphx::make_target("ref"));
     auto result = p.eval({}).back();
@@ -68,12 +73,45 @@ TEST_CASE(pointwise_multi_out_test)
         auto sqrt = pm->add_instruction(migraphx::make_op("sqrt"), add);
         pm->add_return({add, sqrt});
     }
+    pm->set_bypass();
     mm->add_instruction(migraphx::make_op("pointwise"), {a1, a2}, {pm});
     p.compile(migraphx::make_target("ref"));
     auto results = p.eval({}).back().get_sub_objects();
 
     std::vector<float> gold1 = {0, 16, 4};
     std::vector<float> gold2 = {0, 4, 2};
+    EXPECT(results[0].to_vector<float>() == gold1);
+    EXPECT(results[1].to_vector<float>() == gold2);
+}
+
+// Enough elements for the op to be split across threads if it is computed in parallel
+TEST_CASE(pointwise_multi_out_many_elements_test)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {1024}};
+    std::vector<float> data1(s.elements());
+    std::iota(data1.begin(), data1.end(), 0.0f);
+    std::vector<float> data2(s.elements(), 1.0f);
+    auto a1  = mm->add_literal(migraphx::literal{s, data1});
+    auto a2  = mm->add_literal(migraphx::literal{s, data2});
+    auto* pm = p.create_module("pointwise");
+    {
+        auto x1   = pm->add_parameter("x1", {migraphx::shape::float_type});
+        auto x2   = pm->add_parameter("x2", {migraphx::shape::float_type});
+        auto add  = pm->add_instruction(migraphx::make_op("add"), x1, x2);
+        auto sqrt = pm->add_instruction(migraphx::make_op("sqrt"), add);
+        pm->add_return({add, sqrt});
+    }
+    pm->set_bypass();
+    mm->add_instruction(migraphx::make_op("pointwise"), {a1, a2}, {pm});
+    p.compile(migraphx::make_target("ref"));
+    auto results = p.eval({}).back().get_sub_objects();
+
+    std::vector<float> gold1(s.elements());
+    std::iota(gold1.begin(), gold1.end(), 1.0f);
+    std::vector<float> gold2(s.elements());
+    std::transform(gold1.begin(), gold1.end(), gold2.begin(), [](float x) { return std::sqrt(x); });
     EXPECT(results[0].to_vector<float>() == gold1);
     EXPECT(results[1].to_vector<float>() == gold2);
 }

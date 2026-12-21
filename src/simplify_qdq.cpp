@@ -680,6 +680,8 @@ bool is_any_input_int4(instruction_ref a)
  *              ▼
  *      dequantizelinear
  *
+ *  A convert can be anywhere on this path.
+ *
  *  Doesn't match the pack/unpack and reshapes explicitly, instead skips instructions
  *  that match the name with one input recursively.
  *  Use this after selected quantizations have been made into real quantized instructions.
@@ -704,14 +706,16 @@ struct remove_qdq_pairs
 
     static bool is_skip_op(instruction_ref ins)
     {
-        return is_pack_unpack_op(ins) or is_replay_op(ins) or ins->name() == "pad";
+        return is_pack_unpack_op(ins) or is_replay_op(ins) or
+               contains({"pad", "convert"}, ins->name());
     }
 
-    // pad is only skipped as part of an MXFP4 pack/unpack path.
+    // pad and convert are only skipped as part of an MXFP4 pack/unpack path. The converts are
+    // there when the path is computed in another floating point type, such as after fp_to_double.
     static bool is_supported_qdq_path_op(instruction_ref ins, bool has_pack_unpack)
     {
         return is_pack_unpack_op(ins) or is_replay_op(ins) or
-               (has_pack_unpack and ins->name() == "pad");
+               (has_pack_unpack and contains({"pad", "convert"}, ins->name()));
     }
 
     static std::optional<qdq_replacement> find_replacement(instruction_ref dq_ins,

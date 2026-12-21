@@ -668,8 +668,11 @@ static std::vector<argument> generic_eval(const module* mod,
                            ins->inputs().end(),
                            std::back_inserter(prog_outputs),
                            [&](instruction_ref i) {
-                               assert(results.find(i) != results.end());
-                               return results[i];
+                               auto it = results.find(i);
+                               if(it == results.end())
+                                   MIGRAPHX_THROW("No result for " + i->name() +
+                                                  " used by @return");
+                               return it->second;
                            });
 
             return prog_outputs;
@@ -679,8 +682,10 @@ static std::vector<argument> generic_eval(const module* mod,
             values.resize(ins->inputs().size());
             std::transform(
                 ins->inputs().begin(), ins->inputs().end(), values.begin(), [&](instruction_ref i) {
-                    assert(results.find(i) != results.end());
-                    return results[i];
+                    auto it = results.find(i);
+                    if(it == results.end())
+                        MIGRAPHX_THROW("No result for " + i->name() + " used by " + name);
+                    return it->second;
                 });
             const auto& mod_args = ins->module_inputs();
             auto module_eval     = [&](module_ref smod,
@@ -732,6 +737,14 @@ std::size_t program::total_instructions() const
                                 std::size_t{0},
                                 std::plus<>{},
                                 [](const auto& p) { return p.second.size(); });
+}
+
+// Defined here to reuse generic_eval
+std::vector<argument> module::eval(const parameter_map& params) const
+{
+    std::vector<context> ctx;
+    pmr::unordered_map<instruction_ref, argument> results;
+    return generic_eval(this, ctx, params, results, [](auto&&, auto f) { return f(); });
 }
 
 std::vector<argument> program::eval_with_context(std::vector<context>& ctx,

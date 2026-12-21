@@ -2430,4 +2430,40 @@ TEST_CASE(module_print_static_shape)
         printed_py(s), R"(migraphx.shape(type="float_type", lens=[2, 3, 4], strides=[1, 8, 2]))"));
 }
 
+TEST_CASE(module_eval)
+{
+    migraphx::shape s{migraphx::shape::float_type, {3}};
+    migraphx::module m;
+    {
+        auto x   = m.add_parameter("x", s);
+        auto y   = m.add_parameter("y", s);
+        auto add = m.add_instruction(migraphx::make_op("add"), x, y);
+        auto mul = m.add_instruction(migraphx::make_op("mul"), add, y);
+        m.add_return({add, mul});
+    }
+    migraphx::literal x{s, {1, 2, 3}};
+    migraphx::literal y{s, {4, 5, 6}};
+    auto results = m.eval({{"x", x.get_argument()}, {"y", y.get_argument()}});
+
+    EXPECT(results.size() == 2);
+    EXPECT(results[0].to_vector<float>() == std::vector<float>{5, 7, 9});
+    EXPECT(results[1].to_vector<float>() == std::vector<float>{20, 35, 54});
+}
+
+TEST_CASE(module_eval_parent_input)
+{
+    migraphx::shape s{migraphx::shape::float_type, {3}};
+    migraphx::module parent;
+    auto x = parent.add_parameter("x", s);
+    migraphx::module m;
+    {
+        auto y   = m.add_parameter("y", s);
+        auto add = m.add_instruction(migraphx::make_op("add"), x, y);
+        m.add_return({add});
+    }
+    migraphx::literal y{s, {4, 5, 6}};
+
+    EXPECT(test::throws([&] { m.eval({{"y", y.get_argument()}}); }));
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

@@ -14,6 +14,10 @@ Full documentation for MIGraphX is available at
 * Added the `mlir_float16_accumulation` GPU backend option, also settable through `MIGRAPHX_GPU_OPTIONS`, which sets the `rock.float16_accumulation` attribute on MLIR kernels so rocMLIR can use WMMA instructions with 16-bit accumulation for GEMMs and convolutions on gfx1250 (#5605).
 * Added KV cache attention flash decoding, based on env var (#5439).
 
+### Changed
+
+* Changed `migraphx-driver verify --ref-use-double` (`ref_use_double` in the program verify options) to also compute `bf16` and the fp8 types in double on the ref target, not only `half` and `float`.
+
 ### Resolved issues
 
 * Fixed `migraphx-driver verify` exiting with code 0 when verification fails, which made scripts and CI that check only the exit code record failed verifications as passing. `verify` now exits with a non-zero code whenever it reports a verification failure, in the default mode and with `--per-instruction`, `--reduce`, `--bisect`, and `--layerwise`. `--reduce` and `--bisect` only compare truncated programs, and `--bisect` does not compare the operation that produces the program output, so a mismatch there is not reported by `--bisect` (AIMIGRAPHX-1316).
@@ -31,6 +35,7 @@ Full documentation for MIGraphX is available at
 * Fixed GPU programs compiled with `offload_copy` failing at run time with `Gpu register failed: invalid argument` when an input has no elements, such as a KV cache of length 0, and failing to copy back an empty output (#5559).
 * Fixed GPU compile hanging in `simplify_algebra` when the branches of an `if` use the same value of the enclosing module, for example a `MatMul` of the same input in both branches: the horizontal dot fusion and `find_splits` now only take the users in the module being simplified (#5546).
 * Fixed a GPU memory access fault when a single-element constant is converted to a wider type (for example an `int32` index or a `float` `Loop` trip count converted to `int64`): `propagate_constant` folds the `convert` again instead of leaving it to run on the host (regression from #5138).
+* Fixed fp16 attention blocks that `fuse_attention` leaves unfused, such as a decode step with a kv cache built by `Concat`, giving `NaN`: q.k^T was written as fp16 before the scale and could overflow. When MLIR takes the `dot`, the convert to float that a promoted softmax starts with is now fused into it, so it writes the float result (#5583).
 
 ## MIGraphX 2.19 for ROCm 10.2.0
 

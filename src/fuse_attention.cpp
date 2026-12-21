@@ -615,7 +615,7 @@ inline auto pointwise_inputs()
             if(not visited.insert(ins).second)
                 return;
             if(not ins->get_operator().attributes().contains("pointwise") and
-               ins->get_operator().name() != "reshape")
+               not contains({"reshape", "unsqueeze"}, ins->get_operator().name()))
             {
                 f(ins);
                 return;
@@ -1067,7 +1067,8 @@ struct find_attention
         auto map_mattn_to_mm = invert_map_ins(map_mm_to_mattn);
         auto new_inputs      = m_attn.get_inputs(map_mattn_to_mm);
 
-        module_ref mpm_attn = mpm.create_module("attn" + get_count(), std::move(m_attn));
+        module_ref mpm_attn =
+            mpm.create_module(mpm.get_module().name() + ":attn" + get_count(), std::move(m_attn));
         mpm_attn->set_bypass();
 
         auto group_ins = mpm.get_module().insert_instruction(
@@ -1491,7 +1492,8 @@ struct find_kv_cache_attention
         auto map_mattn_to_mm = invert_map_ins(map_mm_to_mattn);
         auto new_inputs      = m_attn.get_inputs(map_mattn_to_mm);
 
-        module_ref mpm_attn = mpm.create_module("attn" + get_count(), std::move(m_attn));
+        module_ref mpm_attn =
+            mpm.create_module(mpm.get_module().name() + ":attn" + get_count(), std::move(m_attn));
         mpm_attn->set_bypass();
 
         // Construct group op with the attention module, inserted before the

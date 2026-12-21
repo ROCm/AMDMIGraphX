@@ -83,7 +83,21 @@ migraphx_generate_export_header(migraphx_cpu)
 
 find_package(OpenMP)
 if(WIN32)
-    target_link_libraries(migraphx_cpu PUBLIC libomp)
+    # FindOpenMP reports no libraries when the compiler driver links the runtime itself, as
+    # clang does with -fopenmp=libomp, and that flag is not on our link line.
+    if(NOT OpenMP_CXX_LIBRARIES)
+        get_filename_component(MIGRAPHX_CXX_COMPILER_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        find_library(OpenMP_libomp_LIBRARY NAMES libomp HINTS "${MIGRAPHX_CXX_COMPILER_DIR}/../lib")
+        mark_as_advanced(OpenMP_libomp_LIBRARY)
+        set(OpenMP_CXX_LIBRARIES ${OpenMP_libomp_LIBRARY})
+    endif()
+    if(OpenMP_CXX_LIBRARIES)
+        # Linked by path. By name, clang searches the Visual Studio directories first and finds
+        # the libomp.lib there, which can be a second runtime next to the one oneDNN uses.
+        target_link_libraries(migraphx_cpu PUBLIC ${OpenMP_CXX_LIBRARIES})
+    else()
+        target_link_libraries(migraphx_cpu PUBLIC libomp)
+    endif()
     target_include_directories(migraphx_cpu PUBLIC ${OpenMP_CXX_INCLUDE_DIRS})
     target_compile_options(migraphx_cpu PUBLIC ${OpenMP_CXX_FLAGS})
 else()

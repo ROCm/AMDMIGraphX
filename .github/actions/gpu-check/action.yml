@@ -1,0 +1,47 @@
+name: gpu-check
+description: >-
+  Check that the runner's GPU works in the docker image. When it does not, the
+  GPU is reset with the amdgpu-reset script installed on the runner and checked
+  again.
+
+inputs:
+  image:
+    description: The image to run the check in, including the tag
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Check the GPU
+      id: check
+      continue-on-error: true
+      uses: ./.github/actions/docker-run
+      with:
+        image: ${{ inputs.image }}
+        gpu: true
+        run: |
+          timeout -k 10 60 /opt/rocm/bin/rocminfo > /tmp/rocminfo.txt
+          grep -o -m1 'gfx[0-9a-z]*' /tmp/rocminfo.txt
+
+    - name: Reset the GPU
+      if: steps.check.outcome == 'failure'
+      shell: bash
+      env:
+        GPU_RESET: /usr/local/sbin/amdgpu-reset
+      run: |
+        if [ ! -x "$GPU_RESET" ]; then
+          echo "::error::The GPU check failed and $GPU_RESET is not installed on this runner."
+          exit 1
+        fi
+        # The runner's sudoers rule only allows this script, without arguments
+        sudo -n "$GPU_RESET"
+
+    - name: Check the GPU after the reset
+      if: steps.check.outcome == 'failure'
+      uses: ./.github/actions/docker-run
+      with:
+        image: ${{ inputs.image }}
+        gpu: true
+        run: |
+          timeout -k 10 60 /opt/rocm/bin/rocminfo > /tmp/rocminfo.txt
+          grep -o -m1 'gfx[0-9a-z]*' /tmp/rocminfo.txt

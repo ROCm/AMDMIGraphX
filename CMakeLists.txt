@@ -455,7 +455,7 @@ function(enable_static_init LIB)
         if(APPLE)
             target_link_options(${LIB} INTERFACE
                 "LINKER:-force_load,$<TARGET_FILE:${LIB}>")
-        elseif(MSVC)
+        elseif(MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
             target_link_options(${LIB} INTERFACE
                 "LINKER:/WHOLEARCHIVE:$<TARGET_FILE:${LIB}>")
         else()

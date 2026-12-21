@@ -36,16 +36,25 @@
 #include <memory>
 #include <sstream>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-// Identity op that sleeps on the host, so a candidate's measured time is deterministic
+// A sleep can last until the next timer tick, which is about 15ms on Windows and would make
+// every candidate take the same time.
+static void busy_wait(std::chrono::microseconds duration)
+{
+    auto now  = std::chrono::steady_clock::now();
+    auto stop = now + duration;
+    while(now < stop)
+        now = std::chrono::steady_clock::now();
+}
+
+// Identity op that waits on the host, so a candidate's measured time is deterministic
 struct sleep_op
 {
     std::size_t usec = 0;
-    // The first slow_launches launches sleep for slow_usec instead, like a transiently slow GPU
+    // The first slow_launches launches wait for slow_usec instead, like a transiently slow GPU
     std::size_t slow_launches = 0;
     std::size_t slow_usec     = 0;
     std::shared_ptr<std::size_t> launches{};
@@ -75,7 +84,7 @@ struct sleep_op
         if(launch_inputs)
             launch_inputs->push_back(args.front());
         const bool slow = launches != nullptr and *launches <= slow_launches;
-        std::this_thread::sleep_for(std::chrono::microseconds{slow ? slow_usec : usec});
+        busy_wait(std::chrono::microseconds{slow ? slow_usec : usec});
         return args.front();
     }
 };

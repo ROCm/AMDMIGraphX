@@ -33,6 +33,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
     gdb \
     git \
     lcov \
+    lld \
     pkg-config \
     python3 \
     python3-dev \
@@ -77,3 +78,7 @@ RUN pipx install --global yapf==0.28.0
 
 # Install clang format
 RUN pipx install --global clang-format==22.1.5
+
+# Install pyflakes and mypy
+RUN pipx install --global pyflakes==2.4.0
+RUN pipx install --global mypy==0.931

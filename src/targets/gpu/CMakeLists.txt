@@ -452,7 +452,7 @@ else()
         string(REPLACE "\\" "/" HIP_COMPILER_FLAGS "${HIP_COMPILER_FLAGS}")
     endif()
     foreach(_unused RANGE 2)
-        string(REGEX REPLACE " /[^ ]+\\.(a|so) " " " HIP_COMPILER_FLAGS "${HIP_COMPILER_FLAGS}")
+        string(REGEX REPLACE " ([A-Za-z]:)?/[^ ]+\\.(a|so|lib) " " " HIP_COMPILER_FLAGS "${HIP_COMPILER_FLAGS}")
     endforeach()
 
     message(STATUS "Hip compiler flags: \"${HIP_COMPILER_FLAGS}\"")

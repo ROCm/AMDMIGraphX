@@ -315,6 +315,19 @@ static bool has_dnnl_types(instruction_ref ins, const std::vector<instruction_re
     return has_dnnl_type(ins) and std::all_of(inputs.begin(), inputs.end(), &has_dnnl_type);
 }
 
+// The value of a constant if all of its elements are the same
+static optional<float> uniform_value(instruction_ref ins)
+{
+    auto arg = ins->eval();
+    if(arg.empty())
+        return nullopt;
+    auto v = arg.to_vector<float>();
+    if(v.empty() or
+       not std::all_of(v.begin(), v.end(), [&](float x) { return float_equal(x, v.front()); }))
+        return nullopt;
+    return v.front();
+}
+
 struct cpu_apply
 {
     module* modl;
@@ -367,6 +380,22 @@ struct cpu_apply
                            std::back_inserter(inputs),
                            [&](const auto& s) { return r.instructions[s]; });
             this->replace_dnnl(ins, op, inputs);
+        });
+    }
+
+    auto fuse_layernorm()
+    {
+        return match::make_match_finder(match::layernorm(), [=](auto&, const auto& r) {
+            auto op = make_op("dnnl::layernorm");
+            if(contains(r.instructions, "eps"))
+            {
+                // oneDNN takes a single epsilon
+                auto eps = uniform_value(r.instructions["eps"]);
+                if(not eps)
+                    return;
+                op = make_op("dnnl::layernorm", {{"epsilon", *eps}});
+            }
+            this->replace_dnnl(r.result, op, {r.instructions["x"]});
         });
     }
 
@@ -427,7 +456,7 @@ struct cpu_apply
                             fuse_match(match::gelu_tanh(),
                                        make_op("dnnl::eltwise", {{"algo", "eltwise_gelu_tanh"}}),
                                        {"x"}),
-                            fuse_match(match::layernorm(), make_op("dnnl::layernorm"), {"x"}));
+                            fuse_layernorm());
         // Apply these operators first so the inputs can be const folded
         for(auto it : iterator_for(*modl))
         {

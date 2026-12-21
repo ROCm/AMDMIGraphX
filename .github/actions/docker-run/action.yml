@@ -1,0 +1,105 @@
+name: docker-run
+description: >-
+  Run a bash script in a docker image as the runner's user, with the workspace
+  mounted at /data. Variables from the workflow's env blocks are passed to the
+  container.
+
+inputs:
+  image:
+    description: The image to run, including the tag
+    required: true
+  run:
+    description: The bash script to run in the container
+    required: true
+  gpu:
+    description: Set to true to give the container access to the runner's GPUs
+    default: 'false'
+  cache:
+    description: >-
+      Name of a directory that is kept on the runner between jobs and mounted
+      at /cache
+    default: ''
+  cache-key:
+    description: >-
+      The cache directory is emptied when this differs from the key used by
+      the previous job
+    default: ''
+  token:
+    description: Token used to log in to the image's registry
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    # The login is a separate step so the token is not in the environment of the step that runs the container
+    - name: Log in to the container registry
+      shell: bash
+      env:
+        DOCKER_RUN_IMAGE: ${{ inputs.image }}
+        DOCKER_RUN_TOKEN: ${{ inputs.token }}
+      run: echo "$DOCKER_RUN_TOKEN" | docker login "${DOCKER_RUN_IMAGE%%/*}" -u "$GITHUB_ACTOR" --password-stdin
+
+    - name: Run in the container
+      shell: bash
+      env:
+        # The env context only has the variables set by env blocks and GITHUB_ENV, not the runner's own environment
+        DOCKER_RUN_ENV: ${{ toJSON(env) }}
+        DOCKER_RUN_IMAGE: ${{ inputs.image }}
+        DOCKER_RUN_SCRIPT: ${{ inputs.run }}
+        DOCKER_RUN_GPU: ${{ inputs.gpu }}
+        DOCKER_RUN_CACHE: ${{ inputs.cache }}
+        DOCKER_RUN_CACHE_KEY: ${{ inputs.cache-key }}
+      run: |
+        # A runner has one job at a time, so any container with its label was left by an earlier step or job
+        label="docker-run.runner=${RUNNER_NAME:?}"
+        remove_containers() {
+          local ids
+          ids=$(docker ps -aq --filter "label=$label")
+          if [ -n "$ids" ]; then
+            docker rm -f $ids
+          fi
+        }
+        remove_containers
+
+        # --init runs the script under an init process, which forwards signals to it and reaps zombies
+        args=(--rm --init --label "$label" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$GITHUB_WORKSPACE:/data" -w /data)
+
+        # toJSON writes one '"NAME": "value"' entry per line, and -e NAME copies the value from this step's environment
+        entry='^[[:space:]]*"([A-Za-z_][A-Za-z0-9_]*)":'
+        while IFS= read -r line; do
+          if [[ $line =~ $entry ]]; then
+            args+=(-e "${BASH_REMATCH[1]}")
+          fi
+        done <<< "$DOCKER_RUN_ENV"
+
+        if [ "$DOCKER_RUN_GPU" = true ]; then
+          # The container user is not root, so it is added to the groups that own the GPU devices
+          gpu_gids=$(stat -c %g /dev/kfd /dev/dri/card* /dev/dri/renderD* | sort -u)
+          args+=(--device=/dev/kfd --device=/dev/dri)
+          for gid in $gpu_gids; do
+            args+=(--group-add "$gid")
+          done
+        fi
+
+        if [ -n "$DOCKER_RUN_CACHE" ]; then
+          if [[ ! $DOCKER_RUN_CACHE =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "The cache name '$DOCKER_RUN_CACHE' can only have letters, digits, '_' and '-'."
+            exit 1
+          fi
+          # Each runner has its own tool cache, so a cache directory is never used by two jobs at once
+          cache_dir="${RUNNER_TOOL_CACHE:?}/docker-run/$GITHUB_REPOSITORY/$DOCKER_RUN_CACHE"
+          if [ "$(cat "$cache_dir.key" 2> /dev/null || true)" != "$DOCKER_RUN_CACHE_KEY" ]; then
+            rm -rf "$cache_dir"
+          fi
+          mkdir -p "$cache_dir"
+          printf '%s' "$DOCKER_RUN_CACHE_KEY" > "$cache_dir.key"
+          args+=(-v "$cache_dir:/cache")
+        fi
+
+        # A cancelled job only signals this shell, and the container would keep running in the
+        # workspace. The trap removes it. It needs docker in the background, since bash runs a
+        # trap during wait but not while a foreground command runs.
+        trap 'remove_containers > /dev/null 2>&1 || true' EXIT
+        trap 'exit 130' INT TERM
+        docker run "${args[@]}" "$DOCKER_RUN_IMAGE" bash -eo pipefail -c "$DOCKER_RUN_SCRIPT" &
+        wait $!

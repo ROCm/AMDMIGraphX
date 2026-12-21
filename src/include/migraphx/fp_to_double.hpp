@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -41,7 +41,12 @@ struct module;
 struct MIGRAPHX_EXPORT fp_to_double
 {
     std::set<shape::type_t> convert_fp_types = {shape::type_t::half_type,
-                                                shape::type_t::float_type};
+                                                shape::type_t::bf16_type,
+                                                shape::type_t::float_type,
+                                                shape::type_t::fp8e4m3fnuz_type,
+                                                shape::type_t::fp8e4m3fn_type,
+                                                shape::type_t::fp8e5m2_type,
+                                                shape::type_t::fp8e5m2fnuz_type};
     std::string name() const { return "fp_to_double"; }
     void apply(module_pass_manager& mpm) const;
 };

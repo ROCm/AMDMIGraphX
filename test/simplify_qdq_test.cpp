@@ -194,6 +194,78 @@ TEST_CASE(remove_qdq_pad_without_pack_not_removed)
     EXPECT(m1 == m2);
 }
 
+TEST_CASE(remove_qdq_pack_with_converts)
+{
+    // The path that fp_to_double produces for an MXFP4 pair
+    migraphx::shape input_shape{migraphx::shape::float_type, {4, 3}};
+    migraphx::shape output_shape{migraphx::shape::double_type, {4, 3}};
+
+    migraphx::module m1;
+    {
+        auto a     = m1.add_parameter("a", input_shape);
+        auto b     = m1.add_parameter("b", output_shape);
+        auto scale = m1.add_parameter("scale", output_shape);
+
+        auto ad = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::double_type}}), a);
+        auto q = m1.add_instruction(
+            migraphx::make_op("quantizelinear", {{"out_type", migraphx::shape::float_type}}),
+            ad,
+            scale);
+        auto qd = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::double_type}}), q);
+        auto pad     = m1.add_instruction(migraphx::make_op("pad", {{"pads", {0, 0, 0, 1}}}), qd);
+        auto pack    = m1.add_instruction(migraphx::make_op("pack_fp4"), pad);
+        auto unpack  = m1.add_instruction(migraphx::make_op("unpack_fp4"), pack);
+        auto unpackd = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::double_type}}), unpack);
+        auto slice = m1.add_instruction(
+            migraphx::make_op("slice", {{"axes", {1}}, {"starts", {0}}, {"ends", {3}}}), unpackd);
+        auto dq  = m1.add_instruction(migraphx::make_op("dequantizelinear"), slice, scale);
+        auto add = m1.add_instruction(migraphx::make_op("add"), dq, b);
+        m1.add_return({add});
+    }
+    migraphx::run_passes(m1, {migraphx::simplify_qdq{.remove_qdq_only = true}});
+
+    migraphx::module m2;
+    {
+        auto a = m2.add_parameter("a", input_shape);
+        auto b = m2.add_parameter("b", output_shape);
+        m2.add_parameter("scale", output_shape);
+
+        auto ad = m2.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::double_type}}), a);
+        auto add = m2.add_instruction(migraphx::make_op("add"), ad, b);
+        m2.add_return({add});
+    }
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(remove_qdq_convert_without_pack_not_removed)
+{
+    // convert is only skipped as part of an MXFP4 pack/unpack path, so q -> convert -> dq stays.
+    migraphx::shape input_shape{migraphx::shape::float_type, {4, 4}};
+
+    migraphx::module m1;
+    {
+        auto a     = m1.add_parameter("a", input_shape);
+        auto b     = m1.add_parameter("b", input_shape);
+        auto scale = m1.add_literal(0.5f);
+        auto zero  = m1.add_literal(std::int8_t{0});
+
+        auto q    = add_quantize_op(m1, "quantizelinear", a, scale, zero);
+        auto conv = m1.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::int8_type}}), q);
+        auto dq  = add_quantize_op(m1, "dequantizelinear", conv, scale, zero);
+        auto add = m1.add_instruction(migraphx::make_op("add"), dq, b);
+        m1.add_return({add});
+    }
+    migraphx::module m2 = m1;
+
+    migraphx::run_passes(m1, {migraphx::simplify_qdq{.remove_qdq_only = true}});
+    EXPECT(m1 == m2);
+}
+
 TEST_CASE(remove_qdq_pack_shape_mismatch_not_removed)
 {
     // The pad is not sliced off after unpack_fp4, so bypassing the pair would change the shape.

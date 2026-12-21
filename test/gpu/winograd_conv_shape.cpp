@@ -27,7 +27,7 @@
 #include <migraphx/instruction.hpp>
 #include <migraphx/generate.hpp>
 #include <migraphx/make_op.hpp>
-#include <migraphx/gpu/target.hpp> // links migraphx_gpu so gpu::winograd_conv is registered
+#include <migraphx/register_target.hpp>
 
 // gpu::winograd_conv::compute_shape derives the output channel count K from the
 // weight literal's shape, whose axis order depends on the store layout the host
@@ -185,4 +185,10 @@ TEST_CASE(batch_and_spatial_preserved)
     EXPECT(s.lens() == lens_t{4, 256, 30, 40});
 }
 
-int main(int argc, const char* argv[]) { test::run(argc, argv); }
+int main(int argc, const char* argv[])
+{
+    // Loads migraphx_gpu so gpu::winograd_conv is registered. Windows does not load a library
+    // that the test only links to without using one of its symbols.
+    migraphx::make_target("gpu");
+    test::run(argc, argv);
+}

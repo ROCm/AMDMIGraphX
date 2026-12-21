@@ -83,7 +83,7 @@ struct pointwise
                      const std::vector<argument>& args,
                      const std::vector<module_ref>& mods,
                      const std::function<std::vector<argument>(
-                         module_ref&, const std::unordered_map<std::string, argument>&)>& run) const
+                         module_ref&, const std::unordered_map<std::string, argument>&)>&) const
     {
         argument output{output_shape};
         auto* pm    = mods.front();
@@ -100,7 +100,8 @@ struct pointwise
                 std::inserter(params, params.end()),
                 [&](auto&& name, auto&& arg) { return std::make_pair(name, arg.element(i)); });
 
-            auto results = run(pm, params);
+            // The run function shares its results between calls, so it cannot be used in parallel
+            auto results = pm->eval(params);
             assert(results.size() == output.get_sub_objects().size() or
                    (results.size() == 1 and output.get_sub_objects().empty()));
             std::vector<argument> outputs;

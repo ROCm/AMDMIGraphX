@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
+#include <exception>
 #include <functional>
 #include <iostream>
 #include <sstream>
@@ -829,6 +830,15 @@ struct driver
             catch(const failure_error&)
             {
             }
+#ifdef _WIN32
+            // Windows ends the test without showing the message of an uncaught exception
+            catch(const std::exception& e)
+            {
+                out() << color::fg_red << "[  ERROR   ] " << color::reset
+                      << "Uncaught exception: " << e.what() << std::endl;
+                throw;
+            }
+#endif
         }
         auto finish = std::chrono::steady_clock::now();
         auto elapsed_ms =

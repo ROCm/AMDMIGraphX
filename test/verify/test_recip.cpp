@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2022 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -26,6 +26,7 @@
 #include <migraphx/program.hpp>
 #include <migraphx/generate.hpp>
 #include <migraphx/make_op.hpp>
+#include <migraphx/common.hpp>
 
 struct test_recip : verify_program<test_recip>
 {
@@ -35,6 +36,10 @@ struct test_recip : verify_program<test_recip>
         auto* mm = p.get_main_module();
         migraphx::shape s{migraphx::shape::float_type, {3}};
         auto x = mm->add_parameter("x", s);
+        // The reciprocal of zero is not finite, which never passes the comparison
+        auto min_val = mm->add_literal(migraphx::literal{s.type(), {0.0625f}});
+        auto max_val = mm->add_literal(migraphx::literal{s.type(), {1.0f}});
+        x = migraphx::add_common_op(*mm, migraphx::make_op("clip"), {x, min_val, max_val});
         mm->add_instruction(migraphx::make_op("recip"), x);
         return p;
     }

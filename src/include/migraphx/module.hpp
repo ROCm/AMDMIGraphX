@@ -248,6 +248,11 @@ struct MIGRAPHX_EXPORT module
                                       compute_shapes_options options) const;
     std::vector<shape> compute_shapes(const std::vector<shape>& inputs) const;
 
+    /// Evaluate the module by itself, so it cannot use the results of a parent
+    /// module or operators that need a context. Safe to call from several
+    /// threads at once.
+    std::vector<argument> eval(const parameter_map& params) const;
+
     std::vector<shape> get_output_shapes() const;
 
     instruction_ref validate() const;

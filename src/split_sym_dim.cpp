@@ -2362,31 +2362,6 @@ struct clone_context
                 });
     }
 
-    // An operation outside every block, such as a gather of fixed rows along a variable axis, can
-    // be absorbed into a block clone. Pad its dynamic inputs with the fill planned for each operand
-    // so the clone stays static. An operand that needs a runtime mask keeps the runtime extent.
-    void pad_absorbed_inputs(const symbolic_op_info& info, std::vector<instruction_ref>& args)
-    {
-        // Without a freezer every input is data, so the arguments line up with the operands.
-        assert(info.operands.size() == args.size());
-        if(any_of(views::zip(args, info.operands), unpack([](auto arg, const auto& operand) {
-                      return arg->get_shape().dynamic() and not operand.masks.empty();
-                  })))
-            return;
-        std::transform(args.begin(),
-                       args.end(),
-                       info.operands.begin(),
-                       args.begin(),
-                       [&](instruction_ref arg, const operand_plan& operand) {
-                           const auto& s = arg->get_shape();
-                           if(not s.dynamic() or s.type() == shape::tuple_type)
-                               return arg;
-                           return get_or_add_pad(
-                               make_op("fixed_pad", {{"value", operand.pad_value.value_or(0.0f)}}),
-                               arg);
-                       });
-    }
-
     instruction_ref add_instruction(instruction_ref source,
                                     const padding_variant_plan* padding_variant,
                                     std::size_t variant_step)
@@ -2403,8 +2378,6 @@ struct clone_context
                        [&](const sliced_value& input) { return values->at(input); });
         if(clone_info != nullptr)
             apply_input_padding(source, *clone_info, padding_variant, variant_step, args);
-        else if(plan != nullptr and plan->info.supported and not plan->info.freezer)
-            pad_absorbed_inputs(plan->info, args);
 
         op_freezer freezer;
         if(plan != nullptr)
@@ -2563,31 +2536,30 @@ struct block_frame
             {
                 if(contains(planned_instructions, input.source))
                     add_required_output(plans, std::move(input));
-                else if(contains(body_instructions, input.source))
-                    add_planned_sources(
-                        plans, planned_instructions, body_instructions, input.source);
+                else if(contains(body_instructions, input.source) and
+                        reads_planned(planned_instructions, body_instructions, input.source))
+                    add_required_output(plans, {{}, input.source, {}});
             }
     }
 
-    // An instruction outside every block (such as a fixed-shape gather of one row) can be
-    // absorbed into this block and also into a consumer block, which recomputes it from the full
-    // outputs of the planned instructions it reads. Expose those full outputs from this block.
-    void add_planned_sources(const symbolic_op_plans& plans,
-                             const std::unordered_set<instruction_ref>& planned_instructions,
-                             const std::unordered_set<instruction_ref>& body_instructions,
-                             instruction_ref absorbed)
+    // An instruction outside every block, such as a fixed-shape gather of one row, can be absorbed
+    // into this block. If it reads a planned instruction, no other block can recompute it, so a
+    // consumer elsewhere reads it as an output of this block. Literals and the like are recomputed.
+    static bool reads_planned(const std::unordered_set<instruction_ref>& planned_instructions,
+                              const std::unordered_set<instruction_ref>& body_instructions,
+                              instruction_ref absorbed)
     {
-        std::unordered_set<instruction_ref> visited;
-        fix([&](auto self, instruction_ref ins) {
-            if(not visited.insert(ins).second)
-                return;
-            for(auto input : ins->inputs())
-            {
-                if(contains(planned_instructions, input))
-                    add_required_output(plans, {{}, input, {}});
-                else if(contains(body_instructions, input))
-                    self(input);
-            }
+        std::unordered_map<instruction_ref, bool> cache;
+        return fix<bool>([&](auto self, instruction_ref ins) -> bool {
+            auto cached = cache.find(ins);
+            if(cached != cache.end())
+                return cached->second;
+            bool result = any_of(ins->inputs(), [&](auto input) {
+                return contains(planned_instructions, input) or
+                       (contains(body_instructions, input) and self(input));
+            });
+            cache.emplace(ins, result);
+            return result;
         })(absorbed);
     }
 
@@ -2668,10 +2640,12 @@ struct block_frame
             MIGRAPHX_THROW("SPLIT_SYM_DIM: failed to collect every block input");
     }
 
+    // Values an earlier block already produced are read as inputs instead of being absorbed.
     void collect_body(instruction_ref ins,
                       const block_dependency_graph& graph,
                       const symbolic_op_plans& plans,
                       const std::unordered_set<instruction_ref>& planned_instructions,
+                      const std::unordered_map<instruction_ref, instruction_ref>& produced,
                       std::unordered_set<instruction_ref>& body_instructions)
     {
         if(not body_instructions.insert(ins).second)
@@ -2681,8 +2655,10 @@ struct block_frame
             force_static_parameters = true;
         auto ins_inputs = plans.clone_inputs_for(ins, graph.is_planned(ins));
         for(const auto& input : ins_inputs)
-            if(graph.assignment.is_absorbable(input.source, planned_instructions, plans))
-                collect_body(input.source, graph, plans, planned_instructions, body_instructions);
+            if(not contains(produced, input.source) and
+               graph.assignment.is_absorbable(input.source, planned_instructions, plans))
+                collect_body(
+                    input.source, graph, plans, planned_instructions, produced, body_instructions);
         for(auto input : ins_inputs)
             add_input(std::move(input));
         // Keep projections of a cloned tuple in the body so select_module exposes flat outputs.
@@ -2690,7 +2666,8 @@ struct block_frame
         {
             for(auto output : ins->outputs())
                 if(output->name() == "get_tuple_elem" and not graph.is_planned(output))
-                    collect_body(output, graph, plans, planned_instructions, body_instructions);
+                    collect_body(
+                        output, graph, plans, planned_instructions, produced, body_instructions);
         }
     }
 
@@ -2720,7 +2697,8 @@ struct block_frame
                       const block_dependency_graph& graph,
                       const symbolic_op_plans& plans,
                       std::size_t block_number,
-                      const std::unordered_map<sym::expr, instruction_ref>& root_sources)
+                      const std::unordered_map<sym::expr, instruction_ref>& root_sources,
+                      const std::unordered_map<instruction_ref, instruction_ref>& produced)
     {
         auto planned_instructions = block.instructions();
 
@@ -2728,7 +2706,7 @@ struct block_frame
         std::unordered_set<instruction_ref> body_instructions;
         for(const auto* plan : block.ops)
             result.collect_body(
-                plan->info.ins, graph, plans, planned_instructions, body_instructions);
+                plan->info.ins, graph, plans, planned_instructions, produced, body_instructions);
 
         std::size_t next_input = 0;
         while(next_input < result.inputs.size())
@@ -2736,7 +2714,8 @@ struct block_frame
             auto source       = result.inputs.at(next_input++).clone_value.source;
             auto source_block = graph.find_block(source);
             if(source_block == block_number and not contains(body_instructions, source))
-                result.collect_body(source, graph, plans, planned_instructions, body_instructions);
+                result.collect_body(
+                    source, graph, plans, planned_instructions, produced, body_instructions);
         }
         auto module_instructions = iterator_for(m);
         std::copy_if(module_instructions.begin(),
@@ -2969,7 +2948,8 @@ void specialize_blocks(module_pass_manager& mpm,
     auto block_numbers = range(blocks.size());
     for(auto&& [block_number, block] : views::zip(block_numbers, blocks))
     {
-        auto frame = block_frame::build(m, block, graph, plans, block_number, root_sources);
+        auto frame = block_frame::build(
+            m, block, graph, plans, block_number, root_sources, replacements.values);
         if(not frame.has_value())
             continue;
         replacements.current_block = block_number;

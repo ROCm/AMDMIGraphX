@@ -27,8 +27,8 @@
 #include <migraphx/program.hpp>
 #include <migraphx/sym.hpp>
 
-struct test_split_sym_dim_exposes_sources_of_value_absorbed_by_two_blocks
-    : verify_program<test_split_sym_dim_exposes_sources_of_value_absorbed_by_two_blocks>
+struct test_split_sym_dim_exports_value_absorbed_by_two_blocks
+    : verify_program<test_split_sym_dim_exports_value_absorbed_by_two_blocks>
 {
     migraphx::program create_program() const
     {

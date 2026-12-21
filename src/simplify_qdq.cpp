@@ -861,12 +861,16 @@ struct match_find_mx_quantizable_ops
         else if(qop->name() == "dot")
         {
             // For constant operands the repack is folded at compile time. An operand is repacked
-            // unless its packed axis is known to be K.
+            // unless its packed axis is K and K is the axis with stride 1, which is the axis mlir
+            // tells rocMLIR is packed.
+            auto needs_repack = [&](const fp4_operand& fp4, instruction_ref arg, std::size_t k) {
+                return fp4.is_fp4 and (fp4.packed_axis != k or arg->get_shape().strides()[k] != 1);
+            };
             if(pack_along_k)
             {
-                if(fp4_1.is_fp4 and fp4_1.packed_axis != ndim - 1)
+                if(needs_repack(fp4_1, qop_args[0], ndim - 1))
                     qop_args[0] = pack_fp4_along_k(m, qop, qop_args[0], ndim - 1);
-                if(fp4_2.is_fp4 and fp4_2.packed_axis != ndim - 2)
+                if(needs_repack(fp4_2, qop_args[1], ndim - 2))
                     qop_args[1] = pack_fp4_along_k(m, qop, qop_args[1], ndim - 2);
             }
             auto gemm = m.insert_instruction(qop, migraphx::make_op("quant_dot"), qop_args);

@@ -54,6 +54,7 @@ Full documentation for MIGraphX is available at
 * Fixed a parse failure in `HardSigmoid` and `HardSwish` when an input has a dynamic shape (#5701).
 * Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
 * Fixed GPU compilation failures when a `concat` takes the same `pointwise` input more than once: `fuse_concat` now reuses the cloned pointwise submodule instead of creating duplicate modules with the same name, and the GPU `fused_concat` JIT compiler emits each pointwise helper once and delimits generated parameter names to avoid index collisions (#5712).
+* Fixed incorrect output (for example, rows that are all 0) from layer norm, group norm and instance norm in models compiled with `quantize_fp16` (`--fp16`). The variance `mean(x*x) - mean(x)^2` is now calculated in float for low precision types. In the eager compile mode, rows with values more than 256 in magnitude can still be 0 (#5714).
 
 ### Optimized
 

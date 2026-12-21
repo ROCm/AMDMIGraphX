@@ -221,7 +221,7 @@ struct weights_writer
 
 struct gpu_literal
 {
-    argument data{};
+    literal data{};
     bool host = false;
     // Set when the data is in a weights file instead of data; an empty data carries no shape
     std::string key{};
@@ -289,13 +289,18 @@ struct gpu_literal
 
     void finalize(context& ctx, const shape&, const std::vector<shape>&)
     {
-        auto d = data;
-        if(d.empty())
-            d = load_data_from_file(ctx);
+        if(data.empty())
+        {
+            auto d   = load_data_from_file(ctx);
+            gpu_data = host ? register_on_gpu(d) : to_gpu(d);
+            return;
+        }
+        // Registered host memory is writable, so it cannot be the literal's own buffer
         if(host)
-            gpu_data = register_on_gpu(d);
+            gpu_data = register_on_gpu(data.get_argument());
         else
-            gpu_data = to_gpu(d);
+            gpu_data = {data.get_shape(),
+                        write_to_gpu(data.data(), data.get_shape().bytes(), false)};
     }
 
     friend std::ostream& operator<<(std::ostream& os, const gpu_literal& x)
@@ -654,7 +659,7 @@ void write_literals::apply(module& m) const
         }
         else
         {
-            lit.data = ins->get_literal().get_argument();
+            lit.data = ins->get_literal();
         }
         if(staged)
         {

@@ -27,8 +27,10 @@
 #include <migraphx/make_op.hpp>
 #include <migraphx/module.hpp>
 #include <migraphx/pass_manager.hpp>
+#include <migraphx/program.hpp>
 #include <migraphx/sym.hpp>
 #include <test.hpp>
+#include <limits>
 
 static void run_pass(migraphx::module& m)
 {
@@ -447,6 +449,148 @@ TEST_CASE(fold_leaves_static_add)
     }
     migraphx::module m2 = m1;
     run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(fold_add_of_static_sum_of_zeros)
+{
+    // The sum of zero literals is static, so it is left as is and the outer add relies on the sum
+    // being zero
+    using dd = migraphx::shape::dynamic_dimension;
+    auto n   = migraphx::sym::var("n", {1, 16});
+    migraphx::shape s{migraphx::shape::float_type, {dd{n}, dd{migraphx::sym::lit(4)}}};
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto zero1 = m1.add_literal(migraphx::literal{{migraphx::shape::float_type, {1}}, {0}});
+        auto zero2 = m1.add_literal(migraphx::literal{{migraphx::shape::float_type, {1}}, {0}});
+        auto sum   = m1.add_instruction(migraphx::make_op("add"), zero1, zero2);
+        auto bsum  = m1.add_instruction(migraphx::make_op("multibroadcast"), sum, x);
+        auto add   = m1.add_instruction(migraphx::make_op("add"), x, bsum);
+        m1.add_return({add});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x = m2.add_parameter("x", s);
+        m2.add_return({x});
+    }
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(fold_add_tries_both_operands)
+{
+    // The broadcast zero has a broadcast layout, so the add is replaced by the other zero term
+    using dd = migraphx::shape::dynamic_dimension;
+    auto n   = migraphx::sym::var("n", {1, 16});
+    migraphx::shape s{migraphx::shape::float_type, {dd{n}, dd{migraphx::sym::lit(4)}}};
+    auto make_bzero = [&](migraphx::module& m, auto p) {
+        auto zero = m.add_literal(migraphx::literal{{migraphx::shape::float_type, {1}}, {0}});
+        return m.add_instruction(
+            migraphx::make_op("multibroadcast",
+                              {{"out_dyn_dims", migraphx::to_value(s.dyn_dims())}}),
+            zero,
+            p);
+    };
+    migraphx::module m1;
+    {
+        auto p     = m1.add_parameter("p", s);
+        auto bzero = make_bzero(m1, p);
+        auto mul   = m1.add_instruction(migraphx::make_op("mul"), p, bzero);
+        auto add   = m1.add_instruction(migraphx::make_op("add"), bzero, mul);
+        m1.add_return({add});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto p     = m2.add_parameter("p", s);
+        auto bzero = make_bzero(m2, p);
+        auto mul   = m2.add_instruction(migraphx::make_op("mul"), p, bzero);
+        m2.add_return({mul});
+    }
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(fold_keeps_subnormal_literal)
+{
+    // The smallest subnormal is not zero
+    using dd = migraphx::shape::dynamic_dimension;
+    auto n   = migraphx::sym::var("n", {1, 16});
+    migraphx::shape s{migraphx::shape::float_type, {dd{n}, dd{migraphx::sym::lit(4)}}};
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto tiny  = m1.add_literal(migraphx::literal{{migraphx::shape::float_type, {1}},
+                                                      {std::numeric_limits<float>::denorm_min()}});
+        auto btiny = m1.add_instruction(migraphx::make_op("multibroadcast"), tiny, x);
+        auto add   = m1.add_instruction(migraphx::make_op("add"), x, btiny);
+        m1.add_return({add});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(fold_add_of_parent_zero_literal)
+{
+    // A submodule adds a zero literal of its parent module
+    using dd = migraphx::shape::dynamic_dimension;
+    auto n   = migraphx::sym::var("n", {1, 16});
+    migraphx::shape s{migraphx::shape::float_type, {dd{n}, dd{migraphx::sym::lit(4)}}};
+    migraphx::program p1;
+    auto* sm1 = p1.create_module("sub");
+    {
+        auto zero = p1.get_main_module()->add_literal(
+            migraphx::literal{{migraphx::shape::float_type, {1}}, {0}});
+        auto x     = sm1->add_parameter("x", s);
+        auto bzero = sm1->add_instruction(migraphx::make_op("multibroadcast"), zero, x);
+        auto add   = sm1->add_instruction(migraphx::make_op("add"), x, bzero);
+        sm1->add_return({add});
+    }
+    run_pass(*sm1);
+
+    migraphx::program p2;
+    auto* sm2 = p2.create_module("sub");
+    {
+        auto x = sm2->add_parameter("x", s);
+        sm2->add_return({x});
+    }
+    EXPECT(*sm1 == *sm2);
+}
+
+TEST_CASE(fold_leaves_static_add_beside_symbolic_add)
+{
+    // Only the symbolic add folds; the static one is left to simplify_algebra
+    using dd = migraphx::shape::dynamic_dimension;
+    auto n   = migraphx::sym::var("n", {1, 16});
+    migraphx::shape s{migraphx::shape::float_type, {dd{n}, dd{migraphx::sym::lit(4)}}};
+    migraphx::shape static_s{migraphx::shape::float_type, {3, 4}};
+    migraphx::module m1;
+    {
+        auto x     = m1.add_parameter("x", s);
+        auto p     = m1.add_parameter("p", static_s);
+        auto zero  = m1.add_literal(migraphx::literal{{migraphx::shape::float_type, {1}}, {0}});
+        auto bzero = m1.add_instruction(migraphx::make_op("multibroadcast"), zero, x);
+        auto add   = m1.add_instruction(migraphx::make_op("add"), x, bzero);
+        auto static_bzero =
+            m1.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {3, 4}}}), zero);
+        auto static_add = m1.add_instruction(migraphx::make_op("add"), p, static_bzero);
+        m1.add_return({add, static_add});
+    }
+    run_pass(m1);
+
+    migraphx::module m2;
+    {
+        auto x    = m2.add_parameter("x", s);
+        auto p    = m2.add_parameter("p", static_s);
+        auto zero = m2.add_literal(migraphx::literal{{migraphx::shape::float_type, {1}}, {0}});
+        auto static_bzero =
+            m2.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {3, 4}}}), zero);
+        auto static_add = m2.add_instruction(migraphx::make_op("add"), p, static_bzero);
+        m2.add_return({x, static_add});
+    }
     EXPECT(m1 == m2);
 }
 

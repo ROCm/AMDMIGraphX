@@ -25,11 +25,9 @@
 #include <migraphx/instruction.hpp>
 #include <migraphx/iterator_for.hpp>
 #include <migraphx/literal.hpp>
-#include <migraphx/matcher.hpp>
 #include <migraphx/module.hpp>
 #include <migraphx/ranges.hpp>
 #include <algorithm>
-#include <optional>
 #include <unordered_map>
 
 namespace migraphx {
@@ -44,8 +42,8 @@ struct zero_info
 };
 
 // Only the first input of a broadcast carries values; the others supply its output shape.
-static zero_info
-find_zero(module& m, instruction_ref ins, std::unordered_map<instruction_ref, zero_info>& cache)
+static zero_info find_zero(instruction_ref ins,
+                           std::unordered_map<instruction_ref, zero_info>& cache)
 {
     if(auto it = cache.find(ins); it != cache.end())
         return it->second;
@@ -53,11 +51,15 @@ find_zero(module& m, instruction_ref ins, std::unordered_map<instruction_ref, ze
     const auto& name = ins->name();
     if(name == "@literal")
     {
-        // fp4x2 and tuple literals cannot be visited
+        // Exact zeros only, so a subnormal term is kept. The literal is read directly because a
+        // submodule can use a literal of its parent module. fp4x2 and tuple literals cannot be
+        // visited.
         const auto t = ins->get_shape().type();
-        result.zero =
-            t != shape::fp4x2_type and t != shape::tuple_type and
-            match::instruction_matches(m, ins, match::has_value(0.0f, {.atol = 0, .rtol = 0}));
+        if(t != shape::fp4x2_type and t != shape::tuple_type)
+            ins->get_literal().visit([&](auto v) {
+                result.zero = std::all_of(
+                    v.begin(), v.end(), [](auto x) { return static_cast<double>(x) == 0.0; });
+            });
     }
     else if(contains({"broadcast",
                       "multibroadcast",
@@ -75,22 +77,21 @@ find_zero(module& m, instruction_ref ins, std::unordered_map<instruction_ref, ze
                       "reduce_sum"},
                      name))
     {
-        result = find_zero(m, ins->inputs().front(), cache);
+        result = find_zero(ins->inputs().front(), cache);
     }
     else if(name == "mul")
     {
         // A product is zero when one of its factors is
         const auto& inputs = ins->inputs();
-        auto factor        = std::find_if(inputs.begin(), inputs.end(), [&](auto input) {
-            return find_zero(m, input, cache).zero;
-        });
+        auto factor        = std::find_if(
+            inputs.begin(), inputs.end(), [&](auto input) { return find_zero(input, cache).zero; });
         if(factor != inputs.end())
-            result = find_zero(m, *factor, cache);
+            result = find_zero(*factor, cache);
     }
     else if(contains({"add", "sub"}, name))
     {
         result.zero = std::all_of(ins->inputs().begin(), ins->inputs().end(), [&](auto input) {
-            auto info = find_zero(m, input, cache);
+            auto info = find_zero(input, cache);
             result.symbolic |= info.symbolic;
             return info.zero;
         });
@@ -113,24 +114,18 @@ void fold_symbolic_zeros::apply(module& m) const
     {
         if(not contains({"add", "sub"}, ins->name()))
             continue;
-        const auto& inputs = ins->inputs();
-        std::optional<instruction_ref> x;
-        auto zero = find_zero(m, inputs.back(), cache);
-        if(zero.zero)
-        {
-            x = inputs.front();
-        }
-        else if(ins->name() == "add")
-        {
-            zero = find_zero(m, inputs.front(), cache);
-            if(zero.zero)
-                x = inputs.back();
-        }
         // A zero computed only from static values is left to simplify_algebra, which runs after
         // simplify_qdq. x replaces the result only with the same shape, so users keep their layout.
-        if(x.has_value() and (zero.symbolic or ins->get_shape().symbolic()) and
-           (*x)->get_shape() == ins->get_shape())
-            m.replace_instruction(ins, *x);
+        auto folds_to = [&](instruction_ref zero_ins, instruction_ref x) {
+            auto zero = find_zero(zero_ins, cache);
+            return zero.zero and (zero.symbolic or ins->get_shape().symbolic()) and
+                   x->get_shape() == ins->get_shape();
+        };
+        const auto& inputs = ins->inputs();
+        if(folds_to(inputs.back(), inputs.front()))
+            m.replace_instruction(ins, inputs.front());
+        else if(ins->name() == "add" and folds_to(inputs.front(), inputs.back()))
+            m.replace_instruction(ins, inputs.back());
     }
 }
 

@@ -349,7 +349,9 @@ struct pipeline_factory
             enable_pass(not gpu::gfx_has_fp8ocp_intrinsics(*get_context()) and
                             gpu::gfx_has_fp8fnuz_intrinsics(*get_context()),
                         dead_code_elimination{}),
-            simplify_qdq{.use_mx_quant = gpu::gfx_has_mx_intrinsics(*get_context())},
+            simplify_qdq{.use_mx_quant =
+                             mlir_enabled() and gpu::gfx_has_mx_intrinsics(*get_context()),
+                         .mx_pack_along_k = gpu::gfx_needs_k_packed_fp4(*get_context())},
             enable_pass(not mlir_enabled(), rewrite_quantization{}),
             dead_code_elimination{},
             eliminate_data_type_for_gpu{.disable_64bit = options.fast_math, .ctx = get_context()},
@@ -376,6 +378,11 @@ struct pipeline_factory
         const bool missing_fp32_mma =
             starts_with(gfx_name, "gfx11") or starts_with(gfx_name, "gfx12");
         const bool bf16_missing_valu = not starts_with(gfx_name, "gfx125");
+        // channels_auto weighs layout copies by bytes only where that rule was measured to
+        // help (gfx1100/gfx1151, #5503). Elsewhere it counts copies: on gfx90a, weighing by
+        // bytes picks NCHW for inception_v3 and loses 13-22% (ROCM-35992).
+        const bool layout_copies_by_bytes =
+            starts_with(gfx_name, "gfx11") or starts_with(gfx_name, "gfx12");
         return {
             rewrite_convolution{},
             dead_code_elimination{},
@@ -383,7 +390,8 @@ struct pipeline_factory
             optimize_module{},
             layout_convolution{.order                          = backend_opts.convolution_layout,
                                .output_channels_last_threshold = missing_fp32_mma ? 8u : 0u,
-                               .output_channels_last_types     = {shape::float_type}},
+                               .output_channels_last_types     = {shape::float_type},
+                               .weigh_copies_by_bytes          = layout_copies_by_bytes},
             dead_code_elimination{},
             enable_pass(disabled(MIGRAPHX_ENABLE_FULL_DYNAMIC{}), fuse_horizontal{}),
             dead_code_elimination{},
@@ -395,12 +403,13 @@ struct pipeline_factory
             rewrite_reduce{.enable_skinny_dot = backend_opts.enable_skinny_dot,
                            .fast_math         = options.fast_math},
             rewrite_topk{},
-            rewrite_low_precision{},
             enable_pass(enabled(MIGRAPHX_ENABLE_REWRITE_DOT{}), rewrite_dot{}),
             dead_code_elimination{},
             enable_pass(bf16_missing_valu, promote_storage_type{{shape::bf16_type}}),
             dead_code_elimination{},
             propagate_precision{},
+            dead_code_elimination{},
+            rewrite_low_precision{},
             dead_code_elimination{},
             simplify_reshapes{.enable_op_shape_transform_op = true},
             dead_code_elimination{},

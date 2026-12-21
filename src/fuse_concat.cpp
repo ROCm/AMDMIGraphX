@@ -32,6 +32,7 @@
 #include <migraphx/matcher.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/register_op.hpp>
+#include <unordered_map>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -137,6 +138,37 @@ struct concat_counter
             MIGRAPHX_THROW("Invalid counter");
         return N + Max * (*counter)++;
     }
+
+    std::vector<module_ref> create_concat_module_inputs(module_pass_manager& mpm,
+                                                        instruction_ref concat_ins) const
+    {
+        std::vector<module_ref> module_inputs;
+        std::unordered_map<module_ref, module_ref> cloned_mods;
+        auto module_prefix = mpm.get_module().name() + ":";
+        std::transform(concat_ins->inputs().begin(),
+                       concat_ins->inputs().end(),
+                       std::back_inserter(module_inputs),
+                       [&](instruction_ref input) {
+                           if(is_fusable_pointwise(input))
+                           {
+                               // Reuse the cloned submodule when the same pointwise input appears
+                               // multiple times in a concat, since create_module requires unique
+                               // names.
+                               auto* pm         = input->module_inputs().front();
+                               auto [it, added] = cloned_mods.emplace(pm, nullptr);
+                               if(added)
+                                   it->second = mpm.create_module("concat:" + pm->name(), *pm);
+                               return it->second;
+                           }
+                           auto* pm = mpm.create_module(module_prefix + "concat:noop" +
+                                                        std::to_string(get_noop_counter()));
+                           auto x   = pm->add_parameter("x0", shape{input->get_shape().type()});
+                           pm->add_return({x});
+                           pm->set_bypass();
+                           return pm;
+                       });
+        return module_inputs;
+    }
 };
 
 struct find_concat_pointwise : concat_counter<0>
@@ -170,24 +202,8 @@ struct find_concat_pointwise : concat_counter<0>
         {
             return;
         }
-        std::vector<module_ref> module_inputs;
+        auto module_inputs = create_concat_module_inputs(mpm, concat_ins);
         auto module_prefix = mpm.get_module().name() + ":";
-        std::transform(concat_ins->inputs().begin(),
-                       concat_ins->inputs().end(),
-                       std::back_inserter(module_inputs),
-                       [&](instruction_ref input) {
-                           if(is_fusable_pointwise(input))
-                           {
-                               auto* pm = input->module_inputs().front();
-                               return mpm.create_module("concat:" + pm->name(), *pm);
-                           }
-                           auto* pm = mpm.create_module(module_prefix + "concat:noop" +
-                                                        std::to_string(get_noop_counter()));
-                           auto x   = pm->add_parameter("x0", shape{input->get_shape().type()});
-                           pm->add_return({x});
-                           pm->set_bypass();
-                           return pm;
-                       });
         auto* post_pm =
             mpm.create_module(module_prefix + "noop:concat" + std::to_string(get_noop_counter()));
         auto x = post_pm->add_parameter("!x0", shape{concat_ins->get_shape().type()});
@@ -232,25 +248,7 @@ struct find_pointwise_concat_pointwise : concat_counter<1>
                      std::back_inserter(inputs),
                      [&](auto input) { return input != concat_ins; });
 
-        std::vector<module_ref> module_inputs;
-        auto module_prefix = mpm.get_module().name() + ":";
-        std::transform(concat_ins->inputs().begin(),
-                       concat_ins->inputs().end(),
-                       std::back_inserter(module_inputs),
-                       [&](instruction_ref input) {
-                           if(is_fusable_pointwise(input))
-                           {
-                               auto* pm = input->module_inputs().front();
-                               return mpm.create_module("concat:" + pm->name(), *pm);
-                           }
-                           auto* pm = mpm.create_module(module_prefix + "concat:noop" +
-                                                        std::to_string(get_noop_counter()));
-                           auto x   = pm->add_parameter("x0", shape{input->get_shape().type()});
-                           pm->add_return({x});
-                           pm->set_bypass();
-                           return pm;
-                       });
-
+        auto module_inputs             = create_concat_module_inputs(mpm, concat_ins);
         auto* post_pm                  = ins->module_inputs().front();
         auto* rm                       = mpm.create_module(post_pm->name() + ":concat", *post_pm);
         std::vector<std::string> names = rm->get_parameter_names();

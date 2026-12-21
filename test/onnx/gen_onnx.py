@@ -2800,6 +2800,72 @@ def conv_transpose_output_padding_test():
 
 
 @onnx_test()
+def conv_transpose_output_padding_pads_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [1, 1, 3, 3])
+    w = helper.make_tensor_value_info('w', TensorProto.FLOAT, [1, 2, 3, 3])
+    b = helper.make_tensor_value_info('b', TensorProto.FLOAT, [2])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [1, 2, 6, 6])
+
+    node = onnx.helper.make_node('ConvTranspose',
+                                 inputs=['x', 'w', 'b'],
+                                 outputs=['y'],
+                                 strides=[2, 2],
+                                 pads=[1, 1, 1, 1],
+                                 output_padding=[1, 1])
+
+    return ([node], [x, w, b], [y])
+
+
+@onnx_test()
+def conv_transpose_output_padding_pads_mixed_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [1, 1, 3, 3])
+    w = helper.make_tensor_value_info('w', TensorProto.FLOAT, [1, 2, 3, 3])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [1, 2, 6, 8])
+
+    node = onnx.helper.make_node('ConvTranspose',
+                                 inputs=['x', 'w'],
+                                 outputs=['y'],
+                                 strides=[2, 2],
+                                 pads=[1, 0, 1, 0],
+                                 output_padding=[1, 1])
+
+    return ([node], [x, w], [y])
+
+
+@onnx_test()
+def conv_transpose_output_padding_large_pads_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [1, 1, 1])
+    w = helper.make_tensor_value_info('w', TensorProto.FLOAT, [1, 1, 1])
+    b = helper.make_tensor_value_info('b', TensorProto.FLOAT, [1])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [1, 1, 2])
+
+    node = onnx.helper.make_node('ConvTranspose',
+                                 inputs=['x', 'w', 'b'],
+                                 outputs=['y'],
+                                 strides=[6],
+                                 pads=[2, 2],
+                                 output_padding=[5])
+
+    return ([node], [x, w, b], [y])
+
+
+@onnx_test()
+def conv_transpose_dyn_output_padding_pads_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [None, 1, 3, 3])
+    w = helper.make_tensor_value_info('w', TensorProto.FLOAT, [1, 2, 3, 3])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [None, 2, 6, 6])
+
+    node = onnx.helper.make_node('ConvTranspose',
+                                 inputs=['x', 'w'],
+                                 outputs=['y'],
+                                 strides=[2, 2],
+                                 pads=[1, 1, 1, 1],
+                                 output_padding=[1, 1])
+
+    return ([node], [x, w], [y])
+
+
+@onnx_test()
 def conv_transpose_output_padding_3d_test():
     x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [1, 1, 3, 3, 3])
     w = helper.make_tensor_value_info('w', TensorProto.FLOAT, [1, 2, 3, 3, 3])
@@ -21500,6 +21566,18 @@ def tile_test_3x2():
 
     return ([node], [x, y], [z],
             [helper.make_tensor('y', TensorProto.INT64, [2], [3, 2])])
+
+
+@onnx_test()
+def tile_dyn_input_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [None, 1, 2])
+    y = helper.make_tensor_value_info('y', TensorProto.INT64, [3])
+    z = helper.make_tensor_value_info('z', TensorProto.FLOAT, [None, 3, 4])
+
+    node = onnx.helper.make_node('Tile', inputs=['x', 'y'], outputs=['z'])
+
+    return ([node], [x, y], [z],
+            [helper.make_tensor('y', TensorProto.INT64, [3], [2, 3, 2])])
 
 
 @onnx_test()

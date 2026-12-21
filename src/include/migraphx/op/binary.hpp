@@ -30,6 +30,7 @@
 #include <migraphx/value.hpp>
 #include <migraphx/dyn_output.hpp>
 #include <migraphx/par.hpp>
+#include <migraphx/ranges.hpp>
 #include <migraphx/sym_argument.hpp>
 #include <migraphx/tensor_view.hpp>
 #include <algorithm>
@@ -103,10 +104,14 @@ struct binary : op_name<Derived>
     }
     value attributes() const { return base_attributes(); }
 
+    // A floating-point result keeps its values as well; convert checks that they are whole
+    // numbers before they become an integer again
     bool supports_symbolic_compute(const shape& output_shape,
                                    const std::vector<sym_argument>&) const
     {
-        return output_shape.type() == shape::int64_type;
+        return contains(
+            {shape::int64_type, shape::int32_type, shape::float_type, shape::double_type},
+            output_shape.type());
     }
 
     sym_argument symbolic_compute(const shape& output_shape,

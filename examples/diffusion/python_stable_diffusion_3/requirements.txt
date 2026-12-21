@@ -1,7 +1,7 @@
 #####################################################################################
 # The MIT License (MIT)
 #
-# Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -22,12 +22,12 @@
 # THE SOFTWARE.
 #####################################################################################
 
-diffusers==0.30.3
+diffusers==0.38.0
 einops==0.8.0
-onnx==1.17.0
-protobuf==5.28.3
-transformers==4.46.0
+onnx==1.21.0
+protobuf==5.29.6
+transformers==5.10.4
 tiktoken==0.8.0
-sentencepiece==0.2.0
+sentencepiece==0.2.1
 --extra-index-url https://test.pypi.org/simple
 hip-python-as-cuda

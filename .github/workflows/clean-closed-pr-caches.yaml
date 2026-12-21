@@ -14,30 +14,76 @@ jobs:
   cancel-runs:
     name: Cancel workflow runs of the closed PR
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       actions: write
+      pull-requests: read
+    outputs:
+      still-closed: ${{ steps.state.outputs.still-closed }}
     steps:
+      - name: Check that the PR is still closed
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # The PR may have been reopened before this job started; its new
+          # CI runs must not be cancelled.
+          state=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq .state)
+          if [ "${state}" = closed ]; then
+            echo "still-closed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "PR #${PR_NUMBER} is ${state} again; nothing to clean up."
+            echo "still-closed=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Cancel queued and in-progress runs
+        if: steps.state.outputs.still-closed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_LABEL: ${{ github.event.pull_request.head.label }}
+          CLOSED_AT: ${{ github.event.pull_request.closed_at }}
           SELF_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
+          # Other open PRs from the same head branch (for example the same
+          # fork branch opened against two base branches). Their runs cannot
+          # always be told apart from this PR's runs, so those are left alone.
+          OTHERS=$(gh api --paginate -X GET "repos/${REPO}/pulls" \
+            -f state=open -f head="${HEAD_LABEL}" -f per_page=100 \
+            --jq '.[].number' | jq -cs 'map(select(. != (env.PR_NUMBER | tonumber)))')
+          export OTHERS
+          if [ "${OTHERS}" != "[]" ]; then
+            echo "Open PRs from the same branch: ${OTHERS}. Runs that may belong to them are not cancelled."
+          fi
           # A run belongs to this PR when it was started by a pull_request*
-          # event for the PR's head branch in the PR's head repository. Runs
-          # from forks have an empty pull_requests list, so match on the head
-          # repository and branch; when the list is filled in, also require
-          # this PR number so other PRs from the same branch are left alone.
-          filter='.workflow_runs[]
+          # event for the PR's head branch in the PR's head repository, before
+          # the PR was closed. Runs from forks have an empty pull_requests
+          # list, so they are matched on the head repository and branch, and
+          # only when no other open PR uses that branch. When the list is
+          # filled in, it must name this PR and no other open PR.
+          # @tsv escapes tabs and newlines in the (PR-controlled) run name, so
+          # every output line is exactly one run.
+          # shellcheck disable=SC2016  # $others and $pr are jq variables
+          filter='(env.OTHERS | fromjson) as $others
+            | (env.PR_NUMBER | tonumber) as $pr
+            | .workflow_runs[]
             | select(.id != (env.SELF_RUN_ID | tonumber))
             | select(.event == "pull_request" or .event == "pull_request_review" or .event == "pull_request_review_comment")
             | select(.head_repository.full_name == env.HEAD_REPO)
-            | select((.pull_requests | length) == 0 or any(.pull_requests[]; .number == (env.PR_NUMBER | tonumber)))
-            | "\(.id)\t\(.name)\t\(.status)"'
+            | select(.created_at <= env.CLOSED_AT)
+            | select(if (.pull_requests | length) == 0
+                then ($others | length) == 0
+                else any(.pull_requests[]; .number == $pr)
+                  and all(.pull_requests[]; .number as $n | all($others[]; . != $n))
+                end)
+            | [.id, .name, .status] | @tsv'
           runs=$(
             for status in requested waiting pending queued in_progress; do
               gh api --paginate -X GET "repos/${REPO}/actions/runs" \
@@ -49,18 +95,41 @@ jobs:
             echo "No active workflow runs for PR #${PR_NUMBER}."
             exit 0
           fi
+          cancelled=()
           while IFS=$'\t' read -r id name status; do
+            [[ "${id}" =~ ^[0-9]+$ ]] || continue
             echo "Cancelling run ${id} (${name}, ${status})"
             # 409 means the run finished in the meantime.
-            gh api -X POST "repos/${REPO}/actions/runs/${id}/cancel" --silent \
-              || echo "::warning::Could not cancel run ${id} (${name})"
+            if gh api -X POST "repos/${REPO}/actions/runs/${id}/cancel" --silent; then
+              cancelled+=("${id}")
+            else
+              echo "::warning::Could not cancel run ${id} (${name})"
+            fi
           done <<< "${runs}"
+          # Cancelling is asynchronous, and cancelled jobs still run their
+          # if: always() steps, which save caches. Wait for the runs to finish
+          # so that delete-caches also removes the caches they save.
+          deadline=$((SECONDS + 20 * 60))
+          for id in "${cancelled[@]}"; do
+            until [ "$(gh api "repos/${REPO}/actions/runs/${id}" --jq .status)" = completed ]; do
+              if [ "${SECONDS}" -ge "${deadline}" ]; then
+                echo "::warning::Run ${id} has not finished 20 minutes after it was cancelled."
+                break
+              fi
+              sleep 20
+            done
+          done
 
   delete-caches:
     name: Delete caches of the closed PR
+    needs: cancel-runs
+    # Runs after the cancelled runs have finished. It also runs when
+    # cancel-runs failed, but not when the PR was reopened.
+    if: ${{ !cancelled() && needs.cancel-runs.outputs.still-closed != 'false' }}
     runs-on: ubuntu-latest
     permissions:
       actions: write
+      pull-requests: read
     steps:
       - name: Delete caches for refs/pull/<number>/merge
         env:
@@ -69,6 +138,11 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
+          state=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq .state)
+          if [ "${state}" != closed ]; then
+            echo "PR #${PR_NUMBER} is ${state} again; its caches are kept."
+            exit 0
+          fi
           ref="refs/pull/${PR_NUMBER}/merge"
           ids=$(gh api --paginate -X GET "repos/${REPO}/actions/caches" \
             -f ref="${ref}" -f per_page=100 --jq '.actions_caches[].id')

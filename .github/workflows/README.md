@@ -93,9 +93,9 @@ This workflow cleans up after a pull request is closed or merged: it stops the P
     The workflow is triggered by `pull_request_target` when a pull request is closed (including when it is merged). `pull_request_target` gives the token write access to Actions for PRs from forks too; the workflow never checks out or runs code from the pull request.
 
 - ## Jobs
-     - `cancel-runs`: cancels every queued or in-progress run started by the PR (`pull_request` and review events on the PR's head branch), so closing or merging a PR stops all of its workflows.
+     - `cancel-runs`: cancels every queued or in-progress run started by the PR before it was closed (`pull_request` and review events on the PR's head branch), so closing or merging a PR stops all of its workflows. It does nothing if the PR was reopened in the meantime, and it leaves alone runs that may belong to another open PR from the same branch. It then waits for the cancelled runs to finish, because their `if: always()` steps still save caches.
 
-     - `delete-caches`: deletes the Actions caches saved for `refs/pull/<number>/merge`.
+     - `delete-caches`: runs after `cancel-runs` and deletes the Actions caches saved for `refs/pull/<number>/merge`, unless the PR was reopened.
 
     For more details, please refer to the [clean-closed-pr-caches.yaml](https://github.com/ROCm/AMDMIGraphX/blob/develop/.github/workflows/clean-closed-pr-caches.yaml) file in the repository.
 

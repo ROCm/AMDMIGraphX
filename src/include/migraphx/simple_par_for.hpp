@@ -27,6 +27,7 @@
 #include <thread>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <mutex>
 #include <vector>
@@ -147,6 +148,38 @@ void simple_par_for(std::size_t n, F f)
 {
     const int min_grain = 8;
     simple_par_for(n, min_grain, f);
+}
+
+template <class F>
+void simple_par_for_dynamic_impl(std::size_t n, std::size_t threadsize, F f)
+{
+    assert(threadsize > 0);
+    std::atomic<std::size_t> next{0};
+    // One index for each thread, which runs until no thread has indices left to take
+    simple_par_for_impl(threadsize, threadsize, [&](std::size_t, std::size_t tid) {
+        try
+        {
+            for(auto i = next++; i < n; i = next++)
+                thread_invoke(i, tid, f);
+        }
+        catch(...)
+        {
+            // Leaves nothing for the other threads to take, so they stop as well
+            next = n;
+            throw;
+        }
+    });
+}
+
+// Runs f over [0, n) like simple_par_for, but a thread takes the next index each time it
+// finishes one, where simple_par_for gives every thread an equal share up front. Use it when
+// the indices take different amounts of time and each is long enough to outweigh an atomic
+// update.
+template <class F>
+void simple_par_for_dynamic(std::size_t n, F f)
+{
+    const auto threadsize = std::min<std::size_t>(std::thread::hardware_concurrency(), n);
+    simple_par_for_dynamic_impl(n, std::max<std::size_t>(1, threadsize), f);
 }
 
 } // namespace MIGRAPHX_INLINE_NS

@@ -44,6 +44,7 @@
 #include <migraphx/schedule.hpp>
 #include <migraphx/gpu/schedule_model.hpp>
 #include <migraphx/sqlite.hpp>
+#include <migraphx/stringutils.hpp>
 #include <migraphx/tmp_dir.hpp>
 #include <migraphx/value.hpp>
 #include <migraphx/gpu/compiler.hpp>
@@ -70,15 +71,25 @@ add_literal(migraphx::module& m, const migraphx::shape& s, unsigned long seed)
     return m.add_literal(migraphx::generate_literal(s, seed));
 }
 
+// The key the pass gives a literal
+static std::string literal_key(const migraphx::literal& l)
+{
+    const auto& s = l.get_shape();
+    return migraphx::md5({l.data(), s.bytes()}) + "-" + s.type_string() + "-" +
+           migraphx::to_string_range(s.lens(), "x");
+}
+
 // The gpu::literal the pass produces when the literal stays in GPU memory.
 static migraphx::instruction_ref add_gpu_literal(migraphx::module& m,
                                                  const migraphx::shape& s,
                                                  unsigned long seed,
                                                  bool host = false)
 {
-    return m.add_instruction(migraphx::make_op(
-        "gpu::literal",
-        {{"data", migraphx::to_value(migraphx::generate_argument(s, seed))}, {"host", host}}));
+    auto lit = migraphx::generate_literal(s, seed);
+    return m.add_instruction(migraphx::make_op("gpu::literal",
+                                               {{"data", migraphx::to_value(lit.get_argument())},
+                                                {"host", host},
+                                                {"key", literal_key(lit)}}));
 }
 
 // The allocate + copy the pass adds after a literal it keeps in host memory.
@@ -1499,6 +1510,82 @@ TEST_CASE(weights_file_closed_after_finalize)
     }
 }
 
+TEST_CASE(equal_literals_share_gpu_copy)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    // The same bytes with other dimensions are another tensor
+    migraphx::shape t{migraphx::shape::float_type, {3, 2}};
+    auto lit   = migraphx::generate_literal(s, 1);
+    auto tlit  = migraphx::literal::from_raw_buffer(t, lit.data());
+    auto other = migraphx::generate_literal(s, 2);
+
+    auto p1  = make_literal_program(lit);
+    auto* mm = p1.get_main_module();
+    run_pass(*mm);
+    auto v = std::prev(mm->end(), 2)->get_operator().to_value();
+    EXPECT(v.at("key").to<std::string>() == weights_key(lit, "float_type-2x3"));
+    EXPECT(v.at("data").contains("data"));
+
+    migraphx::program p2;
+    auto* mm2 = p2.get_main_module();
+    mm2->add_return({mm2->add_literal(lit), mm2->add_literal(tlit), mm2->add_literal(other)});
+    run_pass(*mm2);
+    p1.finalize(migraphx::make_target("gpu"));
+    p2.finalize(migraphx::make_target("gpu"));
+
+    // The programs read one copy of the literal they have in common
+    auto r1 = p1.eval({}).front();
+    auto r2 = p2.eval({});
+    EXPECT(r2.size() == 3);
+    EXPECT(r2[0].data() == r1.data());
+    EXPECT(r2[1].data() != r1.data());
+    EXPECT(r2[2].data() != r1.data());
+    EXPECT(migraphx::gpu::from_gpu(r2[0]) == lit.get_argument());
+    EXPECT(migraphx::gpu::from_gpu(r2[1]) == tlit.get_argument());
+    EXPECT(migraphx::gpu::from_gpu(r2[2]) == other.get_argument());
+}
+
+TEST_CASE(weights_file_shared_between_programs)
+{
+    migraphx::tmp_dir td{};
+    auto path = td.path / "weights.db";
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    auto lit = migraphx::generate_literal(s, 1);
+
+    auto p1 = make_literal_program(lit);
+    run_weights_pass(*p1.get_main_module(), {.weights_file = path.string()});
+    auto p2 = p1;
+    p1.finalize(migraphx::make_target("gpu"));
+    p2.finalize(migraphx::make_target("gpu"));
+
+    // Both programs read the one copy of the weights on the GPU
+    auto r1 = p1.eval({}).front();
+    auto r2 = p2.eval({}).front();
+    EXPECT(r1.data() == r2.data());
+    EXPECT(migraphx::gpu::from_gpu(r2) == lit.get_argument());
+}
+
+TEST_CASE(weights_file_not_shared_between_files)
+{
+    migraphx::tmp_dir td{};
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    auto lit = migraphx::generate_literal(s, 1);
+
+    auto p1 = make_literal_program(lit);
+    run_weights_pass(*p1.get_main_module(), {.weights_file = (td.path / "first.db").string()});
+    auto p2 = make_literal_program(lit);
+    run_weights_pass(*p2.get_main_module(), {.weights_file = (td.path / "second.db").string()});
+    p1.finalize(migraphx::make_target("gpu"));
+    p2.finalize(migraphx::make_target("gpu"));
+
+    // The key is the same in both files, and each program still loads from its own
+    auto r1 = p1.eval({}).front();
+    auto r2 = p2.eval({}).front();
+    EXPECT(r1.data() != r2.data());
+    EXPECT(migraphx::gpu::from_gpu(r1) == lit.get_argument());
+    EXPECT(migraphx::gpu::from_gpu(r2) == lit.get_argument());
+}
+
 TEST_CASE(weights_file_missing_weights)
 {
     migraphx::tmp_dir td{};
@@ -1507,6 +1594,8 @@ TEST_CASE(weights_file_missing_weights)
     auto p = make_weights_program(migraphx::generate_literal(s, 1));
     p.compile(migraphx::make_target("gpu"), weights_options(path));
     auto buffer = migraphx::save_buffer(p);
+    // A program with the weights on the GPU would share them instead of reading the file
+    p = {};
 
     migraphx::sqlite::write(path).execute("DELETE FROM weights_v1;");
     EXPECT(test::throws<migraphx::exception>([&] { migraphx::load_buffer(buffer); },

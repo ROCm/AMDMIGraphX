@@ -32,6 +32,8 @@
 #include <migraphx/dyn_output.hpp>
 #include <migraphx/value.hpp>
 #include <cassert>
+#include <functional>
+#include <string>
 #include <utility>
 
 namespace migraphx {
@@ -49,6 +51,11 @@ MIGRAPHX_GPU_EXPORT argument register_on_gpu(const argument& arg);
 MIGRAPHX_GPU_EXPORT argument to_gpu(const argument& arg, bool host = false);
 
 MIGRAPHX_GPU_EXPORT argument from_gpu(const argument& arg);
+
+// The gpu copy cached under key, or a copy of what the loader returns when there is none. The
+// cache does not own the copy, which is freed with the last argument returned for the key.
+MIGRAPHX_GPU_EXPORT argument cache_copy(const std::string& key,
+                                        const std::function<argument()>& loader);
 
 MIGRAPHX_GPU_EXPORT void set_device(std::size_t id);
 

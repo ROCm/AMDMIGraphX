@@ -125,4 +125,109 @@ TEST_CASE(fill_nonpacked_nonzero)
     EXPECT(read_gpu(buffer) == expected);
 }
 
+TEST_CASE(cache_copy_loads_key_once)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    std::vector<float> data = {1, 2, 3, 4, 5, 6};
+    migraphx::argument host{s, data.data()};
+    std::size_t loads = 0;
+    auto loader       = [&] {
+        loads++;
+        return host;
+    };
+
+    auto first  = migraphx::gpu::cache_copy("cache_copy_loads_key_once", loader);
+    auto second = migraphx::gpu::cache_copy("cache_copy_loads_key_once", loader);
+    EXPECT(loads == 1);
+    EXPECT(first.get_shape() == s);
+    EXPECT(second.get_shape() == s);
+    EXPECT(first.data() != host.data());
+    EXPECT(first.data() == second.data());
+    EXPECT(migraphx::gpu::from_gpu(second).to_vector<float>() == data);
+}
+
+TEST_CASE(cache_copy_keys_are_separate)
+{
+    migraphx::shape s{migraphx::shape::float_type, {4}};
+    std::vector<float> data1 = {1, 2, 3, 4};
+    std::vector<float> data2 = {5, 6, 7, 8};
+
+    auto first  = migraphx::gpu::cache_copy("cache_copy_keys_are_separate:1",
+                                            [&] { return migraphx::argument{s, data1.data()}; });
+    auto second = migraphx::gpu::cache_copy("cache_copy_keys_are_separate:2",
+                                            [&] { return migraphx::argument{s, data2.data()}; });
+    EXPECT(first.data() != second.data());
+    EXPECT(migraphx::gpu::from_gpu(first).to_vector<float>() == data1);
+    EXPECT(migraphx::gpu::from_gpu(second).to_vector<float>() == data2);
+}
+
+TEST_CASE(cache_copy_reloads_released_key)
+{
+    migraphx::shape s{migraphx::shape::float_type, {4}};
+    std::vector<float> data = {1, 2, 3, 4};
+    std::size_t loads       = 0;
+    auto loader             = [&] {
+        loads++;
+        return migraphx::argument{s, data.data()};
+    };
+
+    {
+        auto first = migraphx::gpu::cache_copy("cache_copy_reloads_released_key", loader);
+        // A copy of the argument keeps the entry alive after the argument itself is gone
+        auto copy = first;
+        first     = {};
+        migraphx::gpu::cache_copy("cache_copy_reloads_released_key", loader);
+        EXPECT(loads == 1);
+        EXPECT(migraphx::gpu::from_gpu(copy).to_vector<float>() == data);
+    }
+
+    // Nothing holds the first copy, so the changed data is loaded
+    data        = {5, 6, 7, 8};
+    auto second = migraphx::gpu::cache_copy("cache_copy_reloads_released_key", loader);
+    EXPECT(loads == 2);
+    EXPECT(migraphx::gpu::from_gpu(second).to_vector<float>() == data);
+}
+
+TEST_CASE(cache_copy_failed_load_is_not_cached)
+{
+    migraphx::shape s{migraphx::shape::float_type, {4}};
+    std::vector<float> data = {1, 2, 3, 4};
+
+    EXPECT(test::throws<migraphx::exception>(
+        [&] {
+            migraphx::gpu::cache_copy(
+                "cache_copy_failed_load_is_not_cached",
+                []() -> migraphx::argument { MIGRAPHX_THROW("failed load"); });
+        },
+        "failed load"));
+    auto result = migraphx::gpu::cache_copy("cache_copy_failed_load_is_not_cached",
+                                            [&] { return migraphx::argument{s, data.data()}; });
+    EXPECT(migraphx::gpu::from_gpu(result).to_vector<float>() == data);
+}
+
+TEST_CASE(cache_copy_tuple)
+{
+    migraphx::shape s1{migraphx::shape::float_type, {2, 3}};
+    migraphx::shape s2{migraphx::shape::int32_type, {2, 4}};
+    std::vector<float> data1 = {1.1, 2.2, 3.3, 4.4, 5.5, 6.6};
+    std::vector<int> data2   = {1, 2, 3, 4, 5, 6, 7, 8};
+    std::size_t loads        = 0;
+    auto loader              = [&] {
+        loads++;
+        return migraphx::argument{
+            {migraphx::argument{s1, data1.data()}, migraphx::argument{s2, data2.data()}}};
+    };
+
+    auto first = migraphx::gpu::cache_copy("cache_copy_tuple", loader);
+    // A sub object alone keeps the whole tuple cached
+    auto sub    = first.get_sub_objects().back();
+    first       = {};
+    auto second = migraphx::gpu::cache_copy("cache_copy_tuple", loader).get_sub_objects();
+    EXPECT(loads == 1);
+    EXPECT(second.size() == 2);
+    EXPECT(second.back().data() == sub.data());
+    EXPECT(migraphx::gpu::from_gpu(second.front()).to_vector<float>() == data1);
+    EXPECT(migraphx::gpu::from_gpu(second.back()).to_vector<int>() == data2);
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

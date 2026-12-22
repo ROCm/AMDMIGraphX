@@ -103,12 +103,15 @@ MIGRAPHX_GPU_EXPORT bool mlir_lds_usage_fits_arch(int64_t gemm_o,
                                                   shape::type_t elem_type,
                                                   const module* m = nullptr);
 
-// True if the linked rocMLIR can fuse a chain of convolutions into one kernel
+// True if the linked rocMLIR has the API to ask for a chain of convolutions in one kernel.
+// Whether it can build one is answered per module by mlir_fuses_conv_chain.
 MIGRAPHX_GPU_EXPORT bool mlir_supports_conv_chains();
 
-// True if rocMLIR can fuse the convolution chain in `m` into one kernel on this device, with the
-// cluster size requested by mlir_num_ctas
-MIGRAPHX_GPU_EXPORT bool mlir_fuses_conv_chain(const context& migraphx_ctx, module m);
+// True if rocMLIR can fuse the convolution chain in `m` into one kernel on this device with the
+// cluster size requested by mlir_num_ctas. `inputs` are the shapes the kernel is compiled with,
+// output last, as for compile_mlir.
+MIGRAPHX_GPU_EXPORT bool
+mlir_fuses_conv_chain(const context& migraphx_ctx, module m, const std::vector<shape>& inputs);
 } // namespace gpu
 } // namespace MIGRAPHX_INLINE_NS
 } // namespace migraphx

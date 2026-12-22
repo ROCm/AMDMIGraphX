@@ -387,6 +387,11 @@ hipGraphNode_t kernel::add_to_graph(hipGraph_t graph,
     if(local == 0 or global % local != 0)
         MIGRAPHX_THROW("Cannot add a launch of " + std::to_string(global) +
                        " threads in workgroups of " + std::to_string(local) + " to a graph");
+    // Checked before the node is added, so a rejected launch leaves the graph unchanged
+    if(impl->cluster_size > 1 and (global / local) % impl->cluster_size != 0)
+        MIGRAPHX_THROW("Cannot add a launch of " + std::to_string(global / local) +
+                       " workgroups to a graph: not a multiple of the cluster size " +
+                       std::to_string(impl->cluster_size));
     // A function attribute, not a node attribute, so set it here as launch_kernel does
     apply_lds_carveout(impl->fun, impl->lds_carveout);
     hipKernelNodeParams params{};
@@ -402,18 +407,18 @@ hipGraphNode_t kernel::add_to_graph(hipGraph_t graph,
     // run as separate size-1 clusters and deadlock waiting on their partners
     if(impl->cluster_size > 1)
     {
-        if((global / local) % impl->cluster_size != 0)
-            MIGRAPHX_THROW("Cannot add a launch of " + std::to_string(global / local) +
-                           " workgroups to a graph: not a multiple of the cluster size " +
-                           std::to_string(impl->cluster_size));
         hipKernelNodeAttrValue value{};
         value.clusterDim.x = impl->cluster_size;
         value.clusterDim.y = 1;
         value.clusterDim.z = 1;
         status = hipGraphKernelNodeSetAttribute(node, hipLaunchAttributeClusterDimension, &value);
         if(status != hipSuccess)
+        {
+            // Remove the node rather than leave one that would launch without its clusters
+            (void)hipGraphDestroyNode(node);
             MIGRAPHX_THROW("Failed to set cluster size " + std::to_string(impl->cluster_size) +
                            " on kernel node: " + hip_error(status));
+        }
     }
     return node;
 }

@@ -559,6 +559,24 @@ TEST_CASE(kernel_graph_node_carries_the_cluster_size)
     EXPECT(value.clusterDim.z == 1);
 }
 
+TEST_CASE(kernel_graph_node_rejects_a_partial_cluster_and_leaves_the_graph_unchanged)
+{
+    using graph_ptr = MIGRAPHX_MANAGE_PTR(hipGraph_t, hipGraphDestroy);
+    const auto& co  = migraphx::any_cast<migraphx::gpu::code_object_op>(fast_kernel());
+    migraphx::gpu::kernel k{co.code_object, co.symbol_name};
+    k.set_cluster_size(2);
+    hipGraph_t raw_graph = nullptr;
+    EXPECT(hipGraphCreate(&raw_graph, 0) == hipSuccess);
+    graph_ptr graph{raw_graph};
+    migraphx::gpu::graph_kernargs kernargs{std::vector<char>(2 * sizeof(void*))};
+    // 3 workgroups cannot form clusters of 2
+    EXPECT(
+        test::throws([&] { k.add_to_graph(graph.get(), {}, 3 * co.local, co.local, kernargs); }));
+    std::size_t nodes = 1;
+    EXPECT(hipGraphGetNodes(graph.get(), nullptr, &nodes) == hipSuccess);
+    EXPECT(nodes == 0);
+}
+
 TEST_CASE(simple_benchmark_rejects_a_bundle_below_one_for_kernel_candidates)
 {
     migraphx::gpu::context ctx{};

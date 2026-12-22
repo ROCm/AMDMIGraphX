@@ -406,7 +406,8 @@ struct context
     void set_mlir_warp_specialize(warp_specialize_mode v) { mlir_warp_specialize = v; }
 
     // Let rocMLIR fuse a chain of convolutions into one kernel where it can, with mlir_num_ctas
-    // as the cluster size. Set via compile_options::backend_options["mlir_fuse_conv_chains"].
+    // as the cluster size. Other kernels are unchanged, and so is everything at mlir_num_ctas 1.
+    // Set via compile_options::backend_options["mlir_fuse_conv_chains"].
     bool get_mlir_fuse_conv_chains() const { return mlir_fuse_conv_chains; }
 
     void set_mlir_fuse_conv_chains(bool v) { mlir_fuse_conv_chains = v; }

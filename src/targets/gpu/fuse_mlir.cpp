@@ -1232,7 +1232,21 @@ struct find_mlir_fused_geg_ops
             fuse_input_ops(&candidate, second_gemm_ins->inputs(), &candidate_ins);
             candidate.add_return(
                 candidate.fuse(*second_submod, second_gemm_ins->inputs(), &candidate_ins));
-            if(ctx == nullptr or not mlir_fuses_conv_chain(*ctx, candidate))
+            // Ask with the shapes the kernel is compiled with: inputs keep their strides unless
+            // mlir_contiguous below copies them, and the output comes last
+            std::vector<shape> input_shapes;
+            auto candidate_inputs = find_inputs(candidate_ins, modules_in_scope(mpm), &candidate);
+            std::transform(candidate_inputs.begin(),
+                           candidate_inputs.end(),
+                           std::back_inserter(input_shapes),
+                           [](instruction_ref input) {
+                               const auto& s = input->get_shape();
+                               return s.packed() or s.broadcasted() ? s : s.as_standard();
+                           });
+            input_shapes.push_back(candidate.get_output_shapes().size() == 1
+                                       ? candidate.get_output_shapes().front()
+                                       : shape{candidate.get_output_shapes()});
+            if(ctx == nullptr or not mlir_fuses_conv_chain(*ctx, candidate, input_shapes))
                 return;
         }
 

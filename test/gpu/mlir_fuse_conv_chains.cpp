@@ -37,6 +37,7 @@
 #include <migraphx/verify_args.hpp>
 #include <algorithm>
 #include <cstddef>
+#include <iterator>
 #include <string>
 #include <vector>
 #include <test.hpp>
@@ -69,14 +70,18 @@ migraphx::program make_single_conv(std::size_t h, std::size_t w)
     return p;
 }
 
-migraphx::program make_dot()
+// The shapes mlir_fuses_conv_chain expects: parameters in sorted-name order, then the output
+std::vector<migraphx::shape> kernel_shapes(const migraphx::module& m)
 {
-    migraphx::program p;
-    auto* mm = p.get_main_module();
-    auto a   = mm->add_parameter("a", {migraphx::shape::half_type, {1, 64, 32}});
-    auto b   = mm->add_parameter("b", {migraphx::shape::half_type, {1, 32, 48}});
-    mm->add_return({mm->add_instruction(migraphx::make_op("dot"), a, b)});
-    return p;
+    auto names = m.get_parameter_names();
+    std::sort(names.begin(), names.end());
+    std::vector<migraphx::shape> shapes;
+    std::transform(names.begin(),
+                   names.end(),
+                   std::back_inserter(shapes),
+                   [&](const std::string& name) { return m.get_parameter_shape(name); });
+    shapes.push_back(m.get_output_shapes().front());
+    return shapes;
 }
 
 migraphx::program
@@ -199,7 +204,8 @@ TEST_CASE(conv_chain_pinned_and_tuned_verify)
         const auto& ctx = gpu_context(p);
         const bool expected_fused =
             ctx.get_mlir_fuse_conv_chains() and
-            migraphx::gpu::mlir_fuses_conv_chain(ctx, *src.get_main_module());
+            migraphx::gpu::mlir_fuses_conv_chain(
+                ctx, *src.get_main_module(), kernel_shapes(*src.get_main_module()));
         if(expected_fused)
         {
             EXPECT(ops.size() == 1);
@@ -233,6 +239,41 @@ TEST_CASE(ineligible_conv_chain_stays_unfused)
     verify_against_ref(src, p);
 }
 
+TEST_CASE(conv_chain_nhwc_input_verify)
+{
+    if(not migraphx::gpu::mlir_enabled())
+        return;
+
+    migraphx::program src;
+    {
+        auto* mm = src.get_main_module();
+        // Packed NHWC, which the kernel keeps rather than copying to NCHW
+        auto x = mm->add_parameter(
+            "x", {migraphx::shape::half_type, {1, 8, 64, 64}, {32768, 1, 512, 8}});
+        auto w1 = mm->add_parameter("w1", {migraphx::shape::half_type, {8, 8, 3, 3}});
+        auto w2 = mm->add_parameter("w2", {migraphx::shape::half_type, {8, 8, 3, 3}});
+        auto op = migraphx::make_op("convolution", {{"padding", {1, 1, 1, 1}}});
+        auto c1 = mm->add_instruction(op, x, w1);
+        auto r1 = mm->add_instruction(migraphx::make_op("relu"), c1);
+        mm->add_return({mm->add_instruction(op, r1, w2)});
+    }
+    auto p   = compile_gpu(src, true, 2);
+    auto ops = mlir_code_objects(p);
+
+    // The fusion check sees standard parameters plus the real input layouts, as in fuse_mlir,
+    // so the chain is fused exactly when the check says so for the NHWC input
+    auto standard = make_conv_chain(64, 64);
+    auto inputs   = kernel_shapes(*standard.get_main_module());
+    // Sorted names are w1, w2, x
+    inputs.at(2)    = src.get_main_module()->get_parameter_shape("x");
+    const auto& ctx = gpu_context(p);
+    const bool expected_fused =
+        ctx.get_mlir_fuse_conv_chains() and
+        migraphx::gpu::mlir_fuses_conv_chain(ctx, *standard.get_main_module(), inputs);
+    EXPECT(ops.size() == (expected_fused ? 1 : 2));
+    verify_against_ref(src, p);
+}
+
 TEST_CASE(non_chain_kernels_unaffected)
 {
     if(not migraphx::gpu::mlir_enabled())
@@ -245,7 +286,13 @@ TEST_CASE(non_chain_kernels_unaffected)
     EXPECT(single_ops.front().cluster_size <= 1);
     verify_against_ref(single_src, single_gpu);
 
-    auto dot_src = make_dot();
+    migraphx::program dot_src;
+    {
+        auto* mm = dot_src.get_main_module();
+        auto a   = mm->add_parameter("a", {migraphx::shape::half_type, {1, 64, 32}});
+        auto b   = mm->add_parameter("b", {migraphx::shape::half_type, {1, 32, 48}});
+        mm->add_return({mm->add_instruction(migraphx::make_op("dot"), a, b)});
+    }
     auto dot_gpu = compile_gpu(dot_src, true, 2);
     auto dot_ops = mlir_code_objects(dot_gpu);
     EXPECT(dot_ops.size() == 1);

@@ -35,6 +35,9 @@ static bool keeps_values(shape::type_t from, shape::type_t to)
 {
     if(to == shape::bool_type)
         return from == shape::bool_type;
+    // e8m0 keeps only a power of two, so converting through it rounds rather than narrows
+    if(to == shape::fp8e8m0fnu_type)
+        return from == shape::fp8e8m0fnu_type;
     return not shape::is_integral(to) or shape::is_integral(from);
 }
 

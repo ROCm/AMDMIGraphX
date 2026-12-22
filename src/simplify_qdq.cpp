@@ -742,6 +742,18 @@ struct match_find_mx_quantizable_ops
         auto fp4_2 = get_fp4_operand(dq2->inputs().front(), qop_between_arg1);
         if(not fp4_1.is_fp4 or not fp4_2.is_fp4)
             return;
+
+        // quant_dot needs both scales of one type, so an e8m0 scale next to a float one is
+        // converted after the checks above, so a gemm that is left alone gets no new instructions
+        if(scale1->get_shape().type() != scale2->get_shape().type())
+        {
+            auto to_float = make_op("convert", {{"target_type", shape::float_type}});
+            if(scale1->get_shape().type() == shape::fp8e8m0fnu_type)
+                scale1 = m.insert_instruction(dq1, to_float, scale1);
+            else if(scale2->get_shape().type() == shape::fp8e8m0fnu_type)
+                scale2 = m.insert_instruction(dq2, to_float, scale2);
+        }
+
         qop_args.at(0) =
             propagate_quantized_ins(m, dq1, dq1->inputs().front(), qop_between_arg0, is_fp16_model);
         qop_args.at(1) =

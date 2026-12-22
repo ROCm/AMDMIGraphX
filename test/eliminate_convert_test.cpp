@@ -445,4 +445,37 @@ TEST_CASE(nested_convert_precision_removed)
     }
 }
 
+// A round trip through e8m0 rounds to a power of two, so the converts must stay
+TEST_CASE(convert_through_e8m0_is_kept)
+{
+    migraphx::module m0;
+    {
+        auto x = m0.add_parameter("x", {migraphx::shape::float_type, {2, 3}});
+        auto e = m0.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::fp8e8m0fnu_type}}), x);
+        auto f = m0.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), e);
+        m0.add_return({f});
+    }
+    migraphx::module m1 = m0;
+    run_pass(m0);
+    EXPECT(m0 == m1);
+}
+
+TEST_CASE(convert_through_e8m0_from_half_is_kept)
+{
+    migraphx::module m0;
+    {
+        auto x = m0.add_parameter("x", {migraphx::shape::half_type, {2, 3}});
+        auto e = m0.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::fp8e8m0fnu_type}}), x);
+        auto f = m0.add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::half_type}}), e);
+        m0.add_return({f});
+    }
+    migraphx::module m1 = m0;
+    run_pass(m0);
+    EXPECT(m0 == m1);
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

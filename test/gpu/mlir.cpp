@@ -935,6 +935,51 @@ module {
     // Don't verify here. Tests with a verify test instead.
 }
 
+// e8m0 block scales are passed to rocMLIR as f8E8M0FNU
+TEST_CASE(mxfp4_gemm_e8m0_scales)
+{
+    std::string mlir_output = R"__migraphx__(
+module {
+  func.func @mlir_unpack_fp4_unpack_fp4_transpose_reshape_reshape_quant_dot(%arg0: !migraphx.shaped<1x2048xf4E2M1FN, 2048x1>, %arg1: !migraphx.shaped<1000x2048xf4E2M1FN, 2048x1>, %arg2: !migraphx.shaped<1x64x1xf8E8M0FNU, 64x1x1>, %arg3: !migraphx.shaped<64x1x1000xf8E8M0FNU, 1x1x64>) -> !migraphx.shaped<1x1000xf32, 1000x1> attributes ${attrs} {
+    %0 = migraphx.transpose %arg1 {permutation = [1, 0]} : <1000x2048xf4E2M1FN, 2048x1> -> <2048x1000xf4E2M1FN, 1x2048>
+    %1 = migraphx.multibroadcast %arg2 {out_dyn_dims = [], out_lens = [1, 64, 32]} : <1x64x1xf8E8M0FNU, 64x1x1> -> <1x64x32xf8E8M0FNU, 64x1x0>
+    %2 = migraphx.reshape %1 {dims = [1, 2048]} : <1x64x32xf8E8M0FNU, 64x1x0> -> <1x2048xf8E8M0FNU, 2048x1>
+    %3 = migraphx.multibroadcast %arg3 {out_dyn_dims = [], out_lens = [64, 32, 1000]} : <64x1x1000xf8E8M0FNU, 1x1x64> -> <64x32x1000xf8E8M0FNU, 1x0x64>
+    %4 = migraphx.reshape %3 {dims = [2048, 1000]} : <64x32x1000xf8E8M0FNU, 1x0x64> -> <2048x1000xf8E8M0FNU, 1x2048>
+    %5 = migraphx.quant_dot %arg0 scaled by %2, %0 scaled by %4 : <1x2048xf4E2M1FN, 2048x1> scaled by !migraphx.shaped<1x2048xf8E8M0FNU, 2048x1>, <2048x1000xf4E2M1FN, 1x2048> scaled by !migraphx.shaped<2048x1000xf8E8M0FNU, 1x2048> -> <1x1000xf32, 1000x1>
+    return %5 : !migraphx.shaped<1x1000xf32, 1000x1>
+  }
+}
+)__migraphx__";
+    migraphx::module m;
+    auto x4 = m.add_parameter("x4", {migraphx::shape::fp8e8m0fnu_type, {64, 1, 1000}, {1, 1, 64}});
+    auto x3 = m.add_parameter("x3", {migraphx::shape::fp8e8m0fnu_type, {1, 64, 1}});
+    auto x2 = m.add_parameter("x2", {migraphx::shape::fp4x2_type, {1000, 1024}});
+    auto x1 = m.add_parameter("x1", {migraphx::shape::fp4x2_type, {1, 1024}});
+    auto unpack1 = m.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), x1);
+    auto unpack2 = m.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), x2);
+    auto trans =
+        m.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), unpack2);
+    auto mbcast1 =
+        m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {1, 64, 32}}}), x3);
+    auto reshape1 = m.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 2048}}}), mbcast1);
+    auto mbcast2 =
+        m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {64, 32, 1000}}}), x4);
+    auto reshape2 =
+        m.add_instruction(migraphx::make_op("reshape", {{"dims", {2048, 1000}}}), mbcast2);
+    auto qdot =
+        m.add_instruction(migraphx::make_op("quant_dot"), unpack1, trans, reshape1, reshape2);
+    m.add_return({qdot});
+
+    auto s = migraphx::gpu::dump_mlir(m);
+    // Skip test if MLIR is not enabled
+    if(s.empty())
+        return;
+    auto mlir_output_with_attrs =
+        migraphx::interpolate_string(mlir_output, {{"attrs", get_attrs()}});
+    CHECK(encode(s) == encode(mlir_output_with_attrs));
+}
+
 TEST_CASE(mlir_lds_usage_fits_arch)
 {
     const auto device_name = migraphx::gpu::get_device_name();
@@ -1324,6 +1369,44 @@ TEST_CASE(mxfp4_gemm_compiles_gfx1250)
     EXPECT(not tc.solutions.empty());
     auto mco = compile_mlir(ctx, create_mlir_submodule(m), shapes, tc.solutions.front());
     EXPECT(not mco.cop.code_object.empty());
+}
+
+// rocMLIR takes e8m0 scales directly on both GPUs with scaled matrix instructions
+TEST_CASE(mxfp4_gemm_e8m0_scales_compiles)
+{
+    migraphx::module m;
+    auto x4 = m.add_parameter("x4", {migraphx::shape::fp8e8m0fnu_type, {64, 1, 1000}, {1, 1, 64}});
+    auto x3 = m.add_parameter("x3", {migraphx::shape::fp8e8m0fnu_type, {1, 64, 1}});
+    auto x2 = m.add_parameter("x2", {migraphx::shape::fp4x2_type, {1000, 1024}});
+    auto x1 = m.add_parameter("x1", {migraphx::shape::fp4x2_type, {1, 1024}});
+    auto unpack1 = m.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), x1);
+    auto unpack2 = m.add_instruction(migraphx::make_op("unpack_fp4", {{"axis", 1}}), x2);
+    auto trans =
+        m.add_instruction(migraphx::make_op("transpose", {{"permutation", {1, 0}}}), unpack2);
+    auto mbcast1 =
+        m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {1, 64, 32}}}), x3);
+    auto reshape1 = m.add_instruction(migraphx::make_op("reshape", {{"dims", {1, 2048}}}), mbcast1);
+    auto mbcast2 =
+        m.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {64, 32, 1000}}}), x4);
+    auto reshape2 =
+        m.add_instruction(migraphx::make_op("reshape", {{"dims", {2048, 1000}}}), mbcast2);
+    auto qdot =
+        m.add_instruction(migraphx::make_op("quant_dot"), unpack1, trans, reshape1, reshape2);
+    m.add_return({qdot});
+    // Skip test if MLIR is not enabled
+    if(migraphx::gpu::dump_mlir(m).empty())
+        return;
+
+    auto shapes = default_arg_shapes(m);
+    for(const std::string arch : {"gfx950", "gfx1250"})
+    {
+        migraphx::gpu::context ctx{
+            migraphx::gpu::device_description{.arch = arch, .num_cu = 256, .num_chiplets = 1}};
+        auto tc = get_tuning_config_mlir(ctx, create_mlir_submodule(m), shapes, false);
+        EXPECT(not tc.solutions.empty());
+        auto mco = compile_mlir(ctx, create_mlir_submodule(m), shapes, tc.solutions.front());
+        EXPECT(not mco.cop.code_object.empty());
+    }
 }
 
 // rocMLIR lowers convolutions to the same GEMM, so they switch accumulator too

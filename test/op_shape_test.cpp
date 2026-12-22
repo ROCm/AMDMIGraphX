@@ -4437,6 +4437,17 @@ TEST_CASE(dqlinear_fp16)
     expect_shape(result, migraphx::make_op("dequantizelinear"), input, scales);
 }
 
+TEST_CASE(dqlinear_out_type)
+{
+    migraphx::shape scales{migraphx::shape::fp8e8m0fnu_type, {2, 4}};
+    migraphx::shape input{migraphx::shape::int8_type, {2, 4}};
+    migraphx::shape result{migraphx::shape::float_type, {2, 4}};
+    expect_shape(result,
+                 migraphx::make_op("dequantizelinear", {{"out_type", migraphx::shape::float_type}}),
+                 input,
+                 scales);
+}
+
 TEST_CASE(dqlinear_mismatch_type)
 {
     migraphx::shape zeros{migraphx::shape::float_type, {2, 4}};

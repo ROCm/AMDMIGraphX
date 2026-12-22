@@ -1108,7 +1108,8 @@ literal onnx_parser::parse_tensor(const onnx::TensorProto& t) const
     // ONNX stores each fp8 element of int32_data as its 8-bit pattern, not as a value
     case onnx::TensorProto::FLOAT8E4M3FNUZ:
     case onnx::TensorProto::FLOAT8E4M3FN:
-    case onnx::TensorProto::FLOAT8E5M2: {
+    case onnx::TensorProto::FLOAT8E5M2:
+    case onnx::TensorProto::FLOAT8E8M0: {
         std::vector<char> bits(t.int32_data().begin(), t.int32_data().end());
         return create_literal(type, dims, bits.data(), bits.size());
     }
@@ -1259,6 +1260,7 @@ shape::type_t get_type(int dtype)
     case 21: return shape::uint8_type;
     case 22: return shape::int8_type;
     case 23: return shape::fp4x2_type;
+    case 24: return shape::fp8e8m0fnu_type;
     case 14:
     case 15:
     case 16: return shape::bf16_type;

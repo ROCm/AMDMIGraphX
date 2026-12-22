@@ -47,9 +47,9 @@ struct parse_quantizelinear : op_parser<parse_quantizelinear>
                            std::to_string(args.size()) + " input(s) provided");
         }
 
-        // Starting with version 19 ONNX introduced the constraint that x and y_scale types must be
-        // the same
-        if(parser.opset_version >= 19 and
+        // ONNX 19 to 22 require x and y_scale to have the same type. From 23 they can differ, and
+        // from 24 y_scale can be E8M0.
+        if(parser.opset_version >= 19 and parser.opset_version < 23 and
            args[0]->get_shape().type() != args[1]->get_shape().type())
         {
             MIGRAPHX_THROW("QuantizeLinear: x and y_scale must be of same type");

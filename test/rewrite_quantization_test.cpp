@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -124,6 +124,45 @@ TEST_CASE(dequantizelinear)
     EXPECT(eval(p1) == eval(p2));
     EXPECT(any_of(*p1.get_main_module(), &is_dequantizelinear));
     EXPECT(none_of(*p2.get_main_module(), &is_dequantizelinear));
+}
+
+static void check_dequantizelinear_e8m0_scale(migraphx::shape::type_t out_type)
+{
+    migraphx::shape xs{migraphx::shape::int8_type, {1, 2, 2}};
+    std::vector<int8_t> xv = {0, 1, 2, 5};
+    migraphx::shape ss{migraphx::shape::fp8e8m0fnu_type, {1, 2, 2}};
+    std::vector<migraphx::fp8::fp8e8m0fnu> sv = {migraphx::fp8::fp8e8m0fnu(0.5f),
+                                                 migraphx::fp8::fp8e8m0fnu(1.0f),
+                                                 migraphx::fp8::fp8e8m0fnu(2.0f),
+                                                 migraphx::fp8::fp8e8m0fnu(4.0f)};
+    std::vector<int8_t> zv                    = {1, 1, 1, 1};
+    auto create_program                       = [&]() {
+        migraphx::program p;
+        auto* mm = p.get_main_module();
+        auto x   = mm->add_literal(xs, xv);
+        auto s   = mm->add_literal(ss, sv);
+        auto z   = mm->add_literal(xs, zv);
+        mm->add_instruction(
+            migraphx::make_op("dequantizelinear", {{"out_type", out_type}}), x, s, z);
+        return p;
+    };
+
+    migraphx::program p1 = create_program();
+    migraphx::program p2 = create_program();
+
+    run_pass(*p2.get_main_module());
+    EXPECT(eval(p1) == eval(p2));
+    EXPECT(none_of(*p2.get_main_module(), &is_dequantizelinear));
+}
+
+TEST_CASE(dequantizelinear_e8m0_scale)
+{
+    check_dequantizelinear_e8m0_scale(migraphx::shape::float_type);
+}
+
+TEST_CASE(dequantizelinear_e8m0_scale_half_output)
+{
+    check_dequantizelinear_e8m0_scale(migraphx::shape::half_type);
 }
 
 // has a nearbyint operation

@@ -4474,6 +4474,24 @@ TEST_CASE(dqlinear_fp16)
     expect_shape(result, migraphx::make_op("dequantizelinear"), input, scales);
 }
 
+TEST_CASE(dqlinear_dyn)
+{
+    migraphx::shape scales{migraphx::shape::float_type, {{1, 4}, {4, 4}}};
+    migraphx::shape input{migraphx::shape::int8_type, {{1, 4}, {4, 4}}};
+    migraphx::shape result{migraphx::shape::float_type, {{1, 4}, {4, 4}}};
+    expect_shape(result, migraphx::make_op("dequantizelinear"), input, scales);
+}
+
+TEST_CASE(dqlinear_sym)
+{
+    auto n = var("n", {0, 1000});
+    std::vector<dd> dims{dd{n}, dd{lit(4)}};
+    migraphx::shape scales{migraphx::shape::float_type, dims};
+    migraphx::shape input{migraphx::shape::int8_type, dims};
+    migraphx::shape result{migraphx::shape::float_type, dims};
+    expect_shape(result, migraphx::make_op("dequantizelinear"), input, scales);
+}
+
 TEST_CASE(dqlinear_mismatch_type)
 {
     migraphx::shape zeros{migraphx::shape::float_type, {2, 4}};

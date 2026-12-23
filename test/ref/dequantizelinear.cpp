@@ -81,3 +81,31 @@ TEST_CASE(dequantizelinear_signed_int8)
     std::vector<float> gold{-256, -200, -100, -2, 0, 2, 100, 200, 254};
     EXPECT(results_vector == gold);
 }
+
+TEST_CASE(dequantizelinear_dyn)
+{
+    migraphx::shape dyn_shape{migraphx::shape::int8_type,
+                              std::vector<migraphx::shape::dynamic_dimension>{{1, 4}}};
+    migraphx::shape scale_shape{migraphx::shape::float_type,
+                                std::vector<migraphx::shape::dynamic_dimension>{{1, 4}}};
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto x   = mm->add_parameter("x", dyn_shape);
+    auto s   = mm->add_parameter("scale", scale_shape);
+    mm->add_instruction(migraphx::make_op("dequantizelinear"), x, s);
+    p.compile(migraphx::make_target("ref"));
+
+    std::vector<int8_t> xv = {-2, 4, 100};
+    std::vector<float> sv  = {2, 2, 2};
+    migraphx::shape x_fixed{migraphx::shape::int8_type, {3}};
+    migraphx::shape s_fixed{migraphx::shape::float_type, {3}};
+    migraphx::parameter_map params;
+    params["x"]     = migraphx::argument(x_fixed, xv.data());
+    params["scale"] = migraphx::argument(s_fixed, sv.data());
+    auto result     = p.eval(params).back();
+    EXPECT(result.get_shape() == migraphx::shape{migraphx::shape::float_type, {3}});
+    std::vector<float> results_vector;
+    result.visit([&](auto output) { results_vector.assign(output.begin(), output.end()); });
+    std::vector<float> gold{-4, 8, 200};
+    EXPECT(results_vector == gold);
+}

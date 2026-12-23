@@ -27,6 +27,7 @@
 #include <migraphx/check_shapes.hpp>
 #include <migraphx/config.hpp>
 #include <migraphx/argument.hpp>
+#include <migraphx/dyn_output.hpp>
 #include <migraphx/par_for.hpp>
 #include <migraphx/value.hpp>
 #include <cmath>
@@ -49,17 +50,23 @@ struct dequantizelinear
     std::string name() const { return "dequantizelinear"; }
     shape compute_shape(std::vector<shape> inputs) const
     {
-        check_shapes{inputs, *this}.same_dims().has(2, 3);
+        check_shapes{inputs, *this, true}.same_dims().has(2, 3);
         if(inputs.size() == 3 and inputs[0].type() != inputs[2].type())
         {
             MIGRAPHX_THROW("DEQUANTIZELINEAR: Zero point and input should be the same type.");
         }
-        return inputs[0].with_lens(inputs[1].type(), inputs[0].lens());
+        const auto& input = inputs[0];
+        if(input.symbolic())
+            return input.with_lens(inputs[1].type(), input.dyn_dims());
+        if(input.dynamic())
+            return {inputs[1].type(), input.dyn_dims()};
+        return input.with_lens(inputs[1].type(), input.lens());
     }
 
-    argument compute(const shape& output_shape, std::vector<argument> args) const
+    argument compute(const dyn_output& dyn_out, std::vector<argument> args) const
     {
-        auto x       = args.at(0);
+        const auto& output_shape = dyn_out.computed_shape;
+        auto x                   = args.at(0);
         auto x_scale = args.at(1);
         std::vector<int8_t> zeros(output_shape.bytes(), 0);
         argument x_zero_point{{x.get_shape().type(), output_shape.lens()}, zeros.data()};

@@ -111,8 +111,11 @@ struct parse_qlinearmatmul : op_parser<parse_qlinearmatmul>
         if(type_b != migraphx::shape::int8_type and type_b != migraphx::shape::uint8_type)
             MIGRAPHX_THROW("QLINEARMATMUL: unsupported input type");
 
-        auto lens_a = sh_a.lens();
-        auto lens_b = sh_b.lens();
+        // A dynamic input has no fixed lengths, so compare dynamic dimensions. The batch
+        // dimensions of a dynamic input are validated by dot.
+        const bool is_dynamic = sh_a.dynamic() or sh_b.dynamic();
+        auto lens_a           = sh_a.to_dynamic().dyn_dims();
+        auto lens_b           = sh_b.to_dynamic().dyn_dims();
 
         size_t dim_a = lens_a.size();
         size_t dim_b = lens_b.size();
@@ -124,18 +127,19 @@ struct parse_qlinearmatmul : op_parser<parse_qlinearmatmul>
         // if it is 1-D, just prepend/append that lens and check further constraints..
         if(dim_a == 1)
         {
-            lens_a.insert(lens_a.begin(), 1);
+            lens_a.insert(lens_a.begin(), shape::dynamic_dimension{1, 1});
             dim_a++;
         }
         if(dim_b == 1)
         {
-            lens_b.push_back(1);
+            lens_b.push_back(shape::dynamic_dimension{1, 1});
             dim_b++;
         }
 
         // 2-D or higher-order mat mul
         if(dim_a != dim_b or *lens_a.rbegin() != *(lens_b.rbegin() + 1) or
-           not std::equal(lens_a.rbegin() + 2, lens_a.rend(), lens_b.rbegin() + 2, lens_b.rend()))
+           (not is_dynamic and
+            not std::equal(lens_a.rbegin() + 2, lens_a.rend(), lens_b.rbegin() + 2, lens_b.rend())))
             MIGRAPHX_THROW("QLINEARMATMUL: mismatched input dimensions");
     }
 

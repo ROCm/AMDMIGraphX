@@ -48,6 +48,7 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
 * Fixed fp16 attention blocks that `fuse_attention` leaves unfused, such as a decode step with a kv cache built by `Concat`, giving `NaN`: q.k^T was written as fp16 before the scale and could overflow. When MLIR takes the `dot`, the convert to float that a promoted softmax starts with is now fused into it, so it writes the float result (#5583).
 * Fixed ONNX `ConvTranspose` with a nonzero `output_padding` and a nonzero end pad writing zeros, or only the bias, to the `output_padding` positions instead of their computed values (#5638).
+* Fixed parsing ONNX `Concat` when an input is an empty constant, which failed with "CONCAT: axis is out of range" since #5450 because the axis was checked against the empty constant's rank-0 shape before empty inputs were removed. The SAM2.1 Hiera decoder failed to parse (#5751).
 
 ### Optimized
 

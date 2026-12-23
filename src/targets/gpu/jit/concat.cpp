@@ -115,8 +115,11 @@ struct concat_compiler : compiler<concat_compiler>
         std::size_t group        = 1;
         if(concat_axis > 0)
             group = tile::compute_factor(output.lens()[concat_axis - 1], 16);
-        // block_tile stores a group * nops * max_size tile of the output in LDS
-        auto tile_bytes = group * op_names.size() * max_elements_per_op * output.type_size();
+        // block_tile stores a group * nops * max_size tile in LDS. The tile holds the input ops'
+        // results, not the output, so it is sized by their element type (they differ when the
+        // post op converts, e.g. float -> fp8)
+        auto stage_size = v.get("stage_size", output.type_size());
+        auto tile_bytes = group * op_names.size() * max_elements_per_op * stage_size;
         std::string algo;
         if(concat_axis == axis and max_elements_per_op < 64 and
            max_elements_per_op == avg_elements_per_op and tile_bytes <= 65536)
@@ -195,7 +198,11 @@ struct concat_compiler : compiler<concat_compiler>
                                const auto& name = mod_names_lookup.at(mod->name());
                                return std::make_pair(name, mod->get_parameter_names().size());
                            });
-            v["args"]        = mod_args;
+            v["args"]              = mod_args;
+            std::size_t stage_size = 0;
+            for(auto it = ins->module_inputs().begin(); it != ins->module_inputs().end() - 1; ++it)
+                stage_size = std::max(stage_size, (*it)->get_output_shapes().front().type_size());
+            v["stage_size"]  = stage_size;
             auto prefix_name = transform_accumulate(ins->module_inputs().begin(),
                                                     ins->module_inputs().end() - 1,
                                                     std::string{},
@@ -207,7 +214,7 @@ struct concat_compiler : compiler<concat_compiler>
                                                         return name + "_";
                                                     });
             v["kernel"]      = prefix_name + "concat_" +
-                          generate_name_from_ops(*(ins->module_inputs().back())) + "_kernel";
+                               generate_name_from_ops(*(ins->module_inputs().back())) + "_kernel";
         }
         else if(op.name() == "concat")
         {

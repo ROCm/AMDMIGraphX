@@ -358,7 +358,7 @@ struct MIGRAPHX_EXPORT value
     void resize(std::size_t n, const value& v);
 
     std::pair<value*, bool> insert(const value& v);
-    value* insert(const value* pos, const value& v);
+    value* insert(const value* pos, value v);
 
     template <class... Ts>
     std::pair<value*, bool> emplace(Ts&&... xs)
@@ -372,7 +372,7 @@ struct MIGRAPHX_EXPORT value
         return insert(pos, value(std::forward<Ts>(xs)...));
     }
 
-    void push_back(const value& v) { insert(end(), v); }
+    void push_back(value v) { insert(end(), std::move(v)); }
 
     void push_front(const value& v) { insert(begin(), v); }
 

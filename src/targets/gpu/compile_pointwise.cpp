@@ -28,6 +28,9 @@
 #include <migraphx/module.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/make_op.hpp>
+#include <migraphx/fp8_types.hpp>
+#include <migraphx/ranges.hpp>
+#include <algorithm>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -38,7 +41,15 @@ value pointwise_options(const_module_ref pm)
     auto pf            = gen::generate_pointwise(*pm, "inner_pointwise", true);
     std::string lambda = "MIGRAPHX_LIFT(inner_pointwise)";
     auto kernel_name   = gen::generate_name_from_ops(*pm, "kernel");
-    return {{"lambda", lambda}, {"preamble", pf}, {"kernel", kernel_name}};
+    // The fp8 and e8m0 classes cannot form vectors, so a value of one of them inside the kernel,
+    // such as from a float -> e8m0 -> float round trip, rules out vectorizing it
+    const auto fp8    = fp8_types{}.get();
+    bool vectorizable = std::none_of(pm->begin(), pm->end(), [&](const instruction& ins) {
+        auto t = ins.get_shape().type();
+        return contains(fp8, t) or t == shape::fp8e8m0fnu_type;
+    });
+    return {
+        {"lambda", lambda}, {"preamble", pf}, {"kernel", kernel_name}, {"vectorize", vectorizable}};
 }
 
 operation

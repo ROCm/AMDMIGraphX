@@ -196,6 +196,148 @@ TEST_CASE(rebase_unsqueeze_next_to_axis)
     EXPECT(get_final_lens(rebased) == final_lens{1, 2, 3, 1, 4});
 }
 
+// An unsqueeze next to a unit axis splits it into two units, and the first
+// one takes the length when the axis is rebased
+TEST_CASE(rebase_unsqueeze_unit_axis)
+{
+    auto desc = make_simple_descriptor(
+        {2, 1, 32, 1}, make_op("unsqueeze", {{"axes", {4}}}), make_op("squeeze", {{"axes", {1}}}));
+    EXPECT(get_final_lens(desc) == final_lens{2, 32, 1, 1});
+    EXPECT(desc.common_dims() == final_lens{2, 1, 32, 1, 1});
+    EXPECT(desc.common_dims({2, 1, 32, 16}) == final_lens{2, 1, 32, 16, 1});
+    EXPECT(desc.common_axes_map_from_src() == axes_map{{0}, {1}, {2}, {3, 4}});
+
+    auto rebased = desc.rebase({2, 1, 32, 16});
+    EXPECT(not rebased.empty());
+    EXPECT(get_final_lens(rebased) == final_lens{2, 32, 16, 1});
+
+    EXPECT(desc.to_common_from_src().generate({2, 1, 32, 16}) ==
+           ops{make_op("unsqueeze", {{"axes", {4}}})});
+    EXPECT(desc.to_common_from_src().generate({2, 1, 32, 1}) ==
+           ops{make_op("unsqueeze", {{"axes", {4}}})});
+    EXPECT(desc.to_common_from_dst().generate() == ops{make_op("unsqueeze", {{"axes", {1}}})});
+    EXPECT(desc.to_dst_from_common().generate() == ops{make_op("squeeze", {{"axes", {1}}})});
+}
+
+// A broadcast rebase of an axis split into units keeps the units after it,
+// so the source is unsqueezed without a transpose
+TEST_CASE(rebase_broadcast_unsqueeze_unit_axis)
+{
+    auto desc = make_simple_descriptor({2, 32, 1}, make_op("unsqueeze", {{"axes", {3, 4}}}))
+                    .rebase({2, 32, 40960}, true);
+    EXPECT(not desc.empty());
+    EXPECT(get_final_lens(desc) == final_lens{2, 32, 40960, 1, 1});
+    EXPECT(desc.find_broadcasted_axes() == std::set<std::size_t>{2});
+    EXPECT(desc.common_axes_map_from_src() == axes_map{{0}, {1}, {2, 3, 4}});
+    EXPECT(desc.to_common_from_src().generate({2, 32, 40960}) ==
+           ops{make_op("unsqueeze", {{"axes", {3, 4}}})});
+}
+
+// Two split unit axes rebased as broadcasts of the same length each keep
+// their own, so the source isnt transposed
+TEST_CASE(rebase_broadcast_unsqueeze_two_unit_axes)
+{
+    auto desc = make_simple_descriptor({2, 1, 1},
+                                       make_op("unsqueeze", {{"axes", {3}}}),
+                                       make_op("transpose", {{"permutation", {0, 2, 3, 1}}}),
+                                       make_op("unsqueeze", {{"axes", {4}}}),
+                                       make_op("transpose", {{"permutation", {0, 3, 4, 1, 2}}}))
+                    .rebase({2, 4, 4}, true);
+    EXPECT(not desc.empty());
+    EXPECT(get_final_lens(desc) == final_lens{2, 4, 1, 4, 1});
+    EXPECT(desc.find_broadcasted_axes() == std::set<std::size_t>{1, 2});
+    EXPECT(desc.common_axes_map_from_src() == axes_map{{0}, {1, 2}, {3, 4}});
+    EXPECT(desc.common_dims({2, 4, 4}) == final_lens{2, 4, 1, 4, 1});
+    EXPECT(desc.to_common_from_src().generate({2, 4, 4}) ==
+           ops{make_op("unsqueeze", {{"axes", {2, 4}}})});
+}
+
+// A broadcast of the same length as the rebased axis takes that axis, so the
+// common dims follow the rebase instead of lengthening a unit of the axis
+TEST_CASE(common_dims_unsqueeze_unit_axis_broadcast)
+{
+    auto desc = make_simple_descriptor({4, 1},
+                                       make_op("unsqueeze", {{"axes", {2}}}),
+                                       make_op("multibroadcast", {{"out_lens", {8, 4, 1, 1}}}));
+    EXPECT(get_final_lens(desc) == final_lens{8, 4, 1, 1});
+    EXPECT(desc.common_dims() == final_lens{8, 4, 1, 1});
+
+    EXPECT(get_final_lens(desc.rebase({4, 8})) == final_lens{8, 4, 1, 1});
+    EXPECT(desc.common_dims({4, 8}) == final_lens{8, 4, 1, 1});
+    EXPECT(compute_dims({4, 8}, desc.to_common_from_src().generate({4, 8})) ==
+           final_lens{8, 4, 1, 1});
+
+    EXPECT(get_final_lens(desc.rebase({4, 5})) == final_lens{8, 4, 5, 1});
+    EXPECT(desc.common_dims({4, 5}) == final_lens{8, 4, 5, 1});
+    EXPECT(compute_dims({4, 5}, desc.to_common_from_src().generate({4, 5})) ==
+           final_lens{8, 4, 5, 1});
+}
+
+TEST_CASE(common_dims_unit_axis_broadcast)
+{
+    auto desc =
+        make_simple_descriptor({4, 1}, make_op("multibroadcast", {{"out_lens", {8, 4, 1}}}));
+    EXPECT(desc.common_dims() == final_lens{8, 4, 1});
+    EXPECT(desc.common_dims({4, 8}) == final_lens{8, 4, 1});
+    EXPECT(compute_dims({4, 8}, desc.to_common_from_src().generate({4, 8})) == final_lens{8, 4, 1});
+    EXPECT(desc.common_dims({4, 5}) == final_lens{8, 4, 5});
+}
+
+// Rebasing gives the broadcast of axis 2 to axis 1, and axis 2 is kept as a
+// unit so every source axis still maps to the common dims
+TEST_CASE(rebase_broadcast_of_other_axis)
+{
+    auto desc = make_simple_descriptor({2, 1, 1},
+                                       make_op("multibroadcast", {{"out_lens", {2, 1, 8}}}),
+                                       make_op("squeeze", {{"axes", {1}}}));
+    EXPECT(get_final_lens(desc) == final_lens{2, 8});
+    EXPECT(desc.common_dims() == final_lens{2, 1, 8});
+    EXPECT(desc.common_dims({2, 8, 1}) == final_lens{2, 1, 8});
+    EXPECT(desc.to_common_from_src().generate({2, 8, 1}) ==
+           ops{make_op("unsqueeze", {{"axes", {1}}}), make_op("squeeze", {{"axes", {3}}})});
+
+    auto rebased = desc.rebase({2, 8, 1});
+    EXPECT(get_final_lens(rebased) == final_lens{2, 8});
+    EXPECT(rebased.common_dims() == final_lens{2, 1, 8, 1});
+    EXPECT(rebased.common_dims({2, 8, 1}) == final_lens{2, 1, 8, 1});
+    EXPECT(rebased.common_axes_map_from_src() == axes_map{{0}, {1, 2}, {3}});
+    EXPECT(rebased.generate() ==
+           ops{make_op("unsqueeze", {{"axes", {1}}}), make_op("squeeze", {{"axes", {1, 3}}})});
+    EXPECT(rebased.to_common_from_src().generate({2, 8, 1}) ==
+           ops{make_op("unsqueeze", {{"axes", {1}}})});
+    EXPECT(rebased.to_common_from_dst().generate() ==
+           ops{make_op("unsqueeze", {{"axes", {1, 3}}})});
+    EXPECT(rebased.to_dst_from_common().generate() == ops{make_op("squeeze", {{"axes", {1, 3}}})});
+}
+
+TEST_CASE(rebase_broadcast_of_other_axis_transpose)
+{
+    auto desc = make_simple_descriptor({1, 3, 1},
+                                       make_op("multibroadcast", {{"out_lens", {1, 3, 8}}}),
+                                       make_op("squeeze", {{"axes", {0}}}));
+    EXPECT(desc.common_dims({8, 3, 1}) == final_lens{1, 3, 8});
+    EXPECT(desc.to_common_from_src().generate({8, 3, 1}) ==
+           ops{make_op("unsqueeze", {{"axes", {0}}}),
+               make_op("transpose", {{"permutation", {0, 2, 3, 1}}}),
+               make_op("squeeze", {{"axes", {2}}})});
+
+    auto rebased = desc.rebase({8, 3, 1});
+    EXPECT(get_final_lens(rebased) == final_lens{3, 8});
+    EXPECT(rebased.common_dims() == final_lens{1, 3, 1, 8});
+    EXPECT(rebased.common_axes_map_from_src() == axes_map{{0, 3}, {1}, {2}});
+    EXPECT(rebased.generate() == ops{make_op("unsqueeze", {{"axes", {0}}}),
+                                     make_op("transpose", {{"permutation", {0, 2, 3, 1}}}),
+                                     make_op("squeeze", {{"axes", {0, 2}}})});
+}
+
+TEST_CASE(common_dims_cant_rebase)
+{
+    auto desc =
+        make_simple_descriptor({2, 32, 4096}, make_op("reshape", {{"dims", {4, 16, 64, 64}}}));
+    EXPECT(desc.rebase({2, 64, 4096}).empty());
+    EXPECT(desc.common_dims({2, 64, 4096}).empty());
+}
+
 TEST_CASE(record_multibroadcast_lower_rank_nonunit)
 {
     shape_transform_descriptor desc{std::vector<std::size_t>{2, 1, 1, 2}};

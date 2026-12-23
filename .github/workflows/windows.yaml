@@ -10,6 +10,12 @@ on:
 
 permissions:
   contents: read
+# A new push to a PR cancels the run for the PR's previous commit. Runs for
+# pushes to develop/master/release are never cancelled. Runs of a PR that gets
+# closed or merged are cancelled by clean-closed-pr-caches.yaml.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # cget prints Unicode status glyphs through rich; with the runner's default
 # cp1252 stdout a cold dependency build dies with UnicodeEncodeError.

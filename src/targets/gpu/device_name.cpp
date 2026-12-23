@@ -129,9 +129,11 @@ bool gfx_has_bf16_intrinsics(const context& ctx)
     return gfx_has_bf16_intrinsics_impl(get_gfx_name(ctx.get_current_device().get_device_name()));
 }
 
+// Scaled MFMA on gfx950 and scaled WMMA on gfx1250
 static bool gfx_has_mx_intrinsics_impl(const std::string& gfx_name)
 {
-    return starts_with(gfx_name, "gfx9") and gfx_name >= "gfx950";
+    return (starts_with(gfx_name, "gfx9") and gfx_name >= "gfx950") or
+           starts_with(gfx_name, "gfx125");
 }
 
 bool gfx_has_mx_intrinsics() { return gfx_has_mx_intrinsics_impl(get_gfx_name(get_device_name())); }
@@ -139,6 +141,27 @@ bool gfx_has_mx_intrinsics() { return gfx_has_mx_intrinsics_impl(get_gfx_name(ge
 bool gfx_has_mx_intrinsics(const context& ctx)
 {
     return gfx_has_mx_intrinsics_impl(get_gfx_name(ctx.get_current_device().get_device_name()));
+}
+
+// gfx1250's scaled WMMA reads FP4 packed along K, and Triton can only repack it on the fly on
+// gfx950
+bool gfx_needs_k_packed_fp4(const context& ctx)
+{
+    return starts_with(get_gfx_name(ctx.get_current_device().get_device_name()), "gfx125");
+}
+
+// gfx1250 also has scaled WMMA for blocks of 16
+std::set<std::size_t> gfx_mx_block_sizes(const context& ctx)
+{
+    if(starts_with(get_gfx_name(ctx.get_current_device().get_device_name()), "gfx125"))
+        return {16, 32};
+    return {32};
+}
+
+// gfx1250's scaled WMMA takes FP8 data and E4M3 scales too
+bool gfx_has_mx_fp8_and_e4m3(const context& ctx)
+{
+    return starts_with(get_gfx_name(ctx.get_current_device().get_device_name()), "gfx125");
 }
 
 #if MIGRAPHX_USE_HIPBLASLT

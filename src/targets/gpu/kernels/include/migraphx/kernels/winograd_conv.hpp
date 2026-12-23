@@ -37,7 +37,7 @@
 
 namespace migraphx {
 
-#if defined(__gfx1151__)
+#if defined(__GFX11__)
 // Exchange one 32-bit word with the peer half-wave lane (lane ^ 16) using
 // v_permlanex16_b32 (1-cycle VALU) instead of ds_swizzle (LDS pipe + lgkmcnt
 // wait).
@@ -132,7 +132,7 @@ __device__ inline void wmma_quad_asm(A a0,
                                      vec<float, 8>& m2,
                                      vec<float, 8>& m3)
 {
-#if defined(__gfx1151__)
+#if defined(__GFX11__)
     m0 = wmma_gfx1151(a0, b0, m0);
     m1 = wmma_gfx1151(a1, b1, m1);
     m2 = wmma_gfx1151(a2, b2, m2);
@@ -176,7 +176,7 @@ __device__ inline void wmma_octet_asm(A a0,
                                       vec<float, 8>& m6,
                                       vec<float, 8>& m7)
 {
-#if defined(__gfx1151__)
+#if defined(__GFX11__)
     m0 = wmma_gfx1151(a0, b0, m0);
     m1 = wmma_gfx1151(a1, b1, m1);
     m2 = wmma_gfx1151(a2, b2, m2);
@@ -667,7 +667,7 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
         {
             vec<half, 8> u0, u1, u2, u3;
         };
-#if defined(__gfx1151__)
+#if defined(__GFX11__)
         // gfx11 A operand rows in the native vec16 fragment layout.
         struct u_row16
         {
@@ -831,7 +831,7 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
         auto load_u_row = [&](index_int k_idx, index_int wp_i, index_int c_offset) {
             if constexpr(u_via_lds)
             {
-#if defined(__gfx1151__)
+#if defined(__GFX11__)
                 // gfx11 A operand built natively for KW == 1: read the lane's
                 // own-half 8-c chunk and the peer half's chunk straight from
                 // LDS (lanes l and l^16 read the same k row, so the peer chunk
@@ -1079,7 +1079,7 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
     // Reuse the per-lane (n_idx, th_idx, tw_idx) computed up at V-load setup.
     // For SK>1 only the wave_sk_part==0 wave of each NT-group has the summed y.
     using out_type               = typename Output::type;
-#if defined(__gfx1151__)
+#if defined(__GFX11__)
     const index_int k_row_offset     = lane / 16;
     constexpr index_int k_row_stride = 2; // Alternating K rows per lane
 #else
@@ -1128,7 +1128,7 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u, I
         // fall through to the packed NCHW store below.
         if(sk == 1)
         {
-#if defined(__gfx1151__)
+#if defined(__GFX11__)
             // gfx11: the D fragment interleaves k by 2 across the lane pair
             // (l, l^16), which shares the output pixel. Regroup via a pair
             // exchange into 8 contiguous k per lane so the store is one b128.

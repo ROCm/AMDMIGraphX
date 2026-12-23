@@ -412,6 +412,74 @@ TEST_CASE(nhwc_conv_concat_conv)
     EXPECT(m1.sort() == m2.sort());
 }
 
+template <bool Padded>
+static void nhwc_concat_literal()
+{
+    using shape = migraphx::shape;
+    auto xs     = shape::from_permutation(shape::half_type, {1, 8, 16, 16}, {0, 2, 3, 1});
+    auto ws     = shape::from_permutation(shape::half_type, {4, 12, 3, 3}, {0, 2, 3, 1});
+    auto c      = migraphx::generate_literal(shape{shape::half_type, {1, 4, 16, 16}});
+    auto w      = migraphx::generate_literal(ws);
+    auto op     = migraphx::make_op("concat", {{"axis", 1}});
+    auto pad    = migraphx::make_op("pad", {{"pads", {0, 0, 1, 1, 0, 0, 1, 1}}});
+
+    migraphx::module m1;
+    auto x     = m1.add_parameter("x", xs);
+    auto cat   = m1.add_instruction(op, x, m1.add_literal(c));
+    auto input = Padded ? m1.add_instruction(pad, cat) : cat;
+    m1.add_return({m1.add_instruction(migraphx::make_op("convolution"), input, m1.add_literal(w))});
+    run_pass(m1, {.order = migraphx::layout_convolution::channels_auto});
+
+    migraphx::module m2;
+    auto y        = m2.add_parameter("x", xs);
+    auto expected = m2.add_instruction(op, y, add_layout_nhwc(m2, m2.add_literal(c)));
+    if constexpr(Padded)
+        expected = m2.add_instruction(pad, expected);
+    auto conv = m2.add_instruction(migraphx::make_op("convolution"), expected, m2.add_literal(w));
+    m2.add_return({add_layout_nchw(m2, conv)});
+    EXPECT(m1.sort() == m2.sort());
+}
+
+TEST_CASE_REGISTER(nhwc_concat_literal<false>);
+TEST_CASE_REGISTER(nhwc_concat_literal<true>);
+
+// Do not copy another run-time input or duplicate a shared concat to change its layout.
+template <bool Shared>
+static void nhwc_concat_keep_layout()
+{
+    using shape = migraphx::shape;
+    auto xs     = shape::from_permutation(shape::half_type, {1, 8, 16, 16}, {0, 2, 3, 1});
+    auto ws     = shape::from_permutation(shape::half_type, {4, 12, 3, 3}, {0, 2, 3, 1});
+    shape ys{shape::half_type, {1, 4, 16, 16}};
+    auto w = migraphx::generate_literal(ws);
+    auto c = migraphx::generate_literal(ys);
+    migraphx::module m1;
+    auto x    = m1.add_parameter("x", xs);
+    auto y    = Shared ? m1.add_literal(c) : m1.add_parameter("y", ys);
+    auto cat  = m1.add_instruction(migraphx::make_op("concat", {{"axis", 1}}), x, y);
+    auto conv = m1.add_instruction(migraphx::make_op("convolution"), cat, m1.add_literal(w));
+    if constexpr(Shared)
+        m1.add_return({conv, cat});
+    else
+        m1.add_return({conv});
+    run_pass(m1, {.order = migraphx::layout_convolution::channels_last});
+
+    migraphx::module m2;
+    auto x2    = m2.add_parameter("x", xs);
+    auto y2    = Shared ? m2.add_literal(c) : m2.add_parameter("y", ys);
+    auto cat2  = m2.add_instruction(migraphx::make_op("concat", {{"axis", 1}}), x2, y2);
+    auto conv2 = m2.add_instruction(
+        migraphx::make_op("convolution"), add_layout_nhwc(m2, cat2), m2.add_literal(w));
+    if constexpr(Shared)
+        m2.add_return({add_layout_nchw(m2, conv2), cat2});
+    else
+        m2.add_return({add_layout_nchw(m2, conv2)});
+    EXPECT(m1.sort() == m2.sort());
+}
+
+TEST_CASE_REGISTER(nhwc_concat_keep_layout<false>);
+TEST_CASE_REGISTER(nhwc_concat_keep_layout<true>);
+
 TEST_CASE(nchw_conv_output_channels_last_unchanged)
 {
     // output_channels_last only applies to channels_last: NCHW graphs are untouched.

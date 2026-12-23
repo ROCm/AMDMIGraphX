@@ -368,26 +368,41 @@ std::vector<std::vector<char>> compile_hip_src(const std::vector<src_file>& srcs
 
     if(fs::exists(driver))
     {
-        value v;
-        v["srcs"]   = to_value(hsrcs);
-        v["params"] = to_value(params);
-        v["arch"]   = to_value(arch);
-        v["quiet"]  = quiet;
+        static bool driver_failed = false;
+        if(!driver_failed)
+        {
+            try
+            {
+                value v;
+                v["srcs"]   = to_value(hsrcs);
+                v["params"] = to_value(params);
+                v["arch"]   = to_value(arch);
+                v["quiet"]  = quiet;
 
-        // The msgpack request goes out on the driver's stdin and a msgpack reply comes back on its
-        // stdout; read_write throws if the driver fails, having let it log to our stderr. Neither
-        // direction streams end to end: read_write serializes the whole request before spawning,
-        // and invokes the reader once, after stdout reaches EOF. Both payloads are therefore held
-        // in memory in full, but no temporary file is involved on either side.
-        value response;
-        process{driver}.read_write(
-            [&](const auto& writer) { to_msgpack(v, writer); },
-            [&](const char* data, std::size_t n) { response = from_msgpack(data, n); });
-        const auto& code_obj = response.at("code_object").get_binary();
-        // Not a braced return: that would pick the initializer_list constructor and copy.
-        std::vector<std::vector<char>> code_objs;
-        code_objs.emplace_back(code_obj.begin(), code_obj.end());
-        return code_objs;
+                // The msgpack request goes out on the driver's stdin and a msgpack reply comes back
+                // on its stdout; read_write throws if the driver fails, having let it log to our
+                // stderr. Neither direction streams end to end: read_write serializes the whole
+                // request before spawning, and invokes the reader once, after stdout reaches EOF.
+                // Both payloads are therefore held in memory in full, but no temporary file is
+                // involved on either side.
+                value response;
+                process{driver}.read_write(
+                    [&](const auto& writer) { to_msgpack(v, writer); },
+                    [&](const char* data, std::size_t n) { response = from_msgpack(data, n); });
+                const auto& code_obj = response.at("code_object").get_binary();
+                // Not a braced return: that would pick the initializer_list constructor and copy.
+                std::vector<std::vector<char>> code_objs;
+                code_objs.emplace_back(code_obj.begin(), code_obj.end());
+                return code_objs;
+            }
+            catch(const std::exception& e)
+            {
+                driver_failed = true;
+                if(!quiet)
+                    std::cerr << "Out-of-process HIPRTC failed, falling back to in-process: "
+                              << e.what() << std::endl;
+            }
+        }
     }
     return compile_hip_src_with_hiprtc(std::move(hsrcs), params, arch, quiet);
 }

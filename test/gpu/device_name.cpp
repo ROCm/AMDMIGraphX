@@ -131,4 +131,26 @@ TEST_CASE(k_packed_fp4_other_gfx)
     EXPECT(not migraphx::gpu::gfx_needs_k_packed_fp4(migraphx::gpu::context{desc}));
 }
 
+TEST_CASE(mx_block_sizes)
+{
+    migraphx::gpu::device_description desc;
+    desc.arch = "gfx1250";
+    EXPECT(migraphx::gpu::gfx_mx_block_sizes(migraphx::gpu::context{desc}) ==
+           std::set<std::size_t>{16, 32});
+    desc.arch = "gfx950";
+    EXPECT(migraphx::gpu::gfx_mx_block_sizes(migraphx::gpu::context{desc}) ==
+           std::set<std::size_t>{32});
+}
+
+TEST_CASE(mx_fp8_and_e4m3)
+{
+    migraphx::gpu::device_description desc;
+    desc.arch = "gfx1250";
+    EXPECT(migraphx::gpu::gfx_has_mx_fp8_and_e4m3(migraphx::gpu::context{desc}));
+    desc.arch = "gfx950";
+    EXPECT(not migraphx::gpu::gfx_has_mx_fp8_and_e4m3(migraphx::gpu::context{desc}));
+    desc.arch = "gfx1151";
+    EXPECT(not migraphx::gpu::gfx_has_mx_fp8_and_e4m3(migraphx::gpu::context{desc}));
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

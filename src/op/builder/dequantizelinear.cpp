@@ -33,11 +33,14 @@ struct dequantizelinear : op_builder<dequantizelinear>
 {
     int axis       = 1;
     int block_size = 0;
+    std::optional<migraphx::shape::type_t> output_type;
 
     template <class Self, class F>
     static auto reflect(Self& self, F f)
     {
-        return pack(f(self.axis, "axis"), f(self.block_size, "block_size"));
+        return pack(f(self.axis, "axis"),
+                    f(self.block_size, "block_size"),
+                    f(self.output_type, "output_type"));
     }
 
     std::vector<instruction_ref>
@@ -46,7 +49,14 @@ struct dequantizelinear : op_builder<dequantizelinear>
         auto args_new =
             transform_quantize_dequantize_linear_inputs(m, name(), block_size, axis, args);
 
-        return {m.add_instruction(make_op(name()), args_new)};
+        // The result has the type of the scale, which e8m0 cannot be, and output_dtype can override
+        auto op = args_new.at(1)->get_shape().type() == shape::fp8e8m0fnu_type
+                      ? make_op(name(), {{"out_type", shape::float_type}})
+                      : make_op(name());
+        auto dq = m.add_instruction(op, args_new);
+        if(output_type.has_value() and *output_type != dq->get_shape().type())
+            dq = m.add_instruction(make_op("convert", {{"target_type", *output_type}}), dq);
+        return {dq};
     }
 };
 

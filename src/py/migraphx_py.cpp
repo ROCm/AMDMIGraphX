@@ -428,7 +428,9 @@ MIGRAPHX_PYBIND11_MODULE(migraphx, m)
                     t, migraphx::from_value<std::vector<migraphx::shape::dynamic_dimension>>(dims));
             }
             auto lens = v.get<std::size_t>("lens", {1});
-            if(v.contains("strides"))
+            if(lens.empty())
+                return migraphx::shape(t);
+            else if(v.contains("strides"))
                 return migraphx::shape(t, lens, v.at("strides").to_vector<std::size_t>());
             else if(v.contains("permutation"))
                 return migraphx::shape::from_permutation(

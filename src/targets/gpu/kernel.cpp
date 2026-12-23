@@ -215,6 +215,19 @@ unpack_pointer_args(const std::vector<char>& buffer,
     return pointers;
 }
 
+// Set before every launch or graph node, as Triton does, so the split in effect does not depend
+// on what another launch of the same function or module did earlier.
+static void apply_lds_carveout(hipFunction_t fun, int lds_carveout)
+{
+    if(lds_carveout < 0)
+        return;
+    auto status = hipFuncSetAttribute(
+        static_cast<const void*>(fun), hipFuncAttributePreferredSharedMemoryCarveout, lds_carveout);
+    if(status != hipSuccess)
+        MIGRAPHX_THROW("Failed to set lds carveout to " + std::to_string(lds_carveout) + ": " +
+                       hip_error(status));
+}
+
 static void launch_kernel(hipFunction_t fun,
                           int lds_carveout,
                           std::size_t cluster_size,
@@ -230,17 +243,7 @@ static void launch_kernel(hipFunction_t fun,
     assert(local > 0);
     auto config = pack_kernel_config(static_cast<char*>(kernargs), &size);
 
-    // Set before every launch, as Triton does, so the split in effect does not depend on
-    // what another launch of the same function or module did earlier.
-    if(lds_carveout >= 0)
-    {
-        auto attr_status = hipFuncSetAttribute(static_cast<const void*>(fun),
-                                               hipFuncAttributePreferredSharedMemoryCarveout,
-                                               lds_carveout);
-        if(attr_status != hipSuccess)
-            MIGRAPHX_THROW("Failed to set lds carveout to " + std::to_string(lds_carveout) + ": " +
-                           hip_error(attr_status));
-    }
+    apply_lds_carveout(fun, lds_carveout);
 
     hipError_t status = hipSuccess;
     if(cluster_size > 1)
@@ -384,6 +387,13 @@ hipGraphNode_t kernel::add_to_graph(hipGraph_t graph,
     if(local == 0 or global % local != 0)
         MIGRAPHX_THROW("Cannot add a launch of " + std::to_string(global) +
                        " threads in workgroups of " + std::to_string(local) + " to a graph");
+    // Checked before the node is added, so a rejected launch leaves the graph unchanged
+    if(impl->cluster_size > 1 and (global / local) % impl->cluster_size != 0)
+        MIGRAPHX_THROW("Cannot add a launch of " + std::to_string(global / local) +
+                       " workgroups to a graph: not a multiple of the cluster size " +
+                       std::to_string(impl->cluster_size));
+    // A function attribute, not a node attribute, so set it here as launch_kernel does
+    apply_lds_carveout(impl->fun, impl->lds_carveout);
     hipKernelNodeParams params{};
     params.func         = impl->fun;
     params.gridDim      = dim3(static_cast<uint32_t>(global / local));
@@ -393,6 +403,23 @@ hipGraphNode_t kernel::add_to_graph(hipGraph_t graph,
     auto status         = hipGraphAddKernelNode(&node, graph, deps.data(), deps.size(), &params);
     if(status != hipSuccess)
         MIGRAPHX_THROW("Failed to add kernel node: " + hip_error(status));
+    // hipKernelNodeParams has no cluster field; without this the workgroups of a cluster kernel
+    // run as separate size-1 clusters and deadlock waiting on their partners
+    if(impl->cluster_size > 1)
+    {
+        hipKernelNodeAttrValue value{};
+        value.clusterDim.x = impl->cluster_size;
+        value.clusterDim.y = 1;
+        value.clusterDim.z = 1;
+        status = hipGraphKernelNodeSetAttribute(node, hipLaunchAttributeClusterDimension, &value);
+        if(status != hipSuccess)
+        {
+            // Remove the node rather than leave one that would launch without its clusters
+            (void)hipGraphDestroyNode(node);
+            MIGRAPHX_THROW("Failed to set cluster size " + std::to_string(impl->cluster_size) +
+                           " on kernel node: " + hip_error(status));
+        }
+    }
     return node;
 }
 

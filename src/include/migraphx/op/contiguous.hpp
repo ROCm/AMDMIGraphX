@@ -61,11 +61,16 @@ struct contiguous
     {
         assert(dyn_out.computed_shape.standard());
         argument result{dyn_out.computed_shape};
-        visit_all(result, args[0])([&](auto output, auto input) {
+        auto copy = [](auto output, auto input) {
             shape_for_each(output.get_shape(), [&](const auto& idx) {
                 output(idx.begin(), idx.end()) = input(idx.begin(), idx.end());
             });
-        });
+        };
+        // Storage-only types such as fp4x2 cannot be visited, but a copy only moves their bytes
+        if(not dyn_out.computed_shape.computable())
+            copy(result.get<uint8_t>(), args[0].get<uint8_t>());
+        else
+            visit_all(result, args[0])(copy);
         return result;
     }
 

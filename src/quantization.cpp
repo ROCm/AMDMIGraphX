@@ -34,7 +34,6 @@
 #include <migraphx/dead_code_elimination.hpp>
 #include <migraphx/program.hpp>
 #include <migraphx/instruction.hpp>
-#include <migraphx/iterator_for.hpp>
 #include <migraphx/stringutils.hpp>
 #include <migraphx/op/capture.hpp>
 #include <migraphx/ranges.hpp>
@@ -192,20 +191,9 @@ void quantize_int4_weights(program& prog)
 
 void quantize_fp8(program& prog, const target& t, const std::vector<parameter_map>& calibration)
 {
-    std::unordered_set<std::string> supported_ins_names;
-    auto* mm = prog.get_main_module();
-    for(auto ins : iterator_for(*mm))
-    {
-        if(ins->name() == "convert")
-        {
-            continue;
-        }
-        if(not starts_with(ins->name(), "@"))
-        {
-            supported_ins_names.insert(ins->name());
-        }
-    }
-    quantize_8bits(prog, t, shape::fp8e4m3fn_type, calibration, supported_ins_names);
+    // Only the ops with a quantized version. simplify_qdq keeps the quantize/dequantize pairs in
+    // front of any other op, where they add kernels and rounding without computing in fp8.
+    quantize_8bits(prog, t, shape::fp8e4m3fn_type, calibration, {"convolution", "dot"});
 }
 
 } // namespace MIGRAPHX_INLINE_NS

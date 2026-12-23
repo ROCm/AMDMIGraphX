@@ -203,9 +203,13 @@ struct hip_copy_to_gpu
         if(args.size() == 1)
             return input;
         argument result = args[1].share();
-        if(result.get_shape().dynamic())
+        // A static output buffer can hold the maximum length of a dynamic result.
+        const auto& s = input.get_shape();
+        if(result.get_shape().dynamic() or result.get_shape().lens() != s.lens())
         {
-            result = result.reshape(args[0].get_shape());
+            if(s.element_space() > result.get_shape().element_space())
+                MIGRAPHX_THROW("hip::copy_to_gpu: output buffer is too small");
+            result = result.reshape(s);
         }
         gpu_copy(ctx, input, result);
         // Associate the input since it was registered with hip

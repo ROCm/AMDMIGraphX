@@ -51,7 +51,7 @@ Full documentation for MIGraphX is available at
 
 ### Optimized
 
-* Improved GPU memory access for large multi-axis reductions by preferring the largest-stride reduction axis that meets the group size target when the input layouts agree.
+* Improved GPU memory access for large multi-axis reductions by preferring the largest-stride reduction axis that meets the group size target when the input layouts agree (#5750).
 * Improved convolution performance on large inputs by having the default `channels_auto` value of the `convolution_layout` backend option weigh each layout and contiguous copy by the bytes it moves instead of counting copies, so full-resolution activation copies no longer make it pick `channels_last` over a faster `channels_first`. This applies on gfx11 and gfx12; other GPUs keep counting copies (#5503).
 * Changed GPU tuning to time candidates as HIP graphs when every candidate for a problem launches only kernels. This removes host launch gaps from the measurements of kernels that run for a few microseconds, so tuning picks faster solutions (#5485).
 * Improved the speed of loading and saving compiled programs with `migraphx::load` and `migraphx::save`. Loading no longer deep-copies msgpack values, the module tree and operator fields, and saving no longer copies the map of instruction names for every instruction. GPU code objects are now saved in the MXR as one binary instead of an array with one value per byte. MXR files saved by earlier versions still load, and earlier versions can load the new files. On a program with 7,920 code objects, loading drops from 6.5 s to 1.6 s and saving from 83 s to 2.5 s (#5732).

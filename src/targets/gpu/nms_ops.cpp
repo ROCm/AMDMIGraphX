@@ -66,11 +66,12 @@ struct nms_sort
 };
 MIGRAPHX_REGISTER_OP(nms_sort);
 
-// Build the IoU mask and run the greedy filter.
+// Run the greedy filter on the sorted boxes.
 // Produces a tuple of (raw_output, bc_counts).
 // num_batches/num_classes/num_boxes are kept as op attributes because these can't be recovered
 // from the inputs.
-// inputs = {sorted_boxes, sorted_scores, sorted_box_indices, output_indices, output_bc_counts}
+// inputs = {sorted, max_output_boxes_per_class, iou_threshold, score_threshold}
+// where `sorted` is the (sorted_scores, sorted_boxes, sorted_box_indices) tuple of nms_sort.
 struct nms_filter
 {
     std::size_t num_batches = 0;
@@ -89,7 +90,7 @@ struct nms_filter
 
     shape compute_shape(const std::vector<shape>& inputs) const
     {
-        check_shapes{inputs, *this}.has(5);
+        check_shapes{inputs, *this}.has(4);
         shape output_shape{shape::int64_type, {num_batches * num_classes, num_boxes, 3}};
         shape bc_counts_shape{shape::int32_type, {num_batches * num_classes}};
         return shape{{output_shape, bc_counts_shape}};

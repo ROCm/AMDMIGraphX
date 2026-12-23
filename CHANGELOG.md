@@ -55,6 +55,7 @@ Full documentation for MIGraphX is available at
 * Changed GPU tuning to time candidates as HIP graphs when every candidate for a problem launches only kernels. This removes host launch gaps from the measurements of kernels that run for a few microseconds, so tuning picks faster solutions (#5485).
 * Improved the speed of loading and saving compiled programs with `migraphx::load` and `migraphx::save`. Loading no longer deep-copies msgpack values, the module tree and operator fields, and saving no longer copies the map of instruction names for every instruction. GPU code objects are now saved in the MXR as one binary instead of an array with one value per byte. MXR files saved by earlier versions still load, and earlier versions can load the new files. On a program with 7,920 code objects, loading drops from 6.5 s to 1.6 s and saving from 83 s to 2.5 s (#5732).
 * Improved the run time of programs that read tuple outputs many times, such as the `select_module` outputs of a program compiled with a symbolic batch dimension (`--enable-symbolic`). Copying a tuple argument now shares its elements instead of copying each one.
+* Optimized `NonMaxSuppression` on the GPU: the filter kernel compares each box only with the boxes that are selected before it, 32 selected boxes at a time, instead of first comparing every pair of boxes (#5684).
 
 ## MIGraphX 2.20 for ROCm 10.3.0
 

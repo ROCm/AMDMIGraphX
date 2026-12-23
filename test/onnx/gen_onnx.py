@@ -3393,6 +3393,35 @@ def qlinearmatmul_dyn_test():
 
 
 @onnx_test()
+def qlinearmatmul_dyn_perchannel_test():
+    a = helper.make_tensor_value_info('A', TensorProto.UINT8, ['batch', 2, 8])
+    sc_a = helper.make_tensor('A_scale', TensorProto.FLOAT, [], [0.05])
+    zero_pt_a = helper.make_tensor('A_zero_point', TensorProto.UINT8, [], [0])
+
+    b = helper.make_tensor_value_info('B', TensorProto.UINT8, ['batch', 8, 4])
+    sc_b = helper.make_tensor('B_scale', TensorProto.FLOAT, [4],
+                              [0.05, 0.1, 0.15, 0.2])
+    zero_pt_b = helper.make_tensor('B_zero_point', TensorProto.UINT8, [4],
+                                   [128, 128, 128, 128])
+
+    sc_c = helper.make_tensor('C_scale', TensorProto.FLOAT, [], [0.05])
+    zero_pt_c = helper.make_tensor('C_zero_point', TensorProto.UINT8, [], [64])
+
+    c = helper.make_tensor_value_info('C', TensorProto.UINT8, ['batch', 2, 4])
+
+    node = onnx.helper.make_node(
+        'QLinearMatMul',
+        inputs=[
+            'A', 'A_scale', 'A_zero_point', 'B', 'B_scale', 'B_zero_point',
+            'C_scale', 'C_zero_point'
+        ],
+        outputs=['C'],
+    )
+    return ([node], [a, b], [c],
+            [sc_a, zero_pt_a, sc_b, zero_pt_b, sc_c, zero_pt_c])
+
+
+@onnx_test()
 def qlinearconv_dyn_bias_test():
     x = helper.make_tensor_value_info('X', TensorProto.UINT8,
                                       ['batch', 1, 5, 5])

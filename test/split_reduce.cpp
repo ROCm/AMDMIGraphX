@@ -136,6 +136,217 @@ TEST_CASE(multi_axis)
     EXPECT(p1 == p2);
 }
 
+TEST_CASE(multi_axis_contiguous)
+{
+    // Both spatial axes reach the lower_split_size with 32 groups. The outer
+    // one is split so the width stays contiguous.
+    migraphx::shape s{migraphx::shape::float_type, {2, 4, 256, 256}};
+    migraphx::program p1;
+    {
+        auto* mm  = p1.get_main_module();
+        auto x    = mm->add_parameter("x", s);
+        auto rsum = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1, 2, 3}}}), x);
+        mm->add_return({rsum});
+    }
+    run_pass(p1);
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto x   = mm->add_parameter("x", s);
+        auto xr =
+            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 4, 32, 8, 256}}}), x);
+        auto partial =
+            add_reduce(p2, "main:reduce_sum0_split", {xr}, {1, 3, 4}, single_reduce("reduce_sum"));
+        auto sq = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {3}}}), partial);
+        auto rsum =
+            add_reduce(p2, "main:reduce_sum0_final", {sq}, {1, 2, 3}, single_reduce("reduce_sum"));
+        mm->add_return({rsum});
+    }
+    EXPECT(p1 == p2);
+}
+
+TEST_CASE(multi_axis_transposed)
+{
+    // All three axes reach the lower_split_size with 8 groups. The input is
+    // channels-last in memory, so the height has the largest stride and is
+    // split rather than the channels, which come first in the shape.
+    migraphx::shape s{migraphx::shape::float_type, {2, 64, 64, 16}};
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto x   = mm->add_parameter("x", s);
+        auto xt =
+            mm->add_instruction(migraphx::make_op("transpose", {{"permutation", {0, 3, 1, 2}}}), x);
+        auto rsum = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1, 2, 3}}}), xt);
+        mm->add_return({rsum});
+    }
+    run_pass(p1, {.split_size = 8192, .lower_max_batch = 8});
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto x   = mm->add_parameter("x", s);
+        auto xr =
+            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 8, 8, 64, 16}}}), x);
+        auto xt = mm->add_instruction(
+            migraphx::make_op("transpose", {{"permutation", {0, 4, 1, 2, 3}}}), xr);
+        auto partial =
+            add_reduce(p2, "main:reduce_sum0_split", {xt}, {1, 3, 4}, single_reduce("reduce_sum"));
+        auto sq = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {3}}}), partial);
+        auto rsum =
+            add_reduce(p2, "main:reduce_sum0_final", {sq}, {1, 2, 3}, single_reduce("reduce_sum"));
+        mm->add_return({rsum});
+    }
+    EXPECT(p1 == p2);
+}
+
+TEST_CASE(single_axis_transposed)
+{
+    // The trailing dimension has a larger stride but is not reduced.
+    migraphx::shape s{migraphx::shape::float_type, {2, 65536, 2}, {131072, 1, 65536}};
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto x   = mm->add_parameter("x", s);
+        auto r   = add_reduce(p1, "reduce", {x}, {1}, single_reduce("reduce_sum"));
+        mm->add_return({r});
+    }
+    migraphx::run_passes(
+        p1, {migraphx::split_reduce{.lower_max_batch = 8}, migraphx::dead_code_elimination{}});
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto x   = mm->add_parameter("x", s);
+        auto xr = mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 8, 8192, 2}}}), x);
+        auto partial = add_reduce(p2, "reduce_split", {xr}, {2}, single_reduce("reduce_sum"));
+        auto sq      = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {2}}}), partial);
+        auto r       = add_reduce(p2, "reduce_final", {sq}, {1}, single_reduce("reduce_sum"));
+        mm->add_return({r});
+    }
+    EXPECT(p1 == p2);
+}
+
+TEST_CASE(multi_axis_no_fitting_split)
+{
+    // Even 256 groups leave 16384 elements per group. Keep the most groups
+    // instead of splitting the larger-stride axis into only 128 groups.
+    migraphx::shape s{migraphx::shape::float_type, {2, 128, 256, 128}};
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto x   = mm->add_parameter("x", s);
+        auto r   = add_reduce(p1, "reduce", {x}, {1, 2, 3}, single_reduce("reduce_sum"));
+        mm->add_return({r});
+    }
+    migraphx::run_passes(p1, {migraphx::split_reduce{}, migraphx::dead_code_elimination{}});
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto x   = mm->add_parameter("x", s);
+        auto xr =
+            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 128, 256, 1, 128}}}), x);
+        auto partial = add_reduce(p2, "reduce_split", {xr}, {1, 3, 4}, single_reduce("reduce_sum"));
+        auto sq      = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {3}}}), partial);
+        auto r       = add_reduce(p2, "reduce_final", {sq}, {1, 2, 3}, single_reduce("reduce_sum"));
+        mm->add_return({r});
+    }
+    EXPECT(p1 == p2);
+}
+
+template <bool Reverse>
+static void multi_axis_conflicting_layouts()
+{
+    // Both layouts feed the reduction. All axes yield eight groups, so keep
+    // the last axis regardless of the input order.
+    migraphx::shape s{migraphx::shape::float_type, {2, 16, 64, 64}, {65536, 1, 1024, 16}};
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto x   = mm->add_parameter("x", Reverse ? s : s.as_standard());
+        auto y   = mm->add_parameter("y", Reverse ? s.as_standard() : s);
+        auto r   = add_reduce(
+            p1, "reduce", {x, y}, {1, 2, 3}, [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto sum = add_pointwise(p1, rm, "sum", inputs, single_pointwise("add"));
+                return rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), sum);
+            });
+        mm->add_return({r});
+    }
+    migraphx::run_passes(
+        p1, {migraphx::split_reduce{.lower_max_batch = 8}, migraphx::dead_code_elimination{}});
+    migraphx::program p2;
+    {
+        auto* mm     = p2.get_main_module();
+        auto x       = mm->add_parameter("x", Reverse ? s : s.as_standard());
+        auto y       = mm->add_parameter("y", Reverse ? s.as_standard() : s);
+        auto reshape = migraphx::make_op("reshape", {{"dims", {2, 16, 64, 8, 8}}});
+        auto xr      = mm->add_instruction(reshape, x);
+        auto yr      = mm->add_instruction(reshape, y);
+        auto partial = add_reduce(
+            p2,
+            "reduce_split",
+            {xr, yr},
+            {1, 2, 4},
+            [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto sum = add_pointwise(p2, rm, "sum", inputs, single_pointwise("add"));
+                return rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), sum);
+            });
+        auto sq = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {4}}}), partial);
+        auto r  = add_reduce(p2, "reduce_final", {sq}, {1, 2, 3}, single_reduce("reduce_sum"));
+        mm->add_return({r});
+    }
+    EXPECT(p1 == p2);
+}
+
+TEST_CASE_REGISTER(multi_axis_conflicting_layouts<false>);
+TEST_CASE_REGISTER(multi_axis_conflicting_layouts<true>);
+
+TEST_CASE(multi_axis_unrelated_input)
+{
+    // The first input has the same lens but is only used after the reduction.
+    // Trace the square back to the channels-last input and split its height.
+    migraphx::shape s{migraphx::shape::float_type, {2, 16, 64, 64}, {65536, 1, 1024, 16}};
+    auto broadcast = migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}});
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto x   = mm->add_parameter("x", s.as_standard());
+        auto y   = mm->add_parameter("y", s);
+        auto r   = add_reduce(
+            p1, "reduce", {x, y}, {1, 2, 3}, [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto yy = add_pointwise(p1, rm, "square", {inputs[1]}, squared());
+                auto sum =
+                    rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), yy);
+                auto b = rm->add_instruction(broadcast, sum);
+                return add_pointwise(p1, rm, "add", {inputs[0], b}, single_pointwise("add"));
+            });
+        mm->add_return({r});
+    }
+    migraphx::run_passes(
+        p1, {migraphx::split_reduce{.lower_max_batch = 8}, migraphx::dead_code_elimination{}});
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto x   = mm->add_parameter("x", s.as_standard());
+        auto y   = mm->add_parameter("y", s);
+        auto yr =
+            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 16, 8, 8, 64}}}), y);
+        auto partial = add_reduce(p2,
+                                  "reduce_split",
+                                  {yr},
+                                  {1, 3, 4},
+                                  [&](auto* rm, const auto& inputs, const auto& axes) {
+                                      auto yy = add_pointwise(p2, rm, "square", inputs, squared());
+                                      return rm->add_instruction(
+                                          migraphx::make_op("reduce_sum", {{"axes", axes}}), yy);
+                                  });
+        auto sq      = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {3}}}), partial);
+        auto sum     = add_reduce(p2, "reduce_final", {sq}, {1, 2, 3}, single_reduce("reduce_sum"));
+        auto b       = mm->add_instruction(broadcast, sum);
+        auto r       = add_pointwise(p2, "add", {x, b}, single_pointwise("add"));
+        mm->add_return({r});
+    }
+    EXPECT(p1 == p2);
+}
+
 TEST_CASE(many_outputs)
 {
     // With enough outputs the reduction already has enough parallelism, so

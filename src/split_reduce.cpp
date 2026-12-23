@@ -156,6 +156,14 @@ struct partial_split
     std::int64_t axis = 0;
     std::size_t group = 1;
 
+    // When several axes meet the target, split the largest stride to keep
+    // adjacent elements in the same group. Otherwise maximize the group count.
+    auto score(const shape* layout, std::size_t elements, std::size_t target) const
+    {
+        bool fits = layout != nullptr and group > 1 and elements / group <= target;
+        return std::make_pair(fits, fits ? layout->strides()[axis] : group);
+    }
+
     // Split dimension `axis` into {group, n/group} so the first fused_reduce
     // can do a partial reduction over the remaining n/group elements, which
     // stay contiguous so the reads coalesce. Broadcast dimensions stay 1.
@@ -272,7 +280,31 @@ static bool can_use_atomic_split(const std::vector<instruction_ref>& splits)
     });
 }
 
+// Fused parameters have standard shapes. Recover the physical layout only from
+// full-sized inputs feeding the reductions, not inputs used by trailing ops.
+static const shape* reduced_input_layout(const_module_ref rm,
+                                         const std::vector<instruction_ref>& inputs,
+                                         const std::vector<instruction_ref>& splits,
+                                         const std::vector<std::size_t>& lens)
+{
+    const shape* layout = nullptr;
+    bool agree          = all_of(rm->get_ins_param_map(inputs, true), [&](const auto& entry) {
+        const auto& [param, input] = entry;
+        const auto& s              = input->get_shape();
+        if(s.broadcasted() or s.lens() != lens)
+            return true;
+        if(none_of(splits, [p = param](instruction_ref split) { return reaches(p, split); }))
+            return true;
+        if(layout != nullptr and layout->strides() != s.strides())
+            return false;
+        layout = &s;
+        return true;
+    });
+    return agree ? layout : nullptr;
+}
+
 static std::optional<partial_split> find_partial_split(const_module_ref rm,
+                                                       const std::vector<instruction_ref>& inputs,
                                                        const std::vector<instruction_ref>& splits,
                                                        const std::vector<std::int64_t>& axes,
                                                        std::size_t lower_split_size)
@@ -291,21 +323,25 @@ static std::optional<partial_split> find_partial_split(const_module_ref rm,
     auto it = std::max_element(splits.begin(), splits.end(), by(std::less<>{}, [](auto split) {
                                    return split->inputs().front()->get_shape().elements();
                                }));
-    const auto& lens = (*it)->inputs().front()->get_shape().lens();
+    const auto& rshape = (*it)->inputs().front()->get_shape();
+    const auto& lens   = rshape.lens();
     assert(std::all_of(axes.begin(), axes.end(), [&](auto axis) {
         return axis >= 0 and axis < static_cast<std::int64_t>(lens.size());
     }));
-    auto relements =
-        (*it)->inputs().front()->get_shape().elements() / (*it)->get_shape().elements();
-    // Pick the reduce axis that can be split into the most groups, preferring
-    // the innermost axis on ties. The threshold is scaled by the reduction
-    // size of the other axes so the remaining reduction is below the
-    // lower_split_size.
+    auto relements     = rshape.elements() / (*it)->get_shape().elements();
+    const auto* layout = axes.size() > 1 ? reduced_input_layout(rm, inputs, splits, lens) : nullptr;
+    // The threshold is scaled by the reduction size of the other axes so the
+    // remaining reduction is below the lower_split_size.
     auto best = transform_accumulate(
         axes.begin(),
         axes.end(),
         partial_split{},
-        [](const partial_split& x, const partial_split& y) { return y.group >= x.group ? y : x; },
+        [&](const partial_split& x, const partial_split& y) {
+            return y.score(layout, relements, lower_split_size) >=
+                           x.score(layout, relements, lower_split_size)
+                       ? y
+                       : x;
+        },
         [&](std::int64_t axis) -> partial_split {
             std::size_t r = lens[axis];
             auto min_size = std::max<std::size_t>(
@@ -476,7 +512,7 @@ void split_reduce::apply(module_pass_manager& mpm) const
                            (not use_atomic or (prefer_partial_reduce and enough_work));
         std::optional<partial_split> ps;
         if(try_partial)
-            ps = find_partial_split(rm, splits, axes, lower_split_size);
+            ps = find_partial_split(rm, ins->inputs(), splits, axes, lower_split_size);
         if(not ps.has_value() and not use_atomic)
             continue;
 

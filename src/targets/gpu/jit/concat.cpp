@@ -26,7 +26,9 @@
 #include <migraphx/gpu/compile_hip_code_object.hpp>
 #include <migraphx/gpu/compile_hip.hpp>
 #include <migraphx/gpu/compile_gen.hpp>
+#include <migraphx/gpu/compile_pointwise.hpp>
 #include <migraphx/algorithm.hpp>
+#include <algorithm>
 #include <cassert>
 
 namespace migraphx {
@@ -88,7 +90,7 @@ struct concat_compiler : compiler<concat_compiler>
         auto op_names          = v.at("ops").to_vector<std::string>();
         auto args              = v.at("args");
         vectorize vec{};
-        if(axis != concat_axis)
+        if(axis != concat_axis and v.get("vectorize", true))
             vec = vectorize::elements(ctx, axis, options.virtual_inputs);
         const auto& output = options.virtual_inputs.back();
         options.emplace_param("-Wno-float-equal");
@@ -167,6 +169,12 @@ struct concat_compiler : compiler<concat_compiler>
     compiler_replace compile(context& ctx, instruction_ref ins, const operation& op) const
     {
         auto v = op.to_value();
+        // A value of a type that cannot form a vector, such as an fp8 intermediate, inside one of
+        // the fused modules rules out vectorizing the kernel
+        if(not std::all_of(ins->module_inputs().begin(),
+                           ins->module_inputs().end(),
+                           [](const_module_ref mod) { return is_vectorizable_module(mod); }))
+            v["vectorize"] = false;
         if(op.name() == "fused_concat")
         {
             std::unordered_map<std::string, std::string> mod_names_lookup;

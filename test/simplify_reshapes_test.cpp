@@ -2758,6 +2758,23 @@ TEST_CASE(gather_constant_single_index)
     EXPECT(m1 == m2);
 }
 
+TEST_CASE(gather_dynamic_data_constant_indices)
+{
+    // Only the gathered axis of data is dynamic, so the gather output is static, but the index
+    // arithmetic needs fixed data lengths and the gather is left alone.
+    migraphx::module m1;
+    {
+        auto data = m1.add_parameter(
+            "data", migraphx::shape{migraphx::shape::float_type, {{1, 4}, {4, 4}}});
+        auto indices = m1.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+        auto gather = m1.add_instruction(migraphx::make_op("gather", {{"axis", 0}}), data, indices);
+        m1.add_return({gather});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
+}
+
 TEST_CASE(gather_multi_axis_stride)
 {
     migraphx::module m1;
@@ -6240,6 +6257,31 @@ TEST_CASE(gather_slice_concat_full_rewrite)
     }
 
     EXPECT(m1.sort() == m2.sort());
+}
+
+TEST_CASE(gather_slice_concat_dynamic_data)
+{
+    // The gather output is static while its data is dynamic, so the row reorder is left alone.
+    migraphx::module m1;
+    {
+        auto data = m1.add_parameter(
+            "data", migraphx::shape{migraphx::shape::float_type, {{1, 8}, {3, 3}}});
+        auto indices = m1.add_parameter("indices", {migraphx::shape::int32_type, {4}});
+        auto gather = m1.add_instruction(migraphx::make_op("gather", {{"axis", 0}}), data, indices);
+        auto s0     = m1.add_instruction(
+            migraphx::make_op("slice", {{"axes", {0}}, {"starts", {3}}, {"ends", {4}}}), gather);
+        auto s1 = m1.add_instruction(
+            migraphx::make_op("slice", {{"axes", {0}}, {"starts", {1}}, {"ends", {2}}}), gather);
+        auto s2 = m1.add_instruction(
+            migraphx::make_op("slice", {{"axes", {0}}, {"starts", {0}}, {"ends", {1}}}), gather);
+        auto s3 = m1.add_instruction(
+            migraphx::make_op("slice", {{"axes", {0}}, {"starts", {2}}, {"ends", {3}}}), gather);
+        auto c = m1.add_instruction(migraphx::make_op("concat", {{"axis", 0}}), s0, s1, s2, s3);
+        m1.add_return({c});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    EXPECT(m1 == m2);
 }
 
 TEST_CASE(gather_slice_concat_permuted_rows)

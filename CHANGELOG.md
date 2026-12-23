@@ -48,6 +48,7 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
 * Fixed fp16 attention blocks that `fuse_attention` leaves unfused, such as a decode step with a kv cache built by `Concat`, giving `NaN`: q.k^T was written as fp16 before the scale and could overflow. When MLIR takes the `dot`, the convert to float that a promoted softmax starts with is now fused into it, so it writes the float result (#5583).
 * Fixed ONNX `ConvTranspose` with a nonzero `output_padding` and a nonzero end pad writing zeros, or only the bias, to the `output_padding` positions instead of their computed values (#5638).
+* Fixed symbolic compilation (`--enable-symbolic`) of models where a fixed-shape value, such as one row gathered along a variable axis, is used outside the specialized block that computes it. `split_sym_dim` failed with "was not specialized before consumer block"; the block now exports the value. `simplify_reshapes` also failed with "lens() called on a dynamic shape" on a gather whose output is static but whose data is dynamic.
 
 ### Optimized
 

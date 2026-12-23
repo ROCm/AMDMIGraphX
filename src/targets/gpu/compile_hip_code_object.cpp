@@ -26,6 +26,7 @@
 #include <migraphx/gpu/code_object_op.hpp>
 #include <migraphx/gpu/context.hpp>
 #include <migraphx/gpu/device_name.hpp>
+#include <migraphx/bit.hpp>
 #include <migraphx/context.hpp>
 #include <migraphx/env.hpp>
 #include <migraphx_kernels.hpp>
@@ -216,14 +217,26 @@ std::size_t compute_block_size(const context& ctx, std::size_t n, std::size_t ma
     return std::min(std::max(min_block_size, block_size), max_block_size);
 }
 
+// The pairs the topk kernel merges through lds
+constexpr std::size_t topk_lds_pairs = 8192;
+
 std::size_t compute_topk_block_size(const context& ctx, std::size_t k, std::size_t n)
 {
     assert(k > 0);
-    // The per-wave candidates are merged through lds, which holds about 8192 pairs
-    auto max_wavefronts = std::max<std::size_t>(1, 8192 / k);
+    auto max_wavefronts = std::max<std::size_t>(1, topk_lds_pairs / k);
     auto max_block_size =
         std::min<std::size_t>(max_wavefronts * ctx.get_current_device().get_wavefront_size(), 1024);
     return compute_block_size(ctx, n, max_block_size);
+}
+
+bool topk_fits_kernel(const context& ctx, std::size_t k, std::size_t n)
+{
+    // The kernel selects as many elements as the output has, at most n
+    if(bit_ceil(std::uint64_t{std::min(k, n)}) > topk_lds_pairs)
+        return false;
+    // Each lane reads fewer than 256 elements of a row (max_stride_iterations in index.hpp)
+    auto block_size = compute_topk_block_size(ctx, k, n / 4);
+    return (n + block_size - 1) / block_size < 256;
 }
 
 // Append the parameters derived from the options and the device rather than set by the caller.

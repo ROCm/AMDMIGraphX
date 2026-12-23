@@ -255,6 +255,42 @@ static void inline_trailing_module(module& m,
     m.replace_instruction(ins, replaced.front());
 }
 
+// Check both the reduce module and the scalar pointwise body. A wider result
+// alone does not mean that its producer is cheap to repeat.
+static bool is_direct_widening_convert(instruction_ref ins)
+{
+    if(ins->name() != "pointwise" or ins->inputs().size() != 1 or
+       ins->inputs().front()->name() != "@param")
+        return false;
+    const auto* pm = ins->module_inputs().front();
+    // Only @param -> convert -> @return, with no other fused operations.
+    if(pm->size() != 3)
+        return false;
+    auto outputs = pm->get_returns();
+    return outputs.size() == 1 and outputs.front()->name() == "convert" and
+           outputs.front()->inputs().front()->name() == "@param" and
+           ins->get_shape().type_size() > ins->inputs().front()->get_shape().type_size();
+}
+
+// Compute the shared conversions inside this stage instead of taking their
+// widened results as inputs.
+static module::with_inputs prepend_module(const module::with_inputs& head,
+                                          const std::vector<instruction_ref>& keys,
+                                          const module::with_inputs& tail)
+{
+    module::with_inputs result;
+    std::unordered_map<instruction_ref, instruction_ref> map_ins;
+    auto outs = result.mod.fuse(head.mod, head.inputs, &map_ins);
+    assert(outs.size() == keys.size());
+    migraphx::for_each(
+        keys.begin(), keys.end(), outs.begin(), [&](auto key, auto out) { map_ins[key] = out; });
+    result.mod.add_return(result.mod.fuse(tail.mod, tail.inputs, &map_ins));
+    std::unordered_set<instruction_ref> inputs{head.inputs.begin(), head.inputs.end()};
+    inputs.insert(tail.inputs.begin(), tail.inputs.end());
+    result.inputs = find_inputs(map_ins, inputs, &result.mod);
+    return result;
+}
+
 static std::size_t get_reduce_size(const_module_ref rm)
 {
     auto ins = std::find_if(rm->begin(), rm->end(), &is_reduce);
@@ -486,10 +522,23 @@ void split_reduce::apply(module_pass_manager& mpm) const
         if(not alive.empty())
         {
             auto mods3 = rm->split(ins->inputs(), alive, splits);
-            auto r     = insert_module_inline(mpm.get_module(), ins, mods3[0]);
-            mods3[1].replace(alive, r);
-            mods3[2].replace(alive, r);
-            mods = {std::move(mods3[1]), std::move(mods3[2])};
+            // Prepending duplicates the entire head. Only do this for direct
+            // conversions used on both sides, avoiding a wide write and two reads.
+            if(all_of(alive, [&](instruction_ref a) {
+                   return is_direct_widening_convert(a) and contains(mods3[1].inputs, a) and
+                          contains(mods3[2].inputs, a);
+               }))
+            {
+                mods = {prepend_module(mods3[0], alive, mods3[1]),
+                        prepend_module(mods3[0], alive, mods3[2])};
+            }
+            else
+            {
+                auto r = insert_module_inline(mpm.get_module(), ins, mods3[0]);
+                mods3[1].replace(alive, r);
+                mods3[2].replace(alive, r);
+                mods = {std::move(mods3[1]), std::move(mods3[2])};
+            }
         }
         else
         {

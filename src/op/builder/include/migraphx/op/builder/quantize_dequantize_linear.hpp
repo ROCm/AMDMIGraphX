@@ -106,7 +106,7 @@ transform_quantize_dequantize_linear_inputs(Builder& bldr,
                            ") must be of same rank for block granularity");
         }
 
-        const auto x_lens = x_shape.lens();
+        const auto& x_lens = x_shape.lens();
         for(auto i = 0u; i < x_lens.size(); ++i)
         {
             if(x_lens[i] != y_scale_lens[i] and i != axis)

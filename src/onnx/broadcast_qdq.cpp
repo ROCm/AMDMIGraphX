@@ -23,6 +23,7 @@
  */
 
 #include <migraphx/onnx/broadcast_qdq.hpp>
+#include <migraphx/tune_axis.hpp>
 #include <numeric>
 
 namespace migraphx {
@@ -48,7 +49,7 @@ instruction_ref bcast_qdq_instr(const std::string& op_name,
             if(per_axis)
             {
                 const auto rank = x_in->get_shape().ndim();
-                const auto ax   = static_cast<std::size_t>(axis < 0 ? axis + rank : axis);
+                const auto ax   = tune_axis(rank, axis, op_name);
                 std::vector<int64_t> unsqueeze_axes(rank);
                 std::iota(unsqueeze_axes.begin(), unsqueeze_axes.end(), 0);
                 unsqueeze_axes.erase(unsqueeze_axes.begin() + ax);

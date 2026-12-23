@@ -40,6 +40,7 @@ Full documentation for MIGraphX is available at
 * Fixed ONNX `QuantizeLinear` rejecting an input and a scale of different types from opset 23, where ONNX allows it (for example an fp16 input with a float scale), and failing on such inputs when quantizing to FP4.
 * Fixed wrong results from quantized average pooling, such as `QLinearGlobalAveragePool` or a QDQ `GlobalAveragePool`, after a uint8 quantize: `simplify_qdq` removed the quantize/dequantize pair in front of the pooling, so the pooling averaged values that were neither rounded nor clamped to the quantized range. When the zero point is 0 that clamp acts as a ReLU, so SqueezeNet INT8 gave too-low results on the GPU. `simplify_qdq` now folds the output scale into the pooling input, as it does for `add`, and keeps the rounding and clamping (AIMIGRAPHX-884).
 * Fixed the ONNX parser decoding `FLOAT8E4M3FNUZ` tensors stored in `int32_data` as numeric values instead of as 8-bit patterns.
+* Fixed a compilation error when the two branches of an `If` require different symbolic dimensions for the same input (#5561).
 * Fixed `fp8_ocp_to_fnuz` turning `fp8e4m3fn` negative zero into NaN on GPUs without OCP fp8 support.
 * Fixed a GPU `Loop` with more than 10 body outputs aborting with `stoi` while reading the output index from the padded parameter name (`#output_:00010`) (#5536).
 * Fixed `migraphx-driver run` and `perf` aborting with "Tuple cannot be visited" on a program with a tuple output parameter, such as a GPU `NonZero` (#5533).

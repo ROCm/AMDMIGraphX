@@ -97,8 +97,31 @@ struct find_tanh_fast_gelu
     }
 };
 
+/**
+ * Both find_gelu_erf and find_tanh_fast_gelu are only reachable from a "tanh" instruction
+ * (gelu_tanh_matcher::tanh_fn() in match/gelu_tanh.hpp rooted at f("tanh")); find_gelu_erf can
+ * additionally match starting from an "erf" instruction (gelu_erf_matcher::erf_fn() in
+ * match/gelu_erf.hpp rooted at f("erf")). Neither matcher can match anything without one of
+ * these ops present, since both are required (non-optional) nodes of every matched pattern, not
+ * just a likely location for one. So if the module contains neither op, skip the sweep(s) below
+ * entirely: this is a necessary condition for a match under either fast_math setting, and is
+ * therefore conservative regardless of which branch runs.
+ */
+static bool has_gelu_candidate(const module& m)
+{
+    for(auto ins : iterator_for(m))
+    {
+        if(contains({"tanh", "erf"}, ins->name()))
+            return true;
+    }
+    return false;
+}
+
 void rewrite_gelu::apply(module& m) const
 {
+    if(not has_gelu_candidate(m))
+        return;
+
     if(fast_math)
     {
         match::find_matches(m, find_gelu_erf{});

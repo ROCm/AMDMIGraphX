@@ -241,4 +241,28 @@ TEST_CASE(fastgelu_fp16)
     EXPECT(m1 == m2);
 }
 
+TEST_CASE(no_gelu_swiglu_unchanged)
+{
+    // SwiGLU (as in Llama): no tanh or erf, so the pass must leave the module as it is
+    // under either fast_math setting.
+    migraphx::shape s1{migraphx::shape::half_type, {2, 4, 8}};
+    for(bool fast_math : {true, false})
+    {
+        migraphx::module m1;
+        {
+            auto gate = m1.add_parameter("gate", s1);
+            auto up   = m1.add_parameter("up", s1);
+            auto sig  = m1.add_instruction(migraphx::make_op("sigmoid"), gate);
+            auto silu = m1.add_instruction(migraphx::make_op("mul"), gate, sig);
+            auto y    = m1.add_instruction(migraphx::make_op("mul"), silu, up);
+            m1.add_return({y});
+        }
+        migraphx::module m2 = m1;
+        migraphx::rewrite_gelu pass;
+        pass.fast_math = fast_math;
+        pass.apply(m1);
+        EXPECT(m1 == m2);
+    }
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

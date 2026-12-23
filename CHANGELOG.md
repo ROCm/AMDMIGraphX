@@ -17,6 +17,7 @@ Full documentation for MIGraphX is available at
 
 ### Changed
 
+* Removed the dedicated FP32 3x3 stride-2 convolution kernel on gfx12 and its `MIGRAPHX_DISABLE_CONV3X3S2` option. With `disable_direct_conv` set, these convolutions now follow the standard GPU lowering path.
 * Changed symbolic evaluation to preserve values through full multidimensional slices and reversals of length-one axes.
 * Changed ONNX `Range` parsing to give the output a bounded symbolic dimension when the range of a run-time limit (such as a count of selected elements) can be inferred, and to set `dynamic_range`'s `max_output` to that bound, instead of an unbounded length (#5667).
 * Changed symbolic evaluation of `convert` to also cover `float` and `double` for whole-number values, and extended it to `float` and `double` results of the binary operators (`add`, `sub`, `mul`, `div`, `min`, `max`), so a size computed as `int(min(limit, float(n)))`, as tf2onnx exports a TensorFlow `minimum`, keeps a symbolic value (#5515).
@@ -51,6 +52,7 @@ Full documentation for MIGraphX is available at
 
 ### Optimized
 
+* Enabled direct convolution by default on gfx1100 and gfx1151. Tuned FP32 3x3 stride-2 convolutions on gfx1100, gfx1151, gfx1200 and gfx1201.
 * Improved convolution performance on large inputs by having the default `channels_auto` value of the `convolution_layout` backend option weigh each layout and contiguous copy by the bytes it moves instead of counting copies, so full-resolution activation copies no longer make it pick `channels_last` over a faster `channels_first`. This applies on gfx11 and gfx12; other GPUs keep counting copies (#5503).
 * Changed GPU tuning to time candidates as HIP graphs when every candidate for a problem launches only kernels. This removes host launch gaps from the measurements of kernels that run for a few microseconds, so tuning picks faster solutions (#5485).
 * Improved the speed of loading and saving compiled programs with `migraphx::load` and `migraphx::save`. Loading no longer deep-copies msgpack values, the module tree and operator fields, and saving no longer copies the map of instruction names for every instruction. GPU code objects are now saved in the MXR as one binary instead of an array with one value per byte. MXR files saved by earlier versions still load, and earlier versions can load the new files. On a program with 7,920 code objects, loading drops from 6.5 s to 1.6 s and saving from 83 s to 2.5 s (#5732).

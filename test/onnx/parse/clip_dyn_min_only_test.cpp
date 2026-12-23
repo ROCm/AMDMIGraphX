@@ -53,6 +53,7 @@ TEST_CASE(clip_dyn_min_only_test)
     mm->add_return({ret});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes   = false;
     options.default_dyn_dim_value = {2, 8, {3}};
     auto prog                     = read_onnx("clip_dyn_min_only_test.onnx", options);
 

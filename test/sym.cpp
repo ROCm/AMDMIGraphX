@@ -3286,8 +3286,9 @@ TEST_CASE(symbol_name_registry_sanitizes_external_names)
 {
     migraphx::sym::symbol_name_registry names;
     EXPECT(names.resolve("input.1") == "input_1");
-    EXPECT(names.resolve("2d") == "_2d");
-    EXPECT(names.resolve("") == "_");
+    EXPECT(names.resolve("2d") == "s2d");
+    EXPECT(names.resolve("_n") == "s_n");
+    EXPECT(names.resolve("") == "s");
 
     migraphx::sym::symbol_name_registry canonical_names;
     EXPECT(canonical_names.resolve("batch_size") == "batch_size");

@@ -1753,6 +1753,25 @@ struct find_concat_op
         return nonconst > 2;
     }
 
+    template <class Iterator>
+    static bool has_dependent_user(instruction_ref ins, Iterator start, Iterator last)
+    {
+        return std::any_of(start, last, [&](instruction_ref orig) {
+            if(orig->outputs().size() < 2)
+                return false;
+            // Skip if any multi-use input feeds into another group member,
+            // since the fused result would redundantly recompute the dominated
+            // input without being able to eliminate the original.
+            if(std::any_of(
+                   start, last, [&](instruction_ref g) { return g != orig and reaches(orig, g); }))
+                return true;
+            // apply() moves the other users of a multi-use input after the concat, so none of them
+            // can feed the concat.
+            return any_of(orig->outputs(),
+                          [&](instruction_ref out) { return out != ins and reaches(out, ins); });
+        });
+    }
+
     // Fuse a group of equivalent concat inputs [start, last) into a single
     // operation applied to concatenated arguments. Multi-use inputs are recorded
     // in `replacements` so they can be rewired to slices of the fused result.
@@ -1770,25 +1789,7 @@ struct find_concat_op
         auto x = *start;
         if(std::any_of(start, last, [](instruction_ref i) { return rejected_inputs(i->inputs()); }))
             return {start, last};
-        // Skip if any multi-use input feeds into another group member,
-        // since the fused result would redundantly recompute the dominated
-        // input without being able to eliminate the original.
-        if(std::any_of(start, last, [&](instruction_ref orig) {
-               return orig->outputs().size() > 1 and
-                      std::any_of(start, last, [&](instruction_ref g) {
-                          return g != orig and reaches(orig, g);
-                      });
-           }))
-            return {start, last};
-        // apply() moves the other users of a multi-use input after the concat, so none of them
-        // can feed the concat.
-        if(std::any_of(start, last, [&](instruction_ref orig) {
-               return orig->outputs().size() > 1 and
-                      std::any_of(
-                          orig->outputs().begin(), orig->outputs().end(), [&](instruction_ref out) {
-                              return out != ins and reaches(out, ins);
-                          });
-           }))
+        if(has_dependent_user(ins, start, last))
             return {start, last};
         auto op = x->get_operator();
         if(not is_valid_op(op))

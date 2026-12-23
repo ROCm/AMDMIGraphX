@@ -845,6 +845,20 @@ def averagepool_dyn_asym_padding_error_test():
 
 
 @onnx_test()
+def averagepool_dyn_batch_same_upper_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [None, 1, 5, 5])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [None, 1, 5, 5])
+
+    node = onnx.helper.make_node('AveragePool',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 kernel_shape=[2, 2],
+                                 auto_pad='SAME_UPPER')
+
+    return ([node], [x], [y])
+
+
+@onnx_test()
 def averagepool_dyn_cip_error_test():
     x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [None, 1, 5, 5])
     y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [None, 1, 1, 1])
@@ -11451,6 +11465,48 @@ def maxpool_same_upper_test():
                                  outputs=['y'],
                                  kernel_shape=[2, 2],
                                  auto_pad='SAME_UPPER')
+
+    return ([node], [x], [y])
+
+
+@onnx_test()
+def maxpool_dyn_batch_same_upper_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [None, 1, 5, 5])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [None, 1, 5, 5])
+
+    node = onnx.helper.make_node('MaxPool',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 kernel_shape=[2, 2],
+                                 auto_pad='SAME_UPPER')
+
+    return ([node], [x], [y])
+
+
+@onnx_test()
+def maxpool_dyn_batch_same_lower_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [None, 1, 5, 5])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [None, 1, 5, 5])
+
+    node = onnx.helper.make_node('MaxPool',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 kernel_shape=[2, 2],
+                                 auto_pad='SAME_LOWER')
+
+    return ([node], [x], [y])
+
+
+@onnx_test()
+def maxpool_dyn_batch_valid_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [None, 1, 5, 5])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [None, 1, 4, 4])
+
+    node = onnx.helper.make_node('MaxPool',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 kernel_shape=[2, 2],
+                                 auto_pad='VALID')
 
     return ([node], [x], [y])
 

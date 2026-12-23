@@ -1222,6 +1222,9 @@ bool operator==(const shape::dynamic_dimension& x, const shape::dynamic_dimensio
 {
     if(not(x.sym_expr == y.sym_expr))
         return false;
+    // A symbolic dimension's bounds and optimals come from its expression
+    if(x.is_symbolic())
+        return true;
     return (x.get_interval() == y.get_interval() and
             ((x.is_fixed() and y.is_fixed()) or (x.get_optimals() == y.get_optimals())));
 }

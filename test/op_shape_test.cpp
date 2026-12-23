@@ -4305,6 +4305,32 @@ TEST_CASE(quant_dot_2args)
     }
 }
 
+TEST_CASE(quant_dot_scaled_mixed_types)
+{
+    migraphx::shape s_e4m3{migraphx::shape::fp8e4m3fn_type, {2, 64}};
+    migraphx::shape s_e5m2{migraphx::shape::fp8e5m2_type, {64, 8}};
+    migraphx::shape s_float_scale_a{migraphx::shape::float_type, {2, 64}};
+    migraphx::shape s_e4m3_scale_b{migraphx::shape::fp8e4m3fn_type, {64, 8}};
+    expect_shape(migraphx::shape{migraphx::shape::float_type, {2, 8}},
+                 migraphx::make_op("quant_dot"),
+                 s_e4m3,
+                 s_e5m2,
+                 s_float_scale_a,
+                 s_e4m3_scale_b);
+    // Only the scaled form mixes types
+    throws_shape(migraphx::make_op("quant_dot"), s_e4m3, s_e5m2);
+    throws_shape(migraphx::make_op("quant_dot"),
+                 migraphx::shape{migraphx::shape::int8_type, {2, 64}},
+                 s_e5m2,
+                 s_float_scale_a,
+                 s_e4m3_scale_b);
+    throws_shape(migraphx::make_op("quant_dot"),
+                 s_e4m3,
+                 s_e5m2,
+                 s_float_scale_a,
+                 migraphx::shape{migraphx::shape::int8_type, {64, 8}});
+}
+
 TEST_CASE(quant_dot_dyn)
 {
     migraphx::shape s_a{migraphx::shape::int8_type, {{1, 4}, {3, 3}}};

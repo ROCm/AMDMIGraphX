@@ -351,7 +351,9 @@ struct pipeline_factory
                         dead_code_elimination{}),
             simplify_qdq{.use_mx_quant =
                              mlir_enabled() and gpu::gfx_has_mx_intrinsics(*get_context()),
-                         .mx_pack_along_k = gpu::gfx_needs_k_packed_fp4(*get_context())},
+                         .mx_block_sizes  = gpu::gfx_mx_block_sizes(*get_context()),
+                         .mx_pack_along_k = gpu::gfx_needs_k_packed_fp4(*get_context()),
+                         .mx_fp8_and_e4m3 = gpu::gfx_has_mx_fp8_and_e4m3(*get_context())},
             enable_pass(not mlir_enabled(), rewrite_quantization{}),
             dead_code_elimination{},
             eliminate_data_type_for_gpu{.disable_64bit = options.fast_math, .ctx = get_context()},

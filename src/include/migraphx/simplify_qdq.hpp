@@ -45,6 +45,8 @@ struct MIGRAPHX_EXPORT simplify_qdq
     std::set<std::size_t> mx_block_sizes = {32};
     // The scaled GEMM can only read fp4 packed along K, so other operands are repacked
     bool mx_pack_along_k = false;
+    // The scaled GEMM also takes fp8 data, and E4M3 block scales on fp4 data
+    bool mx_fp8_and_e4m3 = false;
     std::string name() const { return "simplify_qdq"; }
     void apply(module& m) const;
 };

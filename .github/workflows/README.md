@@ -58,6 +58,15 @@ Overall, this workflow automates the process of building and testing the AMDMIGr
 
      - On push to the `develop`, `master`, and `release/**` branches.
 
+- ## CI gate
+    The first job, `gate` ("CI gate", shared with `windows.yaml` through `.github/actions/ci-gate`), decides how much of the workflow a run needs:
+
+     - Pushes and ordinary pull requests run every job.
+
+     - A pull request that only changes documentation (`docs/**` except CMake files, `*.md`, `*.rst`, `.readthedocs.yaml`) runs the lint, format and spelling jobs (`format`, `pyflakes`, `licensing`, `misspell`) and skips the build, test and static-analysis jobs. Small stand-in jobs report the required `linux (...)`, `linux-fpga (...)` and `windows-cpu (...)` checks as passed, because a skipped matrix job is reported under its unexpanded name and would leave those checks waiting.
+
+     - A Dependabot pull request runs nothing until an owner, member or collaborator approves it. Until then the gate job fails with "Waiting for approval" and every other job is skipped. `ci-on-approval.yaml` then re-runs the blocked runs.
+
 - ## Jobs
     The following jobs are executed in the workflow:
      - `cancel`: This job is responsible for canceling any previous runs of the workflow that may still be running. It runs on an `ubuntu-latest` runner and uses the `styfle/cancel-workflow-action` action to cancel any previous runs of the workflow.
@@ -81,6 +90,19 @@ Overall, this workflow automates the process of building and testing the AMDMIGr
      - `linux-fpga`: this job builds and tests AMDMIGraphX on a Linux operating system with support for FPGA acceleration. It includes additional steps to verify FPGA functionality and performance.
 
     For more details, please refer to the [ci.yaml](https://github.com/ROCm/AMDMIGraphX/blob/develop/.github/workflows/ci.yaml) file in the repository.
+
+---
+## `ci-on-approval.yaml`
+
+<p>
+Re-runs the CI of a Dependabot pull request once it is approved.
+</p>
+
+- ## Trigger
+    A pull request review is submitted. The job only runs when the review approves a Dependabot PR and the reviewer is an owner, member or collaborator.
+
+- ## Jobs
+     - `rerun`: finds the `ci.yaml` and `windows.yaml` runs for the PR's head commit whose `CI gate` job failed (blocked waiting for approval) and re-runs them. The gate then sees the approval and runs every job. If the gate already passed, for example on a re-approval while CI is running, it stops right away; it waits up to 15 minutes in total for runs that are still queued.
 
 ---
 ## `clean-closed-pr-caches.yaml`

@@ -1705,6 +1705,24 @@ def concat_dyn_test():
 
 
 @onnx_test()
+def concat_empty_constant_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [1, 3, 4])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [1, 3, 4])
+
+    empty = onnx.helper.make_node('Constant',
+                                  inputs=[],
+                                  outputs=['empty'],
+                                  value=from_array(
+                                      np.zeros([1, 0, 4], dtype=np.float32)))
+    node = onnx.helper.make_node('Concat',
+                                 inputs=['empty', 'x'],
+                                 axis=1,
+                                 outputs=['y'])
+
+    return ([empty, node], [x], [y])
+
+
+@onnx_test()
 def concat_symbolic_test():
     x = helper.make_tensor_value_info('x', TensorProto.FLOAT, ['a', 4])
     y = helper.make_tensor_value_info('y', TensorProto.FLOAT, ['b', 4])

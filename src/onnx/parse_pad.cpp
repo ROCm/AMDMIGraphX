@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -26,7 +26,10 @@
 #include <migraphx/ranges.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/make_op.hpp>
+#include <migraphx/int_like.hpp>
 #include <migraphx/op/pad.hpp>
+#include <migraphx/serialize.hpp>
+#include <migraphx/sym.hpp>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -150,11 +153,82 @@ struct parse_pad : op_parser<parse_pad>
         return new_pads;
     }
 
+    // `pads` that are not constant but known as expressions over the symbols of the program: a pad
+    // whose pads attribute holds the expressions, with the pads input for their run-time value
+    instruction_ref parse_symbolic_pads(const onnx_parser& parser,
+                                        const onnx_parser::node_info& info,
+                                        const std::vector<instruction_ref>& args,
+                                        const std::vector<sym::expr>& pads) const
+    {
+        auto x            = args.front();
+        size_t input_rank = x->get_shape().ndim();
+        if(x->get_shape().dynamic() and not x->get_shape().symbolic())
+            MIGRAPHX_THROW("PARSE_PAD: non-constant `pads` need a static or symbolic input shape");
+        if(parse_mode(info, args) != "constant")
+            MIGRAPHX_THROW("PARSE_PAD: non-constant `pads` are only supported in constant mode");
+        if(not parse_axes(args, true).empty())
+            MIGRAPHX_THROW("PARSE_PAD: non-constant `pads` are not supported with `axes`");
+        if(pads.size() != input_rank * 2)
+        {
+            MIGRAPHX_THROW("PARSE_PAD: number of elements of pads should be equal to 2 * "
+                           "input rank");
+        }
+
+        const auto zero = sym::lit(int64_t{0});
+        // Cropping by a pad that could be negative at run time is not supported
+        if(std::any_of(pads.begin(), pads.end(), [&](const auto& pad) {
+               return sym::strict_less(pad, zero).value_or(true);
+           }))
+            MIGRAPHX_THROW("PARSE_PAD: non-constant `pads` must be nonnegative");
+
+        const auto value = parse_constant_value(parser, info, args);
+        // Padding only at the end of each axis up to its upper bound, as for a pad to the maximum
+        // count of a data-dependent length, is fixed_pad, whose output is static
+        if(x->get_shape().symbolic() and std::all_of(pads.begin(),
+                                                     pads.begin() + input_rank,
+                                                     [&](const auto& pad) { return pad == zero; }))
+        {
+            const auto dims     = x->get_shape().to_symbolic().dyn_dims();
+            const auto max_lens = x->get_shape().max_lens();
+            auto padded_to_max  = [&](std::size_t axis) {
+                auto size = sym::fixed_value(dims.at(axis).sym_expr + pads.at(axis + input_rank));
+                return size.has_value() and sym::to<int64_t>(*size) >= 0 and
+                       sym::to<std::size_t>(*size) == max_lens.at(axis);
+            };
+            auto axes = range(input_rank);
+            if(std::all_of(axes.begin(), axes.end(), padded_to_max))
+                return info.add_instruction(make_op("fixed_pad", {{"value", value}}), x);
+        }
+
+        // A pad that is a constant stays an integer
+        std::vector<int_like> pads_attr(pads.size());
+        std::transform(pads.begin(), pads.end(), pads_attr.begin(), [](const auto& pad) {
+            auto fixed = sym::fixed_value(pad);
+            return fixed.has_value() ? int_like{sym::to<int64_t>(*fixed)} : int_like{pad};
+        });
+        auto pads_input = args.at(1);
+        if(pads_input->get_shape().type() != shape::int64_type)
+            pads_input = info.add_instruction(
+                make_op("convert", {{"target_type", shape::int64_type}}), pads_input);
+        return info.add_instruction(
+            make_op("pad", {{"pads", to_value(pads_attr)}, {"value", value}}), x, pads_input);
+    }
+
     instruction_ref parse(const op_desc& /*opd*/,
                           const onnx_parser& parser,
                           const onnx_parser::node_info& info,
                           const std::vector<instruction_ref>& args) const
     {
+        if(args.size() >= 2 and args.at(1)->eval().empty())
+        {
+            const auto pads_value = args.at(1)->sym_eval();
+            if(not pads_value.empty())
+            {
+                const auto expressions = pads_value.get();
+                return parse_symbolic_pads(
+                    parser, info, args, {expressions.begin(), expressions.end()});
+            }
+        }
         std::vector<int64_t> pads = parse_pads(info, args);
 
         // check if padding is actually being done (at least one value is nonzero)

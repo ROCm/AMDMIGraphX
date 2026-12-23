@@ -25,6 +25,10 @@ Full documentation for MIGraphX is available at
 
 * Changed `gather` symbolic evaluation to give the repeated value of data holding one value for every element without needing the indices, so a slice by a count read with a run-time index (as in the TensorFlow object detection postprocessing) stays static (#5513).
 
+### Changed
+
+* Added symbolic pads to the `pad` operator, with the run-time pads as an optional input, and parsing of ONNX `Pad` with `pads` that are not constant but resolve to symbolic expressions, such as the pads tf2onnx computes from a tensor's shape, along with symbolic evaluation of `transpose` and of `concat` on inputs of any rank. A pad that fills each axis up to its upper bound becomes `fixed_pad` (#5514).
+
 ### Resolved issues
 
 * Fixed wrong GPU results from QDQ models where a quantize/dequantize pair feeds an operator that is not quantized, such as `LRN`, `ReduceMean`, or an `Add` followed by `Relu`: `simplify_qdq` removed the pair, so that operator computed on values that were neither rounded nor clamped to the quantized range. CaffeNet, AlexNet, GoogLeNet and Inception-v1 from the ONNX model zoo failed on the GPU. `simplify_qdq` now removes a pair only when a quantize with the same scale and zero point applies the same rounding and clamping again (AIMIGRAPHX-1395).

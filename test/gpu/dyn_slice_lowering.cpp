@@ -42,8 +42,8 @@ static void run_lowering(migraphx::module& m, bool offload_copy = false)
                           migraphx::dead_code_elimination{}});
 }
 
-// After lowering, a slice with runtime inputs should have hip::copy_from_gpu
-// inserted for the metadata inputs. Synchronization is added after scheduling.
+// After lowering, a slice with runtime inputs should have hip::load_scalar
+// inserted for the metadata inputs that occupy a single element.
 TEST_CASE(dyn_slice_lowering_runtime_inputs)
 {
     migraphx::shape data_s{migraphx::shape::float_type, {{2, 4}, {2, 4}, {3, 8}}};
@@ -65,10 +65,42 @@ TEST_CASE(dyn_slice_lowering_runtime_inputs)
         auto data        = m2.add_parameter("data", data_s);
         auto starts      = m2.add_parameter("starts", idx_s);
         auto ends        = m2.add_parameter("ends", idx_s);
+        auto copy_starts = m2.add_instruction(migraphx::make_op("hip::load_scalar"), starts);
+        auto copy_ends   = m2.add_instruction(migraphx::make_op("hip::load_scalar"), ends);
+        auto sl          = m2.add_instruction(
+            migraphx::make_op("slice", {{"axes", {2}}}), data, copy_starts, copy_ends);
+        m2.add_return({sl});
+    }
+    EXPECT(m1 == m2);
+}
+
+// Metadata inputs with more than one element are copied with hip::copy_from_gpu.
+// Synchronization is added after scheduling.
+TEST_CASE(dyn_slice_lowering_runtime_inputs_multiple_axes)
+{
+    migraphx::shape data_s{migraphx::shape::float_type, {{2, 4}, {2, 4}, {3, 8}}};
+    migraphx::shape idx_s{migraphx::shape::int32_type, {2}};
+
+    migraphx::module m1;
+    {
+        auto data   = m1.add_parameter("data", data_s);
+        auto starts = m1.add_parameter("starts", idx_s);
+        auto ends   = m1.add_parameter("ends", idx_s);
+        auto sl =
+            m1.add_instruction(migraphx::make_op("slice", {{"axes", {1, 2}}}), data, starts, ends);
+        m1.add_return({sl});
+    }
+    run_lowering(m1);
+
+    migraphx::module m2;
+    {
+        auto data        = m2.add_parameter("data", data_s);
+        auto starts      = m2.add_parameter("starts", idx_s);
+        auto ends        = m2.add_parameter("ends", idx_s);
         auto copy_starts = m2.add_instruction(migraphx::make_op("hip::copy_from_gpu"), starts);
         auto copy_ends   = m2.add_instruction(migraphx::make_op("hip::copy_from_gpu"), ends);
         auto sl          = m2.add_instruction(
-            migraphx::make_op("slice", {{"axes", {2}}}), data, copy_starts, copy_ends);
+            migraphx::make_op("slice", {{"axes", {1, 2}}}), data, copy_starts, copy_ends);
         m2.add_return({sl});
     }
     EXPECT(m1 == m2);
@@ -96,8 +128,8 @@ TEST_CASE(dyn_slice_lowering_dyn_slice_op)
         auto data        = m2.add_parameter("data", data_s);
         auto starts      = m2.add_parameter("starts", idx_s);
         auto ends        = m2.add_parameter("ends", idx_s);
-        auto copy_starts = m2.add_instruction(migraphx::make_op("hip::copy_from_gpu"), starts);
-        auto copy_ends   = m2.add_instruction(migraphx::make_op("hip::copy_from_gpu"), ends);
+        auto copy_starts = m2.add_instruction(migraphx::make_op("hip::load_scalar"), starts);
+        auto copy_ends   = m2.add_instruction(migraphx::make_op("hip::load_scalar"), ends);
         auto sl          = m2.add_instruction(op, data, copy_starts, copy_ends);
         m2.add_return({sl});
     }
@@ -138,7 +170,7 @@ TEST_CASE(dyn_slice_lowering_mixed_host_and_device_metadata)
         auto data      = m2.add_parameter("data", data_shape);
         auto ends      = m2.add_parameter("ends", index_shape);
         auto starts    = m2.add_instruction(eval_op, source);
-        auto copy_ends = m2.add_instruction(migraphx::make_op("hip::copy_from_gpu"), ends);
+        auto copy_ends = m2.add_instruction(migraphx::make_op("hip::load_scalar"), ends);
         auto slice     = m2.add_instruction(slice_op, data, starts, copy_ends);
         m2.add_return({slice});
     }
@@ -183,7 +215,7 @@ TEST_CASE(broadcast_with_dims_lowering_runtime_dims)
     {
         auto data      = m2.add_parameter("data", data_s);
         auto dims      = m2.add_parameter("dims", dims_s);
-        auto copy_dims = m2.add_instruction(migraphx::make_op("hip::copy_from_gpu"), dims);
+        auto copy_dims = m2.add_instruction(migraphx::make_op("hip::load_scalar"), dims);
         auto b = m2.add_instruction(migraphx::make_op("broadcast_with_dims"), data, copy_dims);
         m2.add_return({b});
     }

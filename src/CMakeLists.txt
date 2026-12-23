@@ -79,6 +79,7 @@ add_library(migraphx
     external_data.cpp
     file_buffer.cpp
     fileutils.cpp
+    fold_symbolic_zeros.cpp
     fp_to_double.cpp
     fp8_ocp_to_fnuz.cpp
     fuse_attention.cpp

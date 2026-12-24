@@ -86,7 +86,7 @@ struct quantizelinear : op_builder<quantizelinear>
 
     void convert_arg_to_common_type(module& m, std::vector<instruction_ref>& args) const
     {
-        auto common_type = common_shape({args[0]->get_shape(), args[1]->get_shape()}).type();
+        auto common_type = compute_common_types({args[0]->get_shape(), args[1]->get_shape()});
         std::transform(args.begin(), args.begin() + 2, args.begin(), [&](auto ins) {
             if(ins->get_shape().type() != common_type)
                 ins = m.add_instruction(make_op("convert", {{"target_type", common_type}}), ins);

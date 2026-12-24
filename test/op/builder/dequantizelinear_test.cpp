@@ -210,6 +210,20 @@ TEST_CASE(dequantizelinear_blocked_invalid_rank_op_builder_test)
                                              "must be of same rank for block granularity"));
 }
 
+TEST_CASE(dequantizelinear_blocked_dynamic_op_builder_test)
+{
+    migraphx::module m;
+    m.add_parameter("x", {migraphx::shape::int8_type, {{1, 4}, {4, 4}, {6, 6}}});
+    m.add_parameter("s", {migraphx::shape::float_type, {3, 4, 3}});
+    m.add_parameter("zp", {migraphx::shape::int8_type, {3, 4, 3}});
+    EXPECT(test::throws<migraphx::exception>(
+        [&] {
+            make_op_module(
+                "dequantizelinear", {{"axis", 2}, {"block_size", 2}}, m.get_parameters());
+        },
+        "dequantizelinear: block granularity is not supported for a dynamic x"));
+}
+
 TEST_CASE(dequantizelinear_blocked_invalid_shape_op_builder_test)
 {
     auto ctx = blocked_context({4, 6}, {5, 3}, 1, 2);

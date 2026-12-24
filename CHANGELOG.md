@@ -102,6 +102,7 @@ Full documentation for MIGraphX is available at
 * Fixed GPU compile hanging in `simplify_algebra` when the branches of an `if` use the same value of the enclosing module, for example a `MatMul` of the same input in both branches: the horizontal dot fusion and `find_splits` now only take the users in the module being simplified (#5546).
 * Fixed a GPU memory access fault when a single-element constant is converted to a wider type (for example an `int32` index or a `float` `Loop` trip count converted to `int64`): `propagate_constant` folds the `convert` again instead of leaving it to run on the host (regression from #5138).
 * Fixed GPU `fixed_pad` of a non-standard int64 tensor, such as the box indices of a `NonMaxSuppression` result that `split_sym_dim` pads to their bound, failing with "Unsupported data type on GPU" (#5524).
+* Fixed parsing quantized ONNX models (`DequantizeLinear`, `QuantizeLinear`, `QLinearConv`, `QLinearMatMul`, `QLinearConcat`) whose input has a data-dependent shape, such as the ROI heads of the INT8 MaskRCNN, which failed with "lens() called on a dynamic shape" (ROCM-36287).
 * Fixed `simplify_reshapes` replacing a slice of a 1-D tensor broadcast to a higher rank with the bare slice, which failed compile with `Dimensions do not match` (#5558).
 * Fixed `eliminate_convert` removing nested converts that change the values, a round trip through bool or a truncation from a floating point to an integer type (for example `float -> bool -> float` returned the input instead of 0 or 1) (#5534).
 * Fixed GPU MLIR fusion of a dot or convolution in a branch of an `if` that reads values of the enclosing module, which failed with `gpu::mlir_op: Mismatched dims` because those inputs were dropped (#5547).
@@ -110,6 +111,8 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX models whose sibling subgraphs (for example the bodies of two `Loop` nodes) use the same parameter names, which failed with "subgraph ... has parameter name ... existing in parent graph" (#5103).
 * Fixed parsing ONNX `Tile` with symbolic shapes when its repeats are computed from the `Shape` of a dynamic input and every repeat has a fixed value (#5575).
 * Fixed parsing ONNX `GatherElements` with indices that have a dynamic shape, which failed with "lens() called on a dynamic shape" (#5576).
+* Fixed the quantized MaskRCNN model failing on the GPU with dynamic QDQ shapes and run-time compiled pointwise kernels (#5669).
+* Fixed very slow hipRTC compilation with Clang 24 by suppressing the whole `-Wlifetime-safety-experimental` warning group (#5669).
 * Fixed out-of-process hiprtc compiles hanging on Windows: the `migraphx-hiprtc-driver` child could stay alive after writing its reply, because DLL detach deadlocked on compiler-library locks, so the parent never returned. The child now exits without running DLL detach.
 
 ### Optimized

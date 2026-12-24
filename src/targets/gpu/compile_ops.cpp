@@ -348,7 +348,13 @@ struct dynamic_code_object_op
         module static_submod;
         auto op_name          = any_cast<precompile_op>(pre_op).op.name();
         auto runtime_mod_name = "runtime_mod:" + op_name;
-        if(not module_args.empty())
+        // Pointwise submodules have scalar parameters and take their shapes from the inputs
+        if(op_name == "pointwise")
+        {
+            static_submod    = *module_args.front();
+            runtime_mod_name = "runtime_mod:" + module_args.front()->name();
+        }
+        else if(not module_args.empty())
         {
             auto pnames = module_args.front()->get_parameter_names();
             std::unordered_map<std::string, shape> mod_arg_shapes;

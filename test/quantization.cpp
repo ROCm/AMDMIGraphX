@@ -1137,6 +1137,44 @@ TEST_CASE(int8_quantization_dot)
     }
 }
 
+// Only the dot has an fp8 version, so the add and relu must not get quantize/dequantize pairs:
+// simplify_qdq keeps such pairs, and they run as extra kernels
+TEST_CASE(fp8_quantization_only_quantizable_ops)
+{
+    migraphx::shape sa{migraphx::shape::float_type, {2, 16}};
+    migraphx::shape sb{migraphx::shape::float_type, {16, 8}};
+    migraphx::shape sc{migraphx::shape::float_type, {2, 8}};
+    migraphx::program p;
+    auto* mm  = p.get_main_module();
+    auto pa   = mm->add_parameter("a", sa);
+    auto pb   = mm->add_parameter("b", sb);
+    auto pc   = mm->add_parameter("c", sc);
+    auto relu = mm->add_instruction(migraphx::make_op("relu"), pa);
+    auto dot  = mm->add_instruction(migraphx::make_op("dot"), relu, pb);
+    auto add  = mm->add_instruction(migraphx::make_op("add"), dot, pc);
+    mm->add_return({add});
+
+    migraphx::parameter_map m;
+    m["a"] = migraphx::generate_argument(sa, 0);
+    m["b"] = migraphx::generate_argument(sb, 1);
+    m["c"] = migraphx::generate_argument(sc, 2);
+    migraphx::quantize_fp8(p, migraphx::make_target("ref"), {m});
+
+    auto count = [&](const std::string& name) {
+        return std::count_if(
+            mm->begin(), mm->end(), [&](const auto& ins) { return ins.name() == name; });
+    };
+    EXPECT(count("quantizelinear") == 2);
+    EXPECT(count("dequantizelinear") == 2);
+
+    optimize_prog_int8(p);
+    EXPECT(count("quant_dot") == 1);
+    EXPECT(count("dot") == 0);
+    // The two inputs of the quant_dot, and its output
+    EXPECT(count("quantizelinear") == 2);
+    EXPECT(count("dequantizelinear") == 1);
+}
+
 TEST_CASE(int8_quantization_conv)
 {
     auto run_prog = [](migraphx::program p,

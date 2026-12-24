@@ -51,8 +51,6 @@ struct parse_concat : op_parser<parse_concat>
         const auto axis_value =
             parser.parse_value(info.attributes.at("axis")).template at<int64_t>();
 
-        // Empty ONNX constants are parsed as rank-0 literals, so they must be dropped before
-        // the axis is resolved against the input rank.
         if(none_of(args, [](auto arg) { return arg->get_shape().dynamic(); }))
         {
             args.erase(std::remove_if(args.begin(),

@@ -35,28 +35,38 @@ TEST_CASE(matmulinteger_one_zp_test)
     auto l0 = mm->add_parameter("1", migraphx::shape{migraphx::shape::int8_type, {4, 3}});
     auto l1 = mm->add_parameter("2", migraphx::shape{migraphx::shape::uint8_type, {3, 2}});
 
-    // Convert uint8 input 2 to int8
+    auto za = mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::int32_type}}), l2);
+    za = mm->add_instruction(migraphx::make_op("reshape", {{"dims", {1}}}), za);
+
+    // An omitted uint8 zero point is 0, which is -128 once shifted to the int8 range
+    auto zb =
+        mm->add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int32_type}, {-128}});
+
+    // Shift uint8 input
+    auto wide_input = mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::int32_type}}), l1);
     auto int8_shift =
-        mm->add_literal(migraphx::literal{migraphx::shape{migraphx::shape::half_type}, {-128}});
-
-    auto unshifted_input_half = mm->add_instruction(
-        migraphx::make_op("convert", {{"target_type", migraphx::shape::half_type}}), l1);
-
-    auto mbr3 = mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {3, 2}}}),
-                                    int8_shift);
-
-    auto input_shifted_half =
-        mm->add_instruction(migraphx::make_op("add"), unshifted_input_half, mbr3);
+        mm->add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int32_type}, {128}});
+    auto shifted_input =
+        migraphx::add_common_op(*mm, migraphx::make_op("sub"), {wide_input, int8_shift});
 
     l1 = mm->add_instruction(
-        migraphx::make_op("convert", {{"target_type", migraphx::shape::int8_type}}),
-        input_shifted_half);
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::int8_type}}), shifted_input);
 
-    // Handle bias offset for valid input that's already int8
-    auto mb1 = mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {4, 3}}}), l2);
-    auto sub = mm->add_instruction(migraphx::make_op("sub"), l0, mb1);
-
-    mm->add_instruction(migraphx::make_op("quant_dot"), sub, l1);
+    // dot(a - za, b - zb) = dot(a, b) - za * sum(b) - sum(a - za) * zb
+    auto dot    = mm->add_instruction(migraphx::make_op("quant_dot"), l0, l1);
+    auto wide_b = mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::int32_type}}), l1);
+    auto sum_b    = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), wide_b);
+    auto za_sum_b = migraphx::add_common_op(*mm, migraphx::make_op("mul"), {za, sum_b});
+    auto result   = migraphx::add_common_op(*mm, migraphx::make_op("sub"), {dot, za_sum_b});
+    auto wide_a   = mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::int32_type}}), l0);
+    auto centered_a = migraphx::add_common_op(*mm, migraphx::make_op("sub"), {wide_a, za});
+    auto sum_a = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), centered_a);
+    auto sum_a_zb = migraphx::add_common_op(*mm, migraphx::make_op("mul"), {sum_a, zb});
+    migraphx::add_common_op(*mm, migraphx::make_op("sub"), {result, sum_a_zb});
 
     auto prog = optimize_onnx("matmulinteger_int8_uint8_one_zp_test.onnx");
 

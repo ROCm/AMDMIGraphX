@@ -11051,6 +11051,70 @@ def matmulinteger_int8_uint8_dual_zero_zp_test():
     return ([node], [m1, m2], [y], [zp1, zp2])
 
 
+def _matmulinteger_zp_model(a_type, b_type, a_dims, b_dims, za_dims, zb_dims,
+                            output_dims):
+    a = helper.make_tensor_value_info('a', a_type, a_dims)
+    b = helper.make_tensor_value_info('b', b_type, b_dims)
+    za = helper.make_tensor_value_info('za', a_type, za_dims)
+    zb = helper.make_tensor_value_info('zb', b_type, zb_dims)
+    y = helper.make_tensor_value_info('y', TensorProto.INT32, output_dims)
+    node = onnx.helper.make_node('MatMulInteger',
+                                 inputs=['a', 'b', 'za', 'zb'],
+                                 outputs=['y'])
+    return ([node], [a, b, za, zb], [y])
+
+
+@onnx_test(opset_version=13)
+def matmulinteger_zp_batched_test():
+    return _matmulinteger_zp_model(TensorProto.UINT8, TensorProto.UINT8,
+                                   [2, 3, 4], [1, 4, 2], [2, 3, 1], [1, 1, 2],
+                                   [2, 3, 2])
+
+
+@onnx_test(opset_version=13)
+def matmulinteger_zp_per_axis_test():
+    return _matmulinteger_zp_model(TensorProto.INT8, TensorProto.INT8,
+                                   [2, 3, 4], [1, 4, 2], [3], [2], [2, 3, 2])
+
+
+@onnx_test(opset_version=13)
+def matmulinteger_zp_vector_lhs_test():
+    return _matmulinteger_zp_model(TensorProto.UINT8, TensorProto.INT8, [4],
+                                   [4, 2], [1], [1], [2])
+
+
+@onnx_test(opset_version=13)
+def matmulinteger_zp_vector_rhs_test():
+    return _matmulinteger_zp_model(TensorProto.INT8, TensorProto.UINT8, [2, 4],
+                                   [4], [1], [1], [2])
+
+
+@onnx_test(opset_version=13)
+def matmulinteger_empty_a_zp_test():
+    a = helper.make_tensor_value_info('a', TensorProto.UINT8, [2, 3])
+    b = helper.make_tensor_value_info('b', TensorProto.INT8, [3, 2])
+    zb = helper.make_tensor_value_info('zb', TensorProto.INT8, [1])
+    y = helper.make_tensor_value_info('y', TensorProto.INT32, [2, 2])
+    node = onnx.helper.make_node('MatMulInteger',
+                                 inputs=['a', 'b', '', 'zb'],
+                                 outputs=['y'])
+    return ([node], [a, b, zb], [y])
+
+
+@onnx_test(opset_version=13)
+def matmulinteger_int32_correction_test():
+    a = helper.make_tensor_value_info('a', TensorProto.UINT8, [1, 4])
+    y = helper.make_tensor_value_info('y', TensorProto.INT32, [1, 2])
+    b = from_array(
+        np.array([[5, -2], [-4, 3], [2, 7], [-1, -3]], dtype=np.int8), 'b')
+    za = from_array(np.array(1, dtype=np.uint8), 'za')
+    zb = from_array(np.array(0, dtype=np.int8), 'zb')
+    node = onnx.helper.make_node('MatMulInteger',
+                                 inputs=['a', 'b', 'za', 'zb'],
+                                 outputs=['y'])
+    return ([node], [a], [y], [b, za, zb])
+
+
 @onnx_test()
 def matmulintegertofloat_test():
     m1 = helper.make_tensor_value_info('1', TensorProto.INT8, [4, 3])

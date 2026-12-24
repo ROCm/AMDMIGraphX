@@ -24,7 +24,27 @@ env:
   PYTHONUTF8: "1"
 
 jobs:
+  gate:
+    name: CI gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.gate.outputs.mode }}
+      lint: ${{ steps.gate.outputs.lint }}
+      build: ${{ steps.gate.outputs.build }}
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      with:
+        sparse-checkout: .github/actions/ci-gate
+        persist-credentials: false
+    - id: gate
+      uses: ./.github/actions/ci-gate
+
   windows-cpu:
+    needs: gate
+    if: ${{ needs.gate.outputs.build == 'true' }}
     runs-on: windows-2025
     defaults:
       run:
@@ -101,6 +121,8 @@ jobs:
     #   uses: mxschmitt/action-tmate@v3
 
   windows-gpu:
+    needs: gate
+    if: ${{ needs.gate.outputs.build == 'true' }}
     runs-on: windows-2025
     defaults:
       run:
@@ -228,3 +250,21 @@ jobs:
 
     # - name: Setup tmate session
     #   uses: mxschmitt/action-tmate@v3
+
+  # Stand-in for the required "windows-cpu (Release)" and "windows-cpu (Debug)"
+  # checks when a PR only changes documentation. A skipped matrix job is
+  # reported once under its unexpanded name, so without this the required
+  # checks would wait forever. Keep the matrix in sync with windows-cpu.
+  windows-cpu-docs-only:
+    name: windows-cpu
+    needs: gate
+    if: ${{ needs.gate.outputs.mode == 'docs-only' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    strategy:
+      matrix:
+        configuration:
+          - Release
+          - Debug
+    steps:
+    - run: echo "Only documentation changed, so the build and tests were skipped."

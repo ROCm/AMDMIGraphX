@@ -50,6 +50,17 @@ struct parse_concat : op_parser<parse_concat>
             MIGRAPHX_THROW("PARSE_CONCAT: Concat requires at least one input");
         const auto axis_value =
             parser.parse_value(info.attributes.at("axis")).template at<int64_t>();
+
+        if(none_of(args, [](auto arg) { return arg->get_shape().dynamic(); }))
+        {
+            args.erase(std::remove_if(args.begin(),
+                                      args.end(),
+                                      [](auto arg) { return arg->get_shape().elements() == 0; }),
+                       args.end());
+            if(args.empty())
+                return info.add_instruction(make_op("undefined"));
+        }
+
         const auto axis = tune_axis(args.front()->get_shape().ndim(), axis_value, opd.onnx_name);
 
         const auto symbolic_axis_inputs = std::count_if(args.begin(), args.end(), [&](auto arg) {
@@ -64,16 +75,6 @@ struct parse_concat : op_parser<parse_concat>
                });
            }))
         {
-            if(none_of(args, [](auto arg) { return arg->get_shape().dynamic(); }))
-            {
-                args.erase(
-                    std::remove_if(args.begin(),
-                                   args.end(),
-                                   [](auto arg) { return arg->get_shape().elements() == 0; }),
-                    args.end());
-                if(args.empty())
-                    return info.add_instruction(make_op("undefined"));
-            }
             return info.add_instruction(make_op("concat", {{"axis", axis}}), args);
         }
 

@@ -56,6 +56,8 @@ struct MIGRAPHX_EXPORT quantize_8bits_pass
 {
     shape::type_t precision = shape::int8_type;
     std::vector<std::pair<float, float>> quant_params;
+    // Indices of the captured inputs to keep in their original type
+    std::unordered_set<std::size_t> skip_params = {};
     std::string name() const { return "quantize_8bits"; }
     void apply(module& m) const;
 };

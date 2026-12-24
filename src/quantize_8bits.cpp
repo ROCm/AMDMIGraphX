@@ -61,9 +61,14 @@ void quantize_8bits_pass::apply(module& m) const // NOLINT
         assert(op_val.contains("ins_index"));
 
         auto param_index = op_val.at("ins_index").to<std::size_t>();
-        auto param       = quant_params[param_index];
+        auto input       = ins->inputs().front();
+        if(contains(skip_params, param_index))
+        {
+            m.replace_instruction(ins, input);
+            continue;
+        }
 
-        auto input = ins->inputs().front();
+        auto param = quant_params[param_index];
         auto s     = input->get_shape();
         if(contains(quantizable_types, s.type()) and s.type() != precision)
         {

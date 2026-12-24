@@ -1144,35 +1144,166 @@ TEST_CASE(fp8_quantization_only_quantizable_ops)
     migraphx::shape sa{migraphx::shape::float_type, {2, 16}};
     migraphx::shape sb{migraphx::shape::float_type, {16, 8}};
     migraphx::shape sc{migraphx::shape::float_type, {2, 8}};
-    migraphx::program p;
-    auto* mm  = p.get_main_module();
-    auto pa   = mm->add_parameter("a", sa);
-    auto pb   = mm->add_parameter("b", sb);
-    auto pc   = mm->add_parameter("c", sc);
-    auto relu = mm->add_instruction(migraphx::make_op("relu"), pa);
-    auto dot  = mm->add_instruction(migraphx::make_op("dot"), relu, pb);
-    auto add  = mm->add_instruction(migraphx::make_op("add"), dot, pc);
-    mm->add_return({add});
 
+    migraphx::program p1;
+    {
+        auto* mm  = p1.get_main_module();
+        auto a    = mm->add_parameter("a", sa);
+        auto b    = mm->add_parameter("b", sb);
+        auto c    = mm->add_parameter("c", sc);
+        auto relu = mm->add_instruction(migraphx::make_op("relu"), a);
+        auto r    = mm->add_instruction(migraphx::make_op("dot"), relu, b);
+        auto add  = mm->add_instruction(migraphx::make_op("add"), r, c);
+        mm->add_return({add});
+    }
     migraphx::parameter_map m;
-    m["a"] = migraphx::generate_argument(sa, 0);
-    m["b"] = migraphx::generate_argument(sb, 1);
-    m["c"] = migraphx::generate_argument(sc, 2);
-    migraphx::quantize_fp8(p, migraphx::make_target("ref"), {m});
+    m["a"] = migraphx::fill_argument(sa, 1);
+    m["b"] = migraphx::fill_argument(sb, 1);
+    m["c"] = migraphx::fill_argument(sc, 1);
+    migraphx::quantize_fp8(p1, migraphx::make_target("ref"), {m});
 
-    auto count = [&](const std::string& name) {
-        return std::count_if(
-            mm->begin(), mm->end(), [&](const auto& ins) { return ins.name() == name; });
-    };
-    EXPECT(count("quantizelinear") == 2);
-    EXPECT(count("dequantizelinear") == 2);
+    // The largest input is 1, and the largest fp8 value is 448
+    migraphx::program p2;
+    {
+        auto* mm     = p2.get_main_module();
+        auto a       = mm->add_parameter("a", sa);
+        auto b       = mm->add_parameter("b", sb);
+        auto c       = mm->add_parameter("c", sc);
+        auto relu    = mm->add_instruction(migraphx::make_op("relu"), a);
+        auto zp_lit1 = mm->add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::fp8e4m3fn_type}, {0.0f}});
+        auto scale_lit1 = mm->add_literal(1.0f / 448.0f);
+        auto scale1     = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sa.lens()}}), scale_lit1);
+        auto zp1 = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sa.lens()}}), zp_lit1);
+        auto q1      = mm->add_instruction(migraphx::make_op("quantizelinear"), relu, scale1, zp1);
+        auto dq1     = mm->add_instruction(migraphx::make_op("dequantizelinear"), q1, scale1, zp1);
+        auto zp_lit2 = mm->add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::fp8e4m3fn_type}, {0.0f}});
+        auto scale_lit2 = mm->add_literal(1.0f / 448.0f);
+        auto scale2     = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sb.lens()}}), scale_lit2);
+        auto zp2 = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sb.lens()}}), zp_lit2);
+        auto q2  = mm->add_instruction(migraphx::make_op("quantizelinear"), b, scale2, zp2);
+        auto dq2 = mm->add_instruction(migraphx::make_op("dequantizelinear"), q2, scale2, zp2);
+        auto r   = mm->add_instruction(migraphx::make_op("dot"), dq1, dq2);
+        auto add = mm->add_instruction(migraphx::make_op("add"), r, c);
+        mm->add_return({add});
+    }
+    EXPECT(p1.sort() == p2.sort());
 
-    optimize_prog_int8(p);
-    EXPECT(count("quant_dot") == 1);
-    EXPECT(count("dot") == 0);
-    // The two inputs of the quant_dot, and its output
-    EXPECT(count("quantizelinear") == 2);
-    EXPECT(count("dequantizelinear") == 1);
+    optimize_prog_int8(p1);
+
+    migraphx::program p3;
+    {
+        auto* mm  = p3.get_main_module();
+        auto a    = mm->add_parameter("a", sa);
+        auto b    = mm->add_parameter("b", sb);
+        auto c    = mm->add_parameter("c", sc);
+        auto relu = mm->add_instruction(migraphx::make_op("relu"), a);
+        auto zp   = mm->add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::fp8e4m3fn_type}, {0.0f}});
+        auto scale  = mm->add_literal(1.0f / 448.0f);
+        auto scale1 = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sa.lens()}}), scale);
+        auto zp1 =
+            mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sa.lens()}}), zp);
+        auto q1     = mm->add_instruction(migraphx::make_op("quantizelinear"), relu, scale1, zp1);
+        auto scale2 = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sb.lens()}}), scale);
+        auto zp2 =
+            mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sb.lens()}}), zp);
+        auto q2        = mm->add_instruction(migraphx::make_op("quantizelinear"), b, scale2, zp2);
+        auto qr        = mm->add_instruction(migraphx::make_op("quant_dot"), q1, q2);
+        auto out_scale = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", qr->get_shape().lens()}}), scale);
+        auto r_scale = mm->add_instruction(migraphx::make_op("mul"), out_scale, out_scale);
+        auto r       = mm->add_instruction(migraphx::make_op("dequantizelinear"), qr, r_scale);
+        auto add     = mm->add_instruction(migraphx::make_op("add"), r, c);
+        mm->add_return({add});
+    }
+    EXPECT(p1.sort() == p3.sort());
+}
+
+TEST_CASE(fp8_quantization_conv)
+{
+    migraphx::shape sx{migraphx::shape::float_type, {1, 2, 4, 4}};
+    migraphx::shape sw{migraphx::shape::float_type, {3, 2, 3, 3}};
+
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto x   = mm->add_parameter("x", sx);
+        auto w   = mm->add_parameter("w", sw);
+        auto r   = mm->add_instruction(migraphx::make_op("convolution"), x, w);
+        mm->add_return({r});
+    }
+    migraphx::parameter_map m;
+    m["x"] = migraphx::fill_argument(sx, 1);
+    m["w"] = migraphx::fill_argument(sw, 1);
+    migraphx::quantize_fp8(p1, migraphx::make_target("ref"), {m});
+
+    // The largest input is 1, and the largest fp8 value is 448
+    migraphx::program p2;
+    {
+        auto* mm     = p2.get_main_module();
+        auto x       = mm->add_parameter("x", sx);
+        auto w       = mm->add_parameter("w", sw);
+        auto zp_lit1 = mm->add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::fp8e4m3fn_type}, {0.0f}});
+        auto scale_lit1 = mm->add_literal(1.0f / 448.0f);
+        auto scale1     = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sx.lens()}}), scale_lit1);
+        auto zp1 = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sx.lens()}}), zp_lit1);
+        auto q1      = mm->add_instruction(migraphx::make_op("quantizelinear"), x, scale1, zp1);
+        auto dq1     = mm->add_instruction(migraphx::make_op("dequantizelinear"), q1, scale1, zp1);
+        auto zp_lit2 = mm->add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::fp8e4m3fn_type}, {0.0f}});
+        auto scale_lit2 = mm->add_literal(1.0f / 448.0f);
+        auto scale2     = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sw.lens()}}), scale_lit2);
+        auto zp2 = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sw.lens()}}), zp_lit2);
+        auto q2  = mm->add_instruction(migraphx::make_op("quantizelinear"), w, scale2, zp2);
+        auto dq2 = mm->add_instruction(migraphx::make_op("dequantizelinear"), q2, scale2, zp2);
+        auto r   = mm->add_instruction(
+            migraphx::make_op("convolution", {{"padding", {0, 0, 0, 0}}}), dq1, dq2);
+        mm->add_return({r});
+    }
+    EXPECT(p1.sort() == p2.sort());
+
+    optimize_prog_int8(p1);
+
+    migraphx::program p3;
+    {
+        auto* mm = p3.get_main_module();
+        auto x   = mm->add_parameter("x", sx);
+        auto w   = mm->add_parameter("w", sw);
+        auto zp  = mm->add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::fp8e4m3fn_type}, {0.0f}});
+        auto scale  = mm->add_literal(1.0f / 448.0f);
+        auto scale1 = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sx.lens()}}), scale);
+        auto zp1 =
+            mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sx.lens()}}), zp);
+        auto q1     = mm->add_instruction(migraphx::make_op("quantizelinear"), x, scale1, zp1);
+        auto scale2 = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", sw.lens()}}), scale);
+        auto zp2 =
+            mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", sw.lens()}}), zp);
+        auto q2 = mm->add_instruction(migraphx::make_op("quantizelinear"), w, scale2, zp2);
+        auto qr = mm->add_instruction(
+            migraphx::make_op("quant_convolution", {{"padding", {0, 0, 0, 0}}}), q1, q2);
+        auto out_scale = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", qr->get_shape().lens()}}), scale);
+        auto r_scale = mm->add_instruction(migraphx::make_op("mul"), out_scale, out_scale);
+        auto r       = mm->add_instruction(migraphx::make_op("dequantizelinear"), qr, r_scale);
+        mm->add_return({r});
+    }
+    EXPECT(p1.sort() == p3.sort());
 }
 
 TEST_CASE(int8_quantization_conv)
@@ -1329,6 +1460,133 @@ TEST_CASE(int8_subgraph)
 
     auto p2 = create_int8_program();
     EXPECT(p1 == p2);
+}
+
+// The calibration data runs only the then branch, so the dot of the else branch stays in float
+TEST_CASE(int8_if_branch_without_calibration)
+{
+    migraphx::shape s{migraphx::shape::float_type, {4, 4}};
+
+    migraphx::program p1;
+    {
+        auto* mm       = p1.get_main_module();
+        auto cond      = mm->add_parameter("cond", migraphx::shape{migraphx::shape::bool_type});
+        auto a         = mm->add_parameter("a", s);
+        auto b         = mm->add_parameter("b", s);
+        auto* then_mod = p1.create_module("then_mod");
+        auto then_dot  = then_mod->add_instruction(migraphx::make_op("dot"), a, b);
+        then_mod->add_return({then_dot});
+        auto* else_mod = p1.create_module("else_mod");
+        auto else_dot  = else_mod->add_instruction(migraphx::make_op("dot"), b, a);
+        else_mod->add_return({else_dot});
+        auto r = mm->add_instruction(migraphx::make_op("if"), {cond}, {then_mod, else_mod});
+        mm->add_return({r});
+    }
+    migraphx::parameter_map m;
+    m["cond"] = migraphx::literal{true}.get_argument();
+    m["a"]    = migraphx::fill_argument(s, 1);
+    m["b"]    = migraphx::fill_argument(s, 1);
+    migraphx::quantize_int8(p1, migraphx::make_target("ref"), {m});
+
+    migraphx::program p2;
+    {
+        auto* mm       = p2.get_main_module();
+        auto cond      = mm->add_parameter("cond", migraphx::shape{migraphx::shape::bool_type});
+        auto a         = mm->add_parameter("a", s);
+        auto b         = mm->add_parameter("b", s);
+        auto* then_mod = p2.create_module("then_mod");
+        auto zp_lit1   = then_mod->add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::int8_type}, {0.0f}});
+        auto scale_lit1 = then_mod->add_literal(1.0f / 127.0f);
+        auto scale1     = then_mod->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), scale_lit1);
+        auto zp1 = then_mod->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), zp_lit1);
+        auto q1 = then_mod->add_instruction(migraphx::make_op("quantizelinear"), a, scale1, zp1);
+        auto dq1 =
+            then_mod->add_instruction(migraphx::make_op("dequantizelinear"), q1, scale1, zp1);
+        auto zp_lit2 = then_mod->add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::int8_type}, {0.0f}});
+        auto scale_lit2 = then_mod->add_literal(1.0f / 127.0f);
+        auto scale2     = then_mod->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), scale_lit2);
+        auto zp2 = then_mod->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), zp_lit2);
+        auto q2 = then_mod->add_instruction(migraphx::make_op("quantizelinear"), b, scale2, zp2);
+        auto dq2 =
+            then_mod->add_instruction(migraphx::make_op("dequantizelinear"), q2, scale2, zp2);
+        auto then_dot = then_mod->add_instruction(migraphx::make_op("dot"), dq1, dq2);
+        then_mod->add_return({then_dot});
+        auto* else_mod = p2.create_module("else_mod");
+        auto else_dot  = else_mod->add_instruction(migraphx::make_op("dot"), b, a);
+        else_mod->add_return({else_dot});
+        auto r = mm->add_instruction(migraphx::make_op("if"), {cond}, {then_mod, else_mod});
+        mm->add_return({r});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
+TEST_CASE(fp8_if_branch_without_calibration)
+{
+    migraphx::shape s{migraphx::shape::float_type, {4, 4}};
+
+    migraphx::program p1;
+    {
+        auto* mm       = p1.get_main_module();
+        auto cond      = mm->add_parameter("cond", migraphx::shape{migraphx::shape::bool_type});
+        auto a         = mm->add_parameter("a", s);
+        auto b         = mm->add_parameter("b", s);
+        auto* then_mod = p1.create_module("then_mod");
+        auto then_dot  = then_mod->add_instruction(migraphx::make_op("dot"), a, b);
+        then_mod->add_return({then_dot});
+        auto* else_mod = p1.create_module("else_mod");
+        auto else_dot  = else_mod->add_instruction(migraphx::make_op("dot"), b, a);
+        else_mod->add_return({else_dot});
+        auto r = mm->add_instruction(migraphx::make_op("if"), {cond}, {then_mod, else_mod});
+        mm->add_return({r});
+    }
+    migraphx::parameter_map m;
+    m["cond"] = migraphx::literal{true}.get_argument();
+    m["a"]    = migraphx::fill_argument(s, 1);
+    m["b"]    = migraphx::fill_argument(s, 1);
+    migraphx::quantize_fp8(p1, migraphx::make_target("ref"), {m});
+
+    migraphx::program p2;
+    {
+        auto* mm       = p2.get_main_module();
+        auto cond      = mm->add_parameter("cond", migraphx::shape{migraphx::shape::bool_type});
+        auto a         = mm->add_parameter("a", s);
+        auto b         = mm->add_parameter("b", s);
+        auto* then_mod = p2.create_module("then_mod");
+        auto zp_lit1   = then_mod->add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::fp8e4m3fn_type}, {0.0f}});
+        auto scale_lit1 = then_mod->add_literal(1.0f / 448.0f);
+        auto scale1     = then_mod->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), scale_lit1);
+        auto zp1 = then_mod->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), zp_lit1);
+        auto q1 = then_mod->add_instruction(migraphx::make_op("quantizelinear"), a, scale1, zp1);
+        auto dq1 =
+            then_mod->add_instruction(migraphx::make_op("dequantizelinear"), q1, scale1, zp1);
+        auto zp_lit2 = then_mod->add_literal(
+            migraphx::literal{migraphx::shape{migraphx::shape::fp8e4m3fn_type}, {0.0f}});
+        auto scale_lit2 = then_mod->add_literal(1.0f / 448.0f);
+        auto scale2     = then_mod->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), scale_lit2);
+        auto zp2 = then_mod->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), zp_lit2);
+        auto q2 = then_mod->add_instruction(migraphx::make_op("quantizelinear"), b, scale2, zp2);
+        auto dq2 =
+            then_mod->add_instruction(migraphx::make_op("dequantizelinear"), q2, scale2, zp2);
+        auto then_dot = then_mod->add_instruction(migraphx::make_op("dot"), dq1, dq2);
+        then_mod->add_return({then_dot});
+        auto* else_mod = p2.create_module("else_mod");
+        auto else_dot  = else_mod->add_instruction(migraphx::make_op("dot"), b, a);
+        else_mod->add_return({else_dot});
+        auto r = mm->add_instruction(migraphx::make_op("if"), {cond}, {then_mod, else_mod});
+        mm->add_return({r});
+    }
+    EXPECT(p1.sort() == p2.sort());
 }
 
 TEST_CASE(test_op_capture)

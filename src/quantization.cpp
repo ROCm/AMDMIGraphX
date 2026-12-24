@@ -100,7 +100,9 @@ static void quantize_8bits(program& prog,
                                                         {shape::type_t::fp8e4m3fnuz_type, 240.0},
                                                         {shape::type_t::fp8e4m3fn_type, 448.0}};
     float quantized_range                            = type_ranges.at(precision);
+    std::unordered_set<std::size_t> measured_params;
     auto calc_quant_params = [&](std::size_t ins_index, std::vector<argument> args) {
+        measured_params.insert(ins_index);
         std::pair<float, float> param_pair{64.0f, 0.0f};
         // scale and shift is need for only int8 type, and we do not
         // consider shift, so set shift to 0
@@ -154,6 +156,18 @@ static void quantize_8bits(program& prog,
         capture_prog.eval(m);
     }
 
+    // The calibration data may not run every submodule, such as one branch of an if. The range of
+    // the inputs there is unknown, and the default scale would clip them, so do not quantize them.
+    std::unordered_set<std::size_t> skip_params;
+    if(not calibration.empty())
+    {
+        for(std::size_t i = 0; i < param_num; ++i)
+        {
+            if(not contains(measured_params, i))
+                skip_params.insert(i);
+        }
+    }
+
     // print the quantization parameters in only the main module
     if(enabled(MIGRAPHX_8BITS_QUANTIZATION_PARAMS{}))
     {
@@ -166,9 +180,10 @@ static void quantize_8bits(program& prog,
         std::cout << std::endl;
     }
 
-    run_passes(prog,
-               {quantize_8bits_pass{precision, *quant_8bit_params}, dead_code_elimination{}},
-               quant_tracer());
+    run_passes(
+        prog,
+        {quantize_8bits_pass{precision, *quant_8bit_params, skip_params}, dead_code_elimination{}},
+        quant_tracer());
 }
 
 void quantize_int8(program& prog,

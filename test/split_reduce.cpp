@@ -347,6 +347,51 @@ TEST_CASE(multi_axis_unrelated_input)
     EXPECT(p1 == p2);
 }
 
+TEST_CASE(multi_axis_broadcast_input)
+{
+    // A broadcasted input feeding the reduction does not establish a physical
+    // layout; split the height of the channels-last full-size input instead.
+    migraphx::shape s{migraphx::shape::float_type, {2, 16, 64, 64}, {65536, 1, 1024, 16}};
+    migraphx::shape bs{migraphx::shape::float_type, {2, 16, 64, 64}, {0, 1, 0, 0}};
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto b   = mm->add_parameter("b", bs);
+        auto x   = mm->add_parameter("x", s);
+        auto r   = add_reduce(
+            p1, "reduce", {b, x}, {1, 2, 3}, [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto sum = add_pointwise(p1, rm, "add", inputs, single_pointwise("add"));
+                return rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), sum);
+            });
+        mm->add_return({r});
+    }
+    migraphx::run_passes(
+        p1, {migraphx::split_reduce{.lower_max_batch = 8}, migraphx::dead_code_elimination{}});
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto b   = mm->add_parameter("b", bs);
+        auto x   = mm->add_parameter("x", s);
+        auto br =
+            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 16, 8, 8, 64}}}), b);
+        auto xr =
+            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 16, 8, 8, 64}}}), x);
+        auto partial = add_reduce(
+            p2,
+            "reduce_split",
+            {br, xr},
+            {1, 3, 4},
+            [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto sum = add_pointwise(p2, rm, "add", inputs, single_pointwise("add"));
+                return rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), sum);
+            });
+        auto sq = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {3}}}), partial);
+        auto r  = add_reduce(p2, "reduce_final", {sq}, {1, 2, 3}, single_reduce("reduce_sum"));
+        mm->add_return({r});
+    }
+    EXPECT(p1 == p2);
+}
+
 TEST_CASE(many_outputs)
 {
     // With enough outputs the reduction already has enough parallelism, so

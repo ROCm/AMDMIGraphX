@@ -290,10 +290,10 @@ static const shape* reduced_input_layout(const_module_ref rm,
     const shape* layout = nullptr;
     bool agree          = all_of(rm->get_ins_param_map(inputs, true), [&](const auto& entry) {
         const auto& [param, input] = entry;
-        const auto& s              = input->get_shape();
-        if(s.broadcasted() or s.lens() != lens)
-            return true;
         if(none_of(splits, [p = param](instruction_ref split) { return reaches(p, split); }))
+            return true;
+        const auto& s = input->get_shape();
+        if(s.broadcasted() or s.lens() != lens)
             return true;
         if(layout != nullptr and layout->strides() != s.strides())
             return false;
@@ -301,6 +301,25 @@ static const shape* reduced_input_layout(const_module_ref rm,
         return true;
     });
     return agree ? layout : nullptr;
+}
+
+// All reductions must split the same dimension into the same groups.
+// Other instructions may broadcast along that dimension.
+static bool can_split_axis(const_module_ref rm,
+                           const std::vector<instruction_ref>& splits,
+                           std::size_t axis,
+                           std::size_t length)
+{
+    if(not all_of(splits, [&](instruction_ref split) {
+           return split->inputs().front()->get_shape().lens()[axis] == length;
+       }))
+        return false;
+    return std::all_of(rm->begin(), rm->end(), [&](const instruction& i) {
+        if(i.name() == "@return")
+            return true;
+        auto dim = i.get_shape().lens()[axis];
+        return dim == 1 or dim == length;
+    });
 }
 
 static std::optional<partial_split> find_partial_split(const_module_ref rm,
@@ -328,8 +347,15 @@ static std::optional<partial_split> find_partial_split(const_module_ref rm,
     assert(std::all_of(axes.begin(), axes.end(), [&](auto axis) {
         return axis >= 0 and axis < static_cast<std::int64_t>(lens.size());
     }));
+    // Regrouping an FP16 sum can overflow before cancellation. Pick the original
+    // group-count winner first and reject it if incompatible, without trying another axis.
+    bool keep_grouping = any_of(splits, [](instruction_ref split) {
+        return split->name() == "reduce_sum" and split->get_shape().type() == shape::half_type;
+    });
     auto relements     = rshape.elements() / (*it)->get_shape().elements();
-    const auto* layout = axes.size() > 1 ? reduced_input_layout(rm, inputs, splits, lens) : nullptr;
+    const auto* layout = axes.size() > 1 and not keep_grouping
+                             ? reduced_input_layout(rm, inputs, splits, lens)
+                             : nullptr;
     // The threshold is scaled by the reduction size of the other axes so the
     // remaining reduction is below the lower_split_size.
     auto best = transform_accumulate(
@@ -346,21 +372,14 @@ static std::optional<partial_split> find_partial_split(const_module_ref rm,
             std::size_t r = lens[axis];
             auto min_size = std::max<std::size_t>(
                 lower_split_size / std::max<std::size_t>(relements / r, 1), 1);
-            return {axis, split_dim(r, min_size)};
+            auto group = split_dim(r, min_size);
+            if(group < 2 or
+               (not keep_grouping and not can_split_axis(rm, splits, axis, lens[axis])))
+                return {};
+            return {axis, group};
         });
-    if(best.group < 2)
-        return std::nullopt;
-    if(not std::all_of(splits.begin(), splits.end(), [&](instruction_ref split) {
-           return split->inputs().front()->get_shape().lens()[best.axis] == lens[best.axis];
-       }))
-        return std::nullopt;
-    // Every shape must be broadcast or full along the split axis
-    if(not std::all_of(rm->begin(), rm->end(), [&](const instruction& i) {
-           if(i.name() == "@return")
-               return true;
-           auto dim = i.get_shape().lens()[best.axis];
-           return dim == 1 or dim == lens[best.axis];
-       }))
+    if(best.group < 2 or
+       (keep_grouping and not can_split_axis(rm, splits, best.axis, lens[best.axis])))
         return std::nullopt;
     return best;
 }
@@ -463,7 +482,10 @@ void split_reduce::apply(module_pass_manager& mpm) const
     {
         if(ins->name() != "fused_reduce")
             continue;
-        if(ins->get_shape().dynamic())
+        // Even a static result can have symbolic parameters in the fused module.
+        if(ins->get_shape().dynamic() or any_of(ins->inputs(), [](instruction_ref input) {
+               return input->get_shape().dynamic();
+           }))
             continue;
         auto* rm = ins->module_inputs().front();
         // TODO: Support splitting reductions with packed or gathered inputs

@@ -199,27 +199,135 @@ TEST_CASE(multi_axis_transposed)
     EXPECT(p1 == p2);
 }
 
-TEST_CASE(single_axis_transposed)
+TEST_CASE(multi_axis_half_sum_incompatible_width)
 {
-    // The trailing dimension has a larger stride but is not reduced.
-    migraphx::shape s{migraphx::shape::float_type, {2, 65536, 2}, {131072, 1, 65536}};
+    // Width wins the group-count tie but cannot split the trailing input.
+    // Splitting the two rows instead can overflow FP16 before they cancel.
+    migraphx::program p1;
+    {
+        auto* mm       = p1.get_main_module();
+        auto x         = mm->add_parameter("x", {migraphx::shape::half_type, {32, 2, 8192}});
+        auto y         = mm->add_parameter("y", {migraphx::shape::half_type, {32, 2, 4}});
+        auto broadcast = migraphx::make_op("multibroadcast", {{"out_lens", y->get_shape().lens()}});
+        auto r         = add_reduce(
+            p1, "reduce", {x, y}, {1, 2}, [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto sum = rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}),
+                                               inputs[0]);
+                auto b   = rm->add_instruction(broadcast, sum);
+                return add_pointwise(p1, rm, "add", {b, inputs[1]}, single_pointwise("add"));
+            });
+        mm->add_return({r});
+    }
+    migraphx::program p2 = p1;
+    migraphx::run_passes(p1, {migraphx::split_reduce{.split_size = 65280}});
+    EXPECT(p1 == p2);
+}
+
+TEST_CASE(multi_axis_unused_symbolic_input)
+{
+    // Neither prime dimension can be split. The unused parameter has no static lens.
     migraphx::program p1;
     {
         auto* mm = p1.get_main_module();
-        auto x   = mm->add_parameter("x", s);
-        auto r   = add_reduce(p1, "reduce", {x}, {1}, single_reduce("reduce_sum"));
+        auto x   = mm->add_parameter("x", {migraphx::shape::float_type, {7, 103, 107}});
+        auto y = mm->add_parameter("y",
+                                   migraphx::shape::make_symbolic_shape(migraphx::shape::float_type,
+                                                                        {"n[1..8]", "103", "107"}));
+        auto r = add_reduce(
+            p1, "reduce", {x, y}, {1, 2}, [](auto* rm, const auto& inputs, const auto& axes) {
+                return rm->add_instruction(migraphx::make_op("reduce_max", {{"axes", axes}}),
+                                           inputs[0]);
+            });
         mm->add_return({r});
     }
-    migraphx::run_passes(
-        p1, {migraphx::split_reduce{.lower_max_batch = 8}, migraphx::dead_code_elimination{}});
+    migraphx::program p2 = p1;
+    migraphx::run_passes(p1, {migraphx::split_reduce{.lower_max_batch = 8}});
+    EXPECT(p1 == p2);
+}
+
+TEST_CASE(multi_axis_parallel_different_lengths)
+{
+    // The second reduction cannot split height. Split width for both instead.
+    migraphx::shape sx{migraphx::shape::float_type, {2, 4, 256, 256}};
+    migraphx::shape sy{migraphx::shape::float_type, {2, 4, 1, 256}};
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto x   = mm->add_parameter("x", sx);
+        auto y   = mm->add_parameter("y", sy);
+        auto r   = add_reduce(
+            p1, "reduce", {x, y}, {1, 2, 3}, [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto op = migraphx::make_op("reduce_max", {{"axes", axes}});
+                auto a  = rm->add_instruction(op, inputs[0]);
+                auto b  = rm->add_instruction(op, inputs[1]);
+                return add_pointwise(p1, rm, "sub", {a, b}, single_pointwise("sub"));
+            });
+        mm->add_return({r});
+    }
+    migraphx::run_passes(p1, {migraphx::split_reduce{}, migraphx::dead_code_elimination{}});
     migraphx::program p2;
     {
         auto* mm = p2.get_main_module();
-        auto x   = mm->add_parameter("x", s);
-        auto xr = mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 8, 8192, 2}}}), x);
-        auto partial = add_reduce(p2, "reduce_split", {xr}, {2}, single_reduce("reduce_sum"));
-        auto sq      = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {2}}}), partial);
-        auto r       = add_reduce(p2, "reduce_final", {sq}, {1}, single_reduce("reduce_sum"));
+        auto x   = mm->add_parameter("x", sx);
+        auto y   = mm->add_parameter("y", sy);
+        auto xr =
+            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 4, 256, 32, 8}}}), x);
+        auto yr =
+            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 4, 1, 32, 8}}}), y);
+        auto maxima = [](auto* rm, const auto& inputs, const auto& axes) {
+            auto op = migraphx::make_op("reduce_max", {{"axes", axes}});
+            return std::vector<migraphx::instruction_ref>{rm->add_instruction(op, inputs[0]),
+                                                          rm->add_instruction(op, inputs[1])};
+        };
+        auto partial = add_reduce(p2, "reduce_split", {xr, yr}, {1, 2, 4}, maxima);
+        auto first   = migraphx::make_op("get_tuple_elem", {{"index", 0}});
+        auto second  = migraphx::make_op("get_tuple_elem", {{"index", 1}});
+        auto squeeze = migraphx::make_op("squeeze", {{"axes", {4}}});
+        auto a       = mm->add_instruction(squeeze, mm->add_instruction(first, partial));
+        auto b       = mm->add_instruction(squeeze, mm->add_instruction(second, partial));
+        auto final   = add_reduce(p2, "reduce_final", {a, b}, {1, 2, 3}, maxima);
+        auto ax      = mm->add_instruction(first, final);
+        auto by      = mm->add_instruction(second, final);
+        auto r       = add_pointwise(p2, "sub", {ax, by}, single_pointwise("sub"));
+        mm->add_return({r});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
+TEST_CASE(multi_axis_trailing_incompatible_dimension)
+{
+    // The trailing input does not vote on layout, but its height is neither
+    // one nor the full height. Width remains a compatible split axis.
+    migraphx::shape sx{migraphx::shape::float_type, {2, 4, 256, 256}};
+    migraphx::shape sy{migraphx::shape::float_type, {2, 4, 8, 256}};
+    auto broadcast = migraphx::make_op("multibroadcast", {{"out_lens", sy.lens()}});
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto x   = mm->add_parameter("x", sx);
+        auto y   = mm->add_parameter("y", sy);
+        auto r   = add_reduce(
+            p1, "reduce", {x, y}, {1, 2, 3}, [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto a = rm->add_instruction(migraphx::make_op("reduce_max", {{"axes", axes}}),
+                                             inputs[0]);
+                auto b = rm->add_instruction(broadcast, a);
+                return add_pointwise(p1, rm, "sub", {inputs[1], b}, single_pointwise("sub"));
+            });
+        mm->add_return({r});
+    }
+    migraphx::run_passes(p1, {migraphx::split_reduce{}, migraphx::dead_code_elimination{}});
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto x   = mm->add_parameter("x", sx);
+        auto y   = mm->add_parameter("y", sy);
+        auto xr =
+            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 4, 256, 32, 8}}}), x);
+        auto partial = add_reduce(p2, "reduce_split", {xr}, {1, 2, 4}, single_reduce("reduce_max"));
+        auto sq      = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {4}}}), partial);
+        auto a       = add_reduce(p2, "reduce_final", {sq}, {1, 2, 3}, single_reduce("reduce_max"));
+        auto b       = mm->add_instruction(broadcast, a);
+        auto r       = add_pointwise(p2, "sub", {y, b}, single_pointwise("sub"));
         mm->add_return({r});
     }
     EXPECT(p1 == p2);
@@ -299,24 +407,31 @@ static void multi_axis_conflicting_layouts()
 TEST_CASE_REGISTER(multi_axis_conflicting_layouts<false>);
 TEST_CASE_REGISTER(multi_axis_conflicting_layouts<true>);
 
-TEST_CASE(multi_axis_unrelated_input)
+TEST_CASE(multi_axis_broadcast_and_trailing_inputs)
 {
-    // The first input has the same lens but is only used after the reduction.
-    // Trace the square back to the channels-last input and split its height.
+    // Only x determines the layout. The bias is broadcast and the full-sized
+    // residual is used only after the reduction. Split the channels-last height.
     migraphx::shape s{migraphx::shape::float_type, {2, 16, 64, 64}, {65536, 1, 1024, 16}};
+    migraphx::shape bs{migraphx::shape::float_type, s.lens(), {0, 1, 0, 0}};
     auto broadcast = migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}});
     migraphx::program p1;
     {
         auto* mm = p1.get_main_module();
-        auto x   = mm->add_parameter("x", s.as_standard());
-        auto y   = mm->add_parameter("y", s);
+        auto y   = mm->add_parameter("residual", s.as_standard());
+        auto b   = mm->add_parameter("bias", bs);
+        auto x   = mm->add_parameter("x", s);
         auto r   = add_reduce(
-            p1, "reduce", {x, y}, {1, 2, 3}, [&](auto* rm, const auto& inputs, const auto& axes) {
-                auto yy = add_pointwise(p1, rm, "square", {inputs[1]}, squared());
+            p1,
+            "reduce",
+            {y, b, x},
+            {1, 2, 3},
+            [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto biased = add_pointwise(
+                    p1, rm, "bias_add", {inputs[1], inputs[2]}, single_pointwise("add"));
                 auto sum =
-                    rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), yy);
-                auto b = rm->add_instruction(broadcast, sum);
-                return add_pointwise(p1, rm, "add", {inputs[0], b}, single_pointwise("add"));
+                    rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), biased);
+                auto out = rm->add_instruction(broadcast, sum);
+                return add_pointwise(p1, rm, "add", {inputs[0], out}, single_pointwise("add"));
             });
         mm->add_return({r});
     }
@@ -324,69 +439,27 @@ TEST_CASE(multi_axis_unrelated_input)
         p1, {migraphx::split_reduce{.lower_max_batch = 8}, migraphx::dead_code_elimination{}});
     migraphx::program p2;
     {
-        auto* mm = p2.get_main_module();
-        auto x   = mm->add_parameter("x", s.as_standard());
-        auto y   = mm->add_parameter("y", s);
-        auto yr =
-            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 16, 8, 8, 64}}}), y);
-        auto partial = add_reduce(p2,
-                                  "reduce_split",
-                                  {yr},
-                                  {1, 3, 4},
-                                  [&](auto* rm, const auto& inputs, const auto& axes) {
-                                      auto yy = add_pointwise(p2, rm, "square", inputs, squared());
-                                      return rm->add_instruction(
-                                          migraphx::make_op("reduce_sum", {{"axes", axes}}), yy);
-                                  });
-        auto sq      = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {3}}}), partial);
-        auto sum     = add_reduce(p2, "reduce_final", {sq}, {1, 2, 3}, single_reduce("reduce_sum"));
-        auto b       = mm->add_instruction(broadcast, sum);
-        auto r       = add_pointwise(p2, "add", {x, b}, single_pointwise("add"));
-        mm->add_return({r});
-    }
-    EXPECT(p1 == p2);
-}
-
-TEST_CASE(multi_axis_broadcast_input)
-{
-    // A broadcasted input feeding the reduction does not establish a physical
-    // layout; split the height of the channels-last full-size input instead.
-    migraphx::shape s{migraphx::shape::float_type, {2, 16, 64, 64}, {65536, 1, 1024, 16}};
-    migraphx::shape bs{migraphx::shape::float_type, {2, 16, 64, 64}, {0, 1, 0, 0}};
-    migraphx::program p1;
-    {
-        auto* mm = p1.get_main_module();
-        auto b   = mm->add_parameter("b", bs);
-        auto x   = mm->add_parameter("x", s);
-        auto r   = add_reduce(
-            p1, "reduce", {b, x}, {1, 2, 3}, [&](auto* rm, const auto& inputs, const auto& axes) {
-                auto sum = add_pointwise(p1, rm, "add", inputs, single_pointwise("add"));
-                return rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), sum);
-            });
-        mm->add_return({r});
-    }
-    migraphx::run_passes(
-        p1, {migraphx::split_reduce{.lower_max_batch = 8}, migraphx::dead_code_elimination{}});
-    migraphx::program p2;
-    {
-        auto* mm = p2.get_main_module();
-        auto b   = mm->add_parameter("b", bs);
-        auto x   = mm->add_parameter("x", s);
-        auto br =
-            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 16, 8, 8, 64}}}), b);
-        auto xr =
-            mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 16, 8, 8, 64}}}), x);
+        auto* mm     = p2.get_main_module();
+        auto y       = mm->add_parameter("residual", s.as_standard());
+        auto b       = mm->add_parameter("bias", bs);
+        auto x       = mm->add_parameter("x", s);
+        auto reshape = migraphx::make_op("reshape", {{"dims", {2, 16, 8, 8, 64}}});
+        auto br      = mm->add_instruction(reshape, b);
+        auto xr      = mm->add_instruction(reshape, x);
         auto partial = add_reduce(
             p2,
             "reduce_split",
             {br, xr},
             {1, 3, 4},
             [&](auto* rm, const auto& inputs, const auto& axes) {
-                auto sum = add_pointwise(p2, rm, "add", inputs, single_pointwise("add"));
-                return rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), sum);
+                auto biased = add_pointwise(p2, rm, "bias_add", inputs, single_pointwise("add"));
+                return rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}),
+                                           biased);
             });
-        auto sq = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {3}}}), partial);
-        auto r  = add_reduce(p2, "reduce_final", {sq}, {1, 2, 3}, single_reduce("reduce_sum"));
+        auto sq  = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {3}}}), partial);
+        auto sum = add_reduce(p2, "reduce_final", {sq}, {1, 2, 3}, single_reduce("reduce_sum"));
+        auto out = mm->add_instruction(broadcast, sum);
+        auto r   = add_pointwise(p2, "add", {y, out}, single_pointwise("add"));
         mm->add_return({r});
     }
     EXPECT(p1 == p2);

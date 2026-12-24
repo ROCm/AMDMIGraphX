@@ -1753,23 +1753,26 @@ struct find_concat_op
         return nonconst > 2;
     }
 
-    template <class Iterator>
-    static bool has_dependent_user(instruction_ref ins, Iterator start, Iterator last)
+    // Follow the users that move_output_instructions_after would move. Only
+    // instructions between the input and the concat can be moved past it.
+    static bool has_dependent_user(const module& m, instruction_ref orig, instruction_ref concat)
     {
-        return std::any_of(start, last, [&](instruction_ref orig) {
-            if(orig->outputs().size() < 2)
-                return false;
-            // Skip if any multi-use input feeds into another group member,
-            // since the fused result would redundantly recompute the dominated
-            // input without being able to eliminate the original.
-            if(std::any_of(
-                   start, last, [&](instruction_ref g) { return g != orig and reaches(orig, g); }))
-                return true;
-            // apply() moves the other users of a multi-use input after the concat, so none of them
-            // can feed the concat.
-            return any_of(orig->outputs(),
-                          [&](instruction_ref out) { return out != ins and reaches(out, ins); });
-        });
+        std::unordered_set<instruction_ref> pending{orig};
+        for(auto i = orig; i != concat; ++i)
+        {
+            if(not contains(pending, i))
+                continue;
+            for(auto user : i->outputs())
+            {
+                if(i == orig and user == concat)
+                    continue;
+                // A submodule capture can move its owner, which may feed the concat.
+                if(user == concat or not m.has_instruction(user))
+                    return true;
+                pending.insert(user);
+            }
+        }
+        return false;
     }
 
     // Fuse a group of equivalent concat inputs [start, last) into a single
@@ -1789,10 +1792,13 @@ struct find_concat_op
         auto x = *start;
         if(std::any_of(start, last, [](instruction_ref i) { return rejected_inputs(i->inputs()); }))
             return {start, last};
-        if(has_dependent_user(ins, start, last))
-            return {start, last};
         auto op = x->get_operator();
         if(not is_valid_op(op))
+            return {start, last};
+        if(std::any_of(start, last, [&](instruction_ref i) {
+               return i->outputs().size() > 1 and
+                      (not m.has_instruction(i) or has_dependent_user(m, i, ins));
+           }))
             return {start, last};
         auto iaxis = axis;
         // Adjust broadcast lens

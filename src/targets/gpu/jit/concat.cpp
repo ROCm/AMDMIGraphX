@@ -119,8 +119,9 @@ struct concat_compiler : compiler<concat_compiler>
             group = tile::compute_factor(output.lens()[concat_axis - 1], 16);
         // block_tile stores a group * nops * max_size tile in LDS. The tile holds the input ops'
         // results, not the output, so it is sized by their element type (they differ when the
-        // post op converts, e.g. float -> fp8)
-        auto stage_size = v.get("stage_size", output.type_size());
+        // post op converts, e.g. float -> fp8). A concat without input ops stages its inputs
+        // unchanged.
+        auto stage_size = v.get("stage_size", inputs.front().type_size());
         auto tile_bytes = group * op_names.size() * max_elements_per_op * stage_size;
         std::string algo;
         if(concat_axis == axis and max_elements_per_op < 64 and
@@ -206,11 +207,15 @@ struct concat_compiler : compiler<concat_compiler>
                                const auto& name = mod_names_lookup.at(mod->name());
                                return std::make_pair(name, mod->get_parameter_names().size());
                            });
-            v["args"]              = mod_args;
-            std::size_t stage_size = 0;
-            for(auto it = ins->module_inputs().begin(); it != ins->module_inputs().end() - 1; ++it)
-                stage_size = std::max(stage_size, (*it)->get_output_shapes().front().type_size());
-            v["stage_size"]  = stage_size;
+            v["args"] = mod_args;
+            // The tile holds what the input ops produce, so it is sized by the widest of their
+            // result types
+            v["stage_size"] = transform_accumulate(
+                ins->module_inputs().begin(),
+                ins->module_inputs().end() - 1,
+                std::size_t{0},
+                [](std::size_t a, std::size_t b) { return std::max(a, b); },
+                [](module_ref mod) { return mod->get_output_shapes().front().type_size(); });
             auto prefix_name = transform_accumulate(ins->module_inputs().begin(),
                                                     ins->module_inputs().end() - 1,
                                                     std::string{},

@@ -441,9 +441,9 @@ instruction_ref materialize_constant(module& m, instruction_ref ins)
 
 instruction_ref strip_scale_views(instruction_ref ins)
 {
-    while(contains(
-        {"broadcast", "multibroadcast", "contiguous", "squeeze", "unsqueeze", "transpose"},
-        ins->name()))
+    while(
+        contains({"broadcast", "multibroadcast", "contiguous", "squeeze", "unsqueeze", "transpose"},
+                 ins->name()))
         ins = ins->inputs().front();
     return ins;
 }
@@ -601,8 +601,8 @@ struct match_find_quantizable_add_concat
                        branches.end(),
                        std::back_inserter(scales),
                        [](const auto& b) { return b.instructions["scale"]; });
-        out_scale      = materialize_constant(m, out_scale);
-        auto shapes    = to_shapes(scales);
+        out_scale   = materialize_constant(m, out_scale);
+        auto shapes = to_shapes(scales);
         shapes.push_back(out_scale->get_shape());
         auto type      = compute_common_types(shapes);
         bool overflows = type == shape::half_type and folded_scale_overflows(scales, out_scale);

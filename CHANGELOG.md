@@ -48,6 +48,8 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
 * Fixed fp16 attention blocks that `fuse_attention` leaves unfused, such as a decode step with a kv cache built by `Concat`, giving `NaN`: q.k^T was written as fp16 before the scale and could overflow. When MLIR takes the `dot`, the convert to float that a promoted softmax starts with is now fused into it, so it writes the float result (#5583).
 * Fixed ONNX `ConvTranspose` with a nonzero `output_padding` and a nonzero end pad writing zeros, or only the bias, to the `output_padding` positions instead of their computed values (#5638).
+* Fixed a GPU compilation failure that aborted the driver with "No valid tuned compilation for fused_concat" when a `concat` of `pointwise` results is followed by a conversion to a narrower type, such as the fp8 quantization of a float concat (`--fp8` on tinyllama, gfx942). The concat kernel's LDS tile was typed as the converted output, so a float could not be assigned to it. The tile now has the type of the values it holds, and the 64 KB LDS limit check uses that element size.
+* Fixed a GPU compilation failure that aborted the driver with "No valid tuned compilation for fused_concat" under `--fp8` (wlang_gru, wlang_lstm, yolov5s): a `fused_concat` was vectorized even when a fused `pointwise` module holds an fp8 value, such as a quantize followed by a dequantize, and the fp8 classes cannot form a vector type. `fused_concat` now follows `pointwise` in not vectorizing a module with an fp8 or e8m0 value.
 
 ### Optimized
 

@@ -30,11 +30,17 @@
 #include <migraphx/shape.hpp>
 #include <migraphx/module_ref.hpp>
 #include <migraphx/operation.hpp>
+#include <migraphx/gpu/export.h>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
 
 namespace gpu {
+
+/// Whether the kernel for a pointwise submodule may be vectorized. The fp8 and e8m0 classes cannot
+/// form vectors, so a value of one of them inside the module, such as from a float -> fp8 -> float
+/// round trip, rules out vectorizing it even when its inputs and outputs are not of those types.
+MIGRAPHX_GPU_EXPORT bool is_vectorizable_module(const_module_ref pm);
 
 /// The options the pointwise compiler is driven with for a pointwise submodule. Exposed so the
 /// same options can be used to identify the kernel without compiling it.

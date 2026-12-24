@@ -1,0 +1,61 @@
+/*
+ * The MIT License (MIT)
+ *
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+#include "verify_program.hpp"
+#include <migraphx/program.hpp>
+#include <migraphx/generate.hpp>
+#include <migraphx/make_op.hpp>
+#include <migraphx/ranges.hpp>
+#include <algorithm>
+#include <string>
+
+// A fused_concat on the last axis with short inputs, so it uses the block_tile algorithm, whose LDS
+// tile holds the values the input ops produce: fp8 here, with a float output after the post op. The
+// neg of the fp8 values keeps the rounding from being folded away on the reference.
+template <migraphx::shape::type_t DType, std::size_t N, std::size_t Rows, std::size_t Width>
+struct test_concat_fp8_block_tile
+    : verify_program<test_concat_fp8_block_tile<DType, N, Rows, Width>>
+{
+    migraphx::program create_program() const
+    {
+        migraphx::program p;
+        auto* mm = p.get_main_module();
+        migraphx::shape s{migraphx::shape::float_type, {Rows, Width}};
+        std::vector<migraphx::instruction_ref> args;
+        auto r = migraphx::range(N);
+        std::transform(r.begin(), r.end(), std::back_inserter(args), [&](auto i) {
+            auto x = mm->add_parameter("x" + std::to_string(i), s);
+            auto y = mm->add_parameter("y" + std::to_string(i), s);
+            auto a = mm->add_instruction(migraphx::make_op("add"), x, y);
+            return mm->add_instruction(migraphx::make_op("convert", {{"target_type", DType}}), a);
+        });
+        auto c = mm->add_instruction(migraphx::make_op("concat", {{"axis", -1}}), args);
+        auto n = mm->add_instruction(migraphx::make_op("neg"), c);
+        mm->add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), n);
+        return p;
+    }
+};
+
+template struct test_concat_fp8_block_tile<migraphx::shape::fp8e4m3fn_type, 4, 16, 32>;
+template struct test_concat_fp8_block_tile<migraphx::shape::fp8e4m3fnuz_type, 4, 16, 32>;

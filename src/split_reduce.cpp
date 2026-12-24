@@ -272,6 +272,20 @@ static bool is_direct_widening_convert(instruction_ref ins)
            ins->get_shape().type_size() > ins->inputs().front()->get_shape().type_size();
 }
 
+// A shared convert can fuse into a dot or convolution so it writes FP32
+// directly. Recomputing it could expose a rounded or overflowing FP16 result
+// to the trailing pointwise even when the reduction still reads FP32.
+static bool is_half_gemm(instruction_ref input)
+{
+    if(input->get_shape().type() != shape::half_type)
+        return false;
+    static const std::unordered_set<std::string> reshapes = {
+        "reshape", "reshape_lazy", "transpose", "contiguous", "squeeze", "unsqueeze", "flatten"};
+    while(input->inputs().size() == 1 and contains(reshapes, input->name()))
+        input = input->inputs().front();
+    return contains({"dot", "convolution", "quant_dot", "quant_convolution"}, input->name());
+}
+
 // Compute the shared conversions inside this stage instead of taking their
 // widened results as inputs.
 static module::with_inputs prepend_module(const module::with_inputs& head,
@@ -524,10 +538,12 @@ void split_reduce::apply(module_pass_manager& mpm) const
             auto mods3 = rm->split(ins->inputs(), alive, splits);
             // Prepending duplicates the entire head. Only do this for direct
             // conversions used on both sides, avoiding a wide write and two reads.
-            if(all_of(alive, [&](instruction_ref a) {
-                   return is_direct_widening_convert(a) and contains(mods3[1].inputs, a) and
-                          contains(mods3[2].inputs, a);
-               }))
+            if(all_of(alive,
+                      [&](instruction_ref a) {
+                          return is_direct_widening_convert(a) and contains(mods3[1].inputs, a) and
+                                 contains(mods3[2].inputs, a);
+                      }) and
+               none_of(mods3[0].inputs, is_half_gemm))
             {
                 mods = {prepend_module(mods3[0], alive, mods3[1]),
                         prepend_module(mods3[0], alive, mods3[2])};

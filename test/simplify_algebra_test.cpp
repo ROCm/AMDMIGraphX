@@ -2154,7 +2154,7 @@ template <class T, migraphx::shape::type_t DType>
 static void simplify_unit_float_adjacent_and_exact()
 {
     const T adj_pos = std::is_same<T, float>{} ? static_cast<T>(1.0000001192092896f)
-                                              : static_cast<T>(1.0000000000000002);
+                                               : static_cast<T>(1.0000000000000002);
     migraphx::shape s{DType, {1}};
     for(T val : {adj_pos, static_cast<T>(-adj_pos)})
     {

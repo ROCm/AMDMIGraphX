@@ -1352,7 +1352,7 @@ TEST_CASE(quantize_bf16_preserves_near_one_mul_and_selu)
 
         std::vector<float> x_data = {4.0f};
         migraphx::parameter_map pp;
-        pp["x"] = migraphx::argument(s, x_data.data());
+        pp["x"]  = migraphx::argument(s, x_data.data());
         auto res = p.eval(pp).back();
         std::vector<float> out;
         res.visit([&](auto v) { out.assign(v.begin(), v.end()); });
@@ -1384,7 +1384,7 @@ TEST_CASE(quantize_bf16_preserves_near_one_mul_and_selu)
 
         std::vector<float> x_data = {-2.0f, 1.0f, 8.0f, 17.0f, 20.0f, 50.0f, 89.0f};
         migraphx::parameter_map pp;
-        pp["x"] = migraphx::argument(s, x_data.data());
+        pp["x"]  = migraphx::argument(s, x_data.data());
         auto res = p.eval(pp).back();
         std::vector<float> out;
         res.visit([&](auto v) { out.assign(v.begin(), v.end()); });

@@ -1278,8 +1278,16 @@ inline bool literal_has_value(const migraphx::literal& l, T x, value_tolerance t
                     if(val < 0)
                         return false;
                 }
-                using ct = common_type<type, T>;
-                return static_cast<ct>(val) == static_cast<ct>(x);
+                using ct     = common_type<type, T>;
+                const ct lhs = static_cast<ct>(val);
+                const ct rhs = static_cast<ct>(x);
+                // Avoid operator== on floating-point types to satisfy -Wfloat-equal.
+                // For IEEE-754 floats, (lhs <= rhs and rhs <= lhs) is identical to (lhs == rhs),
+                // returning false whenever either operand is NaN.
+                if constexpr(is_floating_point<ct>{})
+                    return lhs <= rhs and rhs <= lhs;
+                else
+                    return lhs == rhs;
             });
         }
         else

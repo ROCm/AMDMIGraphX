@@ -611,7 +611,8 @@ struct find_reduce_mean_variance
         auto x_minus_mean =
             match::name("sub")(match::arg(0)(match::any().bind("x")), match::arg(1)(mean_operand));
         auto pow_x_minus_mean =
-            match::name("pow")(match::arg(0)(x_minus_mean), match::arg(1)(match::has_value(2.0f)))
+            match::name("pow")(match::arg(0)(x_minus_mean),
+                               match::arg(1)(match::has_value(2.0f, {.atol = 0, .rtol = 0})))
                 .bind("sq");
         auto mul_x_minus_mean =
             match::name("mul")(match::same_inputs(), match::arg(0)(x_minus_mean)).bind("sq");

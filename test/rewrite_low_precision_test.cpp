@@ -98,6 +98,24 @@ TEST_CASE(no_simplify_float_pow2_div)
     EXPECT(m1 == m2);
 }
 
+TEST_CASE(no_simplify_half_pow_near_two_div)
+{
+    migraphx::module m1;
+    {
+        auto x        = m1.add_parameter("x", {migraphx::shape::half_type, {1}});
+        auto n        = m1.add_literal(migraphx::half{5.0f});
+        auto near_two = m1.add_literal(migraphx::half{2.0078125f});
+
+        auto pow = m1.add_instruction(migraphx::make_op("pow"), x, near_two);
+        auto div = m1.add_instruction(migraphx::make_op("div"), pow, n);
+        m1.add_instruction(pass_op{}, div);
+    }
+    auto m2 = m1;
+    run_pass(m1);
+
+    EXPECT(m1 == m2);
+}
+
 TEST_CASE(no_simplify_int_pow2_div)
 {
     migraphx::module m1;

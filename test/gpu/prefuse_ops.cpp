@@ -812,6 +812,30 @@ TEST_CASE(direct_conv_heuristic_direct_input_half)
                                     {{"padding", {4, 4}}, {"dilation", {2, 2}}}));
 }
 
+TEST_CASE(winograd_precision_by_device)
+{
+    auto selected_op = [](const migraphx::gpu::device_description& device,
+                          migraphx::shape::type_t type,
+                          std::size_t out_channels) {
+        migraphx::gpu::context ctx{device};
+        migraphx::module m;
+        auto x    = m.add_parameter("x", {type, {1, 128, 28, 28}});
+        auto w    = m.add_literal(migraphx::generate_literal({type, {out_channels, 128, 3, 3}}, 1));
+        auto conv = migraphx::make_op("convolution", {{"padding", {1, 1}}});
+        m.add_return({m.add_instruction(conv, x, w)});
+        // Isolate Winograd selection from the higher-priority direct kernel on gfx12.
+        migraphx::run_passes(
+            m, {migraphx::gpu::prefuse_ops{.ctx = &ctx, .disable_direct_conv = true}});
+        return m.get_returns().front()->name();
+    };
+    const migraphx::gpu::device_description gfx1151{.arch = "gfx1151", .num_cu = 20};
+    EXPECT(selected_op(gfx1151, migraphx::shape::float_type, 128) == "convolution");
+    EXPECT(selected_op(gfx1151, migraphx::shape::float_type, 3) == "gpu::winograd_conv");
+    EXPECT(selected_op(gfx1151, migraphx::shape::float_type, 4) == "convolution");
+    EXPECT(selected_op(gfx1151, migraphx::shape::half_type, 128) == "gpu::winograd_conv");
+    EXPECT(selected_op(gfx1201(), migraphx::shape::float_type, 128) == "gpu::winograd_conv");
+}
+
 // A channels-first 3x3 convolution the kernel reads from global memory is picked ahead of
 // the winograd kernel, which would take it otherwise
 TEST_CASE(direct_conv_ahead_of_winograd)

@@ -154,6 +154,10 @@ void fold_concat_layout(module& m, instruction_ref ins, const std::vector<int64_
        concat->outputs().size() != 1 or input->outputs().size() != 1)
         return;
 
+    // A constant concat already folds as a whole. Moving the layout to a literal
+    // requires a type that the layout evaluator can visit.
+    if(not concat->get_shape().computable() or concat->can_eval())
+        return;
     auto args = concat->inputs();
     if(not all_of(args, [&](instruction_ref arg) {
            if(find_permutation(arg->get_shape()) == perm)

@@ -1128,15 +1128,16 @@ constexpr std::array<winograd_f23_shape, 4> winograd_f23_fp32_overrides{{
 //         unless the output fits a single KO block.
 // Output-collapse (out_ch <= 3) and tiny-input (in_ch < 16) shapes are handled
 // layout-independently up front. MIGRAPHX_ENABLE/DISABLE_WINOGRAD override it.
-bool winograd_f23_fp32_profitable(
-    std::size_t in_ch, std::size_t out_ch, std::size_t height, std::size_t width, bool nhwc)
+bool winograd_f23_fp32_profitable(std::size_t in_ch,
+                                  std::size_t out_ch,
+                                  std::size_t height,
+                                  std::size_t width,
+                                  bool nhwc,
+                                  bool is_gfx12)
 {
     const auto spatial = std::min(height, width);
     const auto min_ch  = std::min(in_ch, out_ch);
     const auto max_ch  = std::max(in_ch, out_ch);
-
-    // The next three checks are layout-independent (they hold for both NCHW and
-    // NHWC), so they run before the layout split.
 
     // Tiny input channels (RGB-style stems) have too little contraction to
     // amortize the winograd transforms, so they lose to a plain GEMM. (Mirrors
@@ -1149,6 +1150,11 @@ bool winograd_f23_fp32_profitable(
     // MLIR still runs a full small GEMM, so winograd wins in both layouts.
     if(out_ch <= 3)
         return true;
+
+    // The remaining rules were tuned on gfx12. On gfx1151 they select convolutions
+    // that run faster with MLIR, unlike the small-output convolutions above.
+    if(not is_gfx12)
+        return false;
 
     // Per-shape overrides (each listed shape loses in both layouts).
     if(const auto* ovr =
@@ -1178,7 +1184,7 @@ bool winograd_f23_fp32_profitable(
     return true;
 }
 
-MIGRAPHX_PRED_MATCHER(conv_winograd_f23, instruction_ref ins)
+bool conv_winograd_f23(instruction_ref ins, bool is_gfx12)
 {
     if(ins->name() != "convolution")
         return false;
@@ -1226,13 +1232,20 @@ MIGRAPHX_PRED_MATCHER(conv_winograd_f23, instruction_ref ins)
     if(enabled(MIGRAPHX_ENABLE_WINOGRAD{}))
         return true;
     if(x_type == shape::float_type)
-        return winograd_f23_fp32_profitable(w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc);
+        return winograd_f23_fp32_profitable(
+            w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc, is_gfx12);
     return winograd_f23_profitable(w_lens[1], w_lens[0], x_lens[2], x_lens[3], nhwc);
 }
 
 struct find_winograd_f23
 {
-    auto matcher() const { return conv_winograd_f23(); }
+    bool is_gfx12;
+
+    auto matcher() const
+    {
+        return match::make_basic_pred_matcher(
+            [gfx12 = is_gfx12](instruction_ref ins) { return conv_winograd_f23(ins, gfx12); });
+    }
 
     void apply(module& m, const match::matcher_result& r) const
     {
@@ -1412,16 +1425,10 @@ void inline_group_sub_module(module_pass_manager& mpm)
 
 void prefuse_ops::apply(module_pass_manager& mpm) const
 {
-    const auto& device_name = ctx == nullptr ? "" : ctx->get_current_device().get_gfx_name();
-    const bool is_navi = starts_with(device_name, "gfx11") or starts_with(device_name, "gfx12");
-    // The F(2,3) winograd kernel uses gfx12 wave32 WMMA + the gfx12 buffer SRD
-    // format, so it is gfx12-only. On gfx12 it is enabled by default and the
-    // matcher's perf heuristic decides per-shape; MIGRAPHX_ENABLE_WINOGRAD
-    // forces it on for every eligible shape (heuristic bypass). Running here
-    // (after layout_convolution) means winograd inherits the layout that pass
-    // chose and replaces the convolution in place via its layout-matching
-    // compute_shape.
-    const bool supports_winograd = device_name == "gfx1151" or starts_with(device_name, "gfx12");
+    const auto& device_name      = ctx == nullptr ? "" : ctx->get_current_device().get_gfx_name();
+    const bool is_gfx12          = starts_with(device_name, "gfx12");
+    const bool is_navi           = starts_with(device_name, "gfx11") or is_gfx12;
+    const bool supports_winograd = device_name == "gfx1151" or is_gfx12;
     match::find_matches(mpm, find_gemm_softmax_gemm{enable_attention});
     // On gfx9 the depthwise convolutions would otherwise run on MLIR, which is several times slower
     // for channels-last
@@ -1436,9 +1443,9 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
     // winograd. Otherwise only the convolutions it reads from global memory go ahead of
     // winograd, which it beats there; winograd then keeps the 3x3 convolutions its heuristic
     // picks, which the staged kernel only ties.
-    const bool direct_conv_enabled = ctx != nullptr and not disable_direct_conv and
-                                     (enable_direct_conv or starts_with(device_name, "gfx12") or
-                                      starts_with(device_name, "gfx94"));
+    const bool direct_conv_enabled =
+        ctx != nullptr and not disable_direct_conv and
+        (enable_direct_conv or is_gfx12 or starts_with(device_name, "gfx94"));
     if(direct_conv_enabled)
         find_direct_convolutions(mpm,
                                  *ctx,
@@ -1446,7 +1453,7 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
                                                     : direct_conv_mode::direct_input);
     if(supports_winograd)
     {
-        match::find_matches(mpm.get_module(), find_winograd_f23{});
+        match::find_matches(mpm.get_module(), find_winograd_f23{.is_gfx12 = is_gfx12});
         match::find_matches(mpm.get_module(), find_conv3x3s2{});
         mpm.run_pass(dead_code_elimination{});
     }

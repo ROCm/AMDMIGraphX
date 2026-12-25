@@ -353,9 +353,9 @@ static std::optional<partial_split> find_partial_split(const_module_ref rm,
         return split->name() == "reduce_sum" and split->get_shape().type() == shape::half_type;
     });
     auto relements     = rshape.elements() / (*it)->get_shape().elements();
-    const auto* layout = axes.size() > 1 and not keep_grouping
-                             ? reduced_input_layout(rm, inputs, splits, lens)
-                             : nullptr;
+    const auto* layout = axes.size() <= 1 or keep_grouping
+                             ? nullptr
+                             : reduced_input_layout(rm, inputs, splits, lens);
     // The threshold is scaled by the reduction size of the other axes so the
     // remaining reduction is below the lower_split_size.
     auto best = transform_accumulate(

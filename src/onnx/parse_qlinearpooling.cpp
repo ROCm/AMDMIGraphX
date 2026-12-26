@@ -78,7 +78,7 @@ struct parse_qlinearpooling : op_parser<parse_qlinearpooling>
                           const onnx_parser::node_info& info,
                           const std::vector<instruction_ref>& args) const
     {
-        if(contains(info.attributes, "channel_last"))
+        if(contains(info.attributes, "channels_last"))
         {
             int channels_last =
                 parser.parse_value(info.attributes.at("channels_last")).template at<int>();

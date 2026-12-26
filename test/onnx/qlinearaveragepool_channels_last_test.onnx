@@ -1,0 +1,22 @@
+%qlinearaveragepool_channels_last_test:¼
+‡
+X
+X_scale
+X_zero_point
+Y_scale
+Y_zero_pointY"QLinearAveragePool*
+channels_last *
+kernel_shape@@ *
+strides@@ %qlinearaveragepool_channels_last_test*"ÍÌL=BX_scale**€BX_zero_point*"ÍÌÌ<BY_scale**@BY_zero_pointZ
+X
+
+
+
+
+b
+Y
+
+
+
+
+B

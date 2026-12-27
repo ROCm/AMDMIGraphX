@@ -71,12 +71,24 @@ struct pointwise_compiler : compiler<pointwise_compiler>
         else
             return 1;
     }
+
+    static bool use_cached_layout(const context& ctx, const std::vector<shape>& inputs)
+    {
+        const auto& x = inputs.front();
+        // On gfx1201, cache reads when the permutation gathers 64-byte rows.
+        return ctx.get_current_device().get_gfx_name() == "gfx1201" and x.packed() and
+               x.transposed() and inputs.back().standard() and x.strides().back() == 1 and
+               x.lens().back() * x.type_size() == 64;
+    }
+
     hip_src make_src(context& ctx, const std::vector<shape>& inputs, const value& v) const
     {
         hip_compile_options options;
         options.inputs         = flatten_tuple_shapes(inputs);
         options.output         = inputs.back();
         options.virtual_inputs = reduce_dims(normalize_permutation(options.inputs));
+        if(v.get("layout", false) and use_cached_layout(ctx, options.virtual_inputs))
+            options.emplace_param("-DMIGRAPHX_NONTEMPORAL_LOADS=0");
         options.emplace_param("-Wno-float-equal");
         auto axis           = find_fast_axis(options.virtual_inputs);
         auto vec = v.get("vectorize", true) ? vectorize::elements(ctx, axis, options.virtual_inputs)
@@ -114,7 +126,8 @@ struct pointwise_compiler : compiler<pointwise_compiler>
         if(contains({"layout", "contiguous", "hip::copy"}, op.name()))
         {
             return {{"lambda", "[](auto x) { return make_tuple(x); }"},
-                    {"kernel", to_c_id(op.name()) + "_kernel"}};
+                    {"kernel", to_c_id(op.name()) + "_kernel"},
+                    {"layout", op.name() == "layout"}};
         }
         assert(not ins->module_inputs().empty());
         return pointwise_options(ins->module_inputs().front());

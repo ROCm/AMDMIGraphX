@@ -75,8 +75,10 @@ struct pointwise_compiler : compiler<pointwise_compiler>
     static bool use_cached_layout(const context& ctx, const std::vector<shape>& inputs)
     {
         const auto& x = inputs.front();
-        // On gfx1201, cache reads when the permutation gathers 64-byte rows.
+        // Cached reads slow down some gfx1201 layout copies below 4 MiB, depending on cache reuse.
+        constexpr std::size_t min_cached_bytes = 4 * 1024 * 1024;
         return ctx.get_current_device().get_gfx_name() == "gfx1201" and x.packed() and
+               x.type() == shape::float_type and x.bytes() >= min_cached_bytes and
                x.transposed() and inputs.back().standard() and x.strides().back() == 1 and
                x.lens().back() * x.type_size() == 64;
     }

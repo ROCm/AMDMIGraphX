@@ -26,15 +26,16 @@
 #include <migraphx/program.hpp>
 #include <migraphx/make_op.hpp>
 
-template <std::size_t Width>
-struct test_layout_packed : verify_program<test_layout_packed<Width>>
+template <std::size_t Width, std::size_t Positions>
+struct test_layout_packed : verify_program<test_layout_packed<Width, Positions>>
 {
     migraphx::program create_program() const
     {
         migraphx::program p;
         auto* mm = p.get_main_module();
-        migraphx::shape s{
-            migraphx::shape::float_type, {2, Width, 4, 21}, {84 * Width, 1, Width, 4 * Width}};
+        migraphx::shape s{migraphx::shape::float_type,
+                          {4, Width, 4, Positions},
+                          {4 * Positions * Width, 1, Width, 4 * Width}};
         auto x = mm->add_parameter("x", s);
         auto layout =
             mm->add_instruction(migraphx::make_op("layout", {{"permutation", {0, 2, 3, 1}}}), x);
@@ -43,5 +44,7 @@ struct test_layout_packed : verify_program<test_layout_packed<Width>>
     }
 };
 
-template struct test_layout_packed<16>;
-template struct test_layout_packed<8>;
+template struct test_layout_packed<16, 400>;
+template struct test_layout_packed<16, 4095>;
+template struct test_layout_packed<16, 4096>;
+template struct test_layout_packed<8, 400>;

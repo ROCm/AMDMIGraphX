@@ -1,0 +1,233 @@
+name: Bump rocmlirTriton
+
+# Keeps the rocmlirTriton line in requirements.txt on the newest release of
+# ROCm/rocmlirTriton. Each of those releases is a source archive, tagged
+# source-<commit>, that rocmlirTriton's "Source Archive" workflow publishes.
+# GitHub sends this repository no event when another repository publishes a
+# release, so the workflow checks every hour. It can also be run by hand.
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+# One run at a time, so two runs never update the PR branch together.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: ROCm/rocmlirTriton
+  UPSTREAM_BRANCH: develop
+  PR_BRANCH: rocmlirtriton-bump
+
+jobs:
+  bump:
+    name: Bump rocmlirTriton
+    if: github.repository == 'ROCm/AMDMIGraphX'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The PR is written with the GitHub App token below, not with GITHUB_TOKEN.
+    permissions:
+      contents: read  # check out develop
+      pull-requests: read  # find the open and closed bump PRs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: develop
+          persist-credentials: false
+
+      - name: Find the newest rocmlirTriton release
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          req=requirements.txt
+          up="https://github.com/${UPSTREAM}"
+
+          # The pin is the commit in the archive URL of the rocmlirTriton line:
+          #   ROCm/rocmlirTriton,<up>/releases/download/source-<commit>/rocmlirTriton.tar.xz ...
+          pin_of() {
+              grep -oE "^${UPSTREAM},${up}/releases/download/source-[0-9a-f]{40}/rocmlirTriton\.tar\.xz( |$)" |
+                  grep -oE '[0-9a-f]{40}' | sort -u || true
+          }
+          current=$(pin_of < "${req}")
+          if [ "$(grep -c . <<< "${current}")" -ne 1 ]; then
+              echo "::error file=${req}::Expected one ${UPSTREAM} line that uses a source-<commit> release archive."
+              exit 1
+          fi
+          compare() {
+              gh api "repos/${UPSTREAM}/compare/$1...$2?per_page=1" --jq "$3" < /dev/null
+          }
+
+          # Published source-<commit> releases whose archive is fully uploaded,
+          # newest first. A release is created before its archive is uploaded;
+          # until the upload finishes it is left for a later run.
+          # Each line: <tag> <archive size> <archive digest>.
+          releases=$(gh api "repos/${UPSTREAM}/releases?per_page=30" --jq '
+              [.[] | select((.draft or .prerelease) | not)
+                   | select(.tag_name | test("^source-[0-9a-f]{40}$"))
+                   | {tag: .tag_name, published_at,
+                      asset: (.assets[] | select(.name == "rocmlirTriton.tar.xz" and .state == "uploaded"))}]
+              | sort_by(.published_at) | reverse
+              | .[] | "\(.tag) \(.asset.size) \(.asset.digest // "")"')
+
+          # Take the newest release that is ahead of the pin and on develop.
+          # Releases published before the pinned one are older, so the search
+          # stops there. A release that has diverged from the pin is skipped:
+          # the pin may be on another branch on purpose, so only a person
+          # moves it.
+          target="" size="" digest=""
+          while read -r tag tag_size tag_digest; do
+              [ -n "${tag}" ] || continue
+              commit=${tag#source-}
+              [ "${commit}" != "${current}" ] || break
+              status=$(compare "${current}" "${commit}" .status)
+              if [ "${status}" != ahead ]; then
+                  echo "Skipping ${tag}: compared with the pinned commit, it is ${status}."
+                  continue
+              fi
+              # The archive workflow can be run on any branch.
+              status=$(compare "${UPSTREAM_BRANCH}" "${commit}" .status)
+              if [ "${status}" != behind ] && [ "${status}" != identical ]; then
+                  echo "Skipping ${tag}: its commit is not on ${UPSTREAM_BRANCH} (${status})."
+                  continue
+              fi
+              target=${commit} size=${tag_size} digest=${tag_digest}
+              break
+          done <<< "${releases}"
+          title="Bump rocmlirTriton to ${target:0:12}"
+
+          # The open PR from PR_BRANCH, if any, and the release it pins.
+          head="${REPO%%/*}:${PR_BRANCH}"
+          pr_info=$(gh api "repos/${REPO}/pulls?state=open&head=${head}" \
+              --jq '.[0] // empty | "\(.number) \(.user.login) \(.head.sha)"')
+          read -r pr pr_author pr_head <<< "${pr_info}"
+          pr_pin="" foreign=0
+          if [ -n "${pr}" ]; then
+              pr_pin=$(gh api -H 'Accept: application/vnd.github.raw' \
+                  "repos/${REPO}/contents/${req}?ref=${pr_head}" | pin_of)
+              # Commits that people pushed to the PR branch, other than merges
+              # from the base branch. The workflow never overwrites them.
+              foreign=$(PR_AUTHOR=${pr_author} gh api "repos/${REPO}/pulls/${pr}/commits?per_page=100" \
+                  --jq '[.[] | select((.parents | length) == 1 and .author.login != env.PR_AUTHOR)] | length')
+          fi
+
+          action=none
+          if [ -n "${target}" ]; then
+              if [ -n "${pr}" ]; then
+                  if [ "${pr_pin}" = "${target}" ]; then
+                      echo "PR #${pr} already moves rocmlirTriton to ${target}."
+                  elif [ "${foreign}" -eq 0 ]; then
+                      action=update
+                  else
+                      echo "::warning::PR #${pr} has commits pushed by people, so it is not moved to ${target}. It moves on the first run after the PR is merged or closed."
+                  fi
+              else
+                  # A PR for this release that was closed without merging means
+                  # the release was turned down; wait for the next one.
+                  declined=$(TITLE=${title} gh api "repos/${REPO}/pulls?state=closed&head=${head}&per_page=100" \
+                      --jq '[.[] | select(.merged_at == null and .title == env.TITLE)][0].number // empty')
+                  if [ -n "${declined}" ]; then
+                      echo "PR #${declined} for ${target} was closed without merging; waiting for a newer release."
+                  else
+                      action=create
+                  fi
+              fi
+          elif [ -n "${pr}" ]; then
+              if [ "${foreign}" -eq 0 ]; then
+                  action=close
+              else
+                  echo "No release is newer than ${current}; PR #${pr} has commits pushed by people, so it is left open."
+              fi
+          fi
+
+          if [ "${action}" = create ] || [ "${action}" = update ]; then
+              sed -i "s|/releases/download/source-${current}/|/releases/download/source-${target}/|" "${req}"
+              [ "$(pin_of < "${req}")" = "${target}" ] || { echo "::error::Failed to update ${req}."; exit 1; }
+              git diff
+              ahead_by=$(compare "${current}" "${target}" .ahead_by)
+              size_mib=$(awk -v s="${size}" 'BEGIN { printf "%.0f", s / 1048576 }')
+              commits=commits
+              [ "${ahead_by}" != 1 ] || commits=commit
+              cat > "${RUNNER_TEMP}/pr-body.md" <<EOF
+          ## Motivation
+
+          Moves rocmlirTriton to its newest release, [source-${target}](${up}/releases/tag/source-${target}).
+
+          ## Technical Details
+
+          - Updates the rocmlirTriton archive in \`requirements.txt\` from [\`${current:0:12}\`](${up}/commit/${current}) to [\`${target:0:12}\`](${up}/commit/${target}): [${ahead_by} ${commits}](${up}/compare/${current}...${target}).
+          - Archive: \`rocmlirTriton.tar.xz\`, ${size_mib} MiB${digest:+, \`${digest}\`}.
+
+          Opened by the [Bump rocmlirTriton](${RUN_URL}) workflow, which checks rocmlirTriton for new releases every hour. If a newer release comes out before this PR is merged, the workflow moves this PR to it, unless someone has pushed commits to the \`${PR_BRANCH}\` branch. Closing this PR without merging it skips this release.
+
+          ## Changelog Category
+
+          - - [x] Not Applicable: This PR is not to be included in the changelog.
+          EOF
+          fi
+
+          {
+              echo "action=${action}"
+              echo "current=${current}"
+              echo "target=${target}"
+              echo "title=${title}"
+              echo "pr=${pr}"
+          } >> "${GITHUB_OUTPUT}"
+          {
+              echo "### rocmlirTriton: ${action}"
+              echo
+              echo "- Pinned on develop: \`${current}\`"
+              echo "- Newest release ahead of it: \`${target:-none}\`"
+              echo "- Open PR: ${pr:+#}${pr:-none}${pr_pin:+ (pins \`${pr_pin}\`)}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Generate a token
+        id: app-token
+        if: steps.find.outputs.action != 'none'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ vars.GH_APP_MIGRAPHX_BOT_PR_WRITE_CLIENT_ID }}
+          private-key: ${{ secrets.GH_APP_MIGRAPHX_BOT_PR_WRITE_PRIVATE_KEY }}
+          # A PR opened with the app's token, unlike one opened with
+          # GITHUB_TOKEN, triggers ci.yaml and the other pull_request workflows.
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open or update the pull request
+        if: steps.find.outputs.action == 'create' || steps.find.outputs.action == 'update'
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03  # v8.1.4
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          sign-commits: true
+          base: develop
+          branch: ${{ env.PR_BRANCH }}
+          add-paths: requirements.txt
+          commit-message: ${{ steps.find.outputs.title }}
+          title: ${{ steps.find.outputs.title }}
+          body-path: ${{ runner.temp }}/pr-body.md
+          labels: |
+            dependencies
+            rocMLIR
+
+      - name: Close the pull request
+        if: steps.find.outputs.action == 'close'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ steps.find.outputs.pr }}
+          CURRENT: ${{ steps.find.outputs.current }}
+        run: |
+          set -euo pipefail
+          # develop already pins the newest release, for example because
+          # someone bumped it by hand.
+          gh api -X POST "repos/${REPO}/issues/${PR}/comments" \
+              -f body="Closing: \`develop\` already pins rocmlirTriton \`${CURRENT}\`, and there is no newer release." > /dev/null
+          gh api -X PATCH "repos/${REPO}/pulls/${PR}" -f state=closed > /dev/null
+          gh api -X DELETE "repos/${REPO}/git/refs/heads/${PR_BRANCH}"
+          echo "Closed PR #${PR} and deleted ${PR_BRANCH}."

@@ -51,7 +51,9 @@ Keeps rocmlirTriton in `requirements.txt` on the newest release of <a href="http
 </p>
 
 - ## Trigger
-    - Schedule: every hour at 23 minutes past. GitHub sends this repository no event when rocmlirTriton publishes a release, so the workflow checks for one.
+    - `repository_dispatch` of type `rocmlirtriton-release`: sent by the `notify-migraphx` job of rocmlirTriton's [Source Archive](https://github.com/ROCm/rocmlirTriton/blob/develop/.github/workflows/source-archive.yml) workflow after it publishes a release from `develop`, so the PR opens right away. The event's payload is not used.
+
+    - Schedule: every hour at 23 minutes past, for releases whose event was not sent or was lost.
 
     - Manually through the "Run workflow" button in the Actions tab.
 

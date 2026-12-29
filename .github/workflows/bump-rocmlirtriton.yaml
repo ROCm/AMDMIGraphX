@@ -3,9 +3,13 @@ name: Bump rocmlirTriton
 # Keeps the rocmlirTriton line in requirements.txt on the newest release of
 # ROCm/rocmlirTriton. Each of those releases is a source archive, tagged
 # source-<commit>, that rocmlirTriton's "Source Archive" workflow publishes.
-# GitHub sends this repository no event when another repository publishes a
-# release, so the workflow checks every hour. It can also be run by hand.
+# After publishing on develop, that workflow sends a rocmlirtriton-release
+# repository_dispatch event here, so the bump PR opens right away. The hourly
+# check catches releases whose event was not sent or was lost. The event's
+# payload is not used: every run looks the newest release up itself.
 on:
+  repository_dispatch:
+    types: [rocmlirtriton-release]
   schedule:
     - cron: '23 * * * *'
   workflow_dispatch:
@@ -164,7 +168,7 @@ jobs:
           - Updates the rocmlirTriton archive in \`requirements.txt\` from [\`${current:0:12}\`](${up}/commit/${current}) to [\`${target:0:12}\`](${up}/commit/${target}): [${ahead_by} ${commits}](${up}/compare/${current}...${target}).
           - Archive: \`rocmlirTriton.tar.xz\`, ${size_mib} MiB${digest:+, \`${digest}\`}.
 
-          Opened by the [Bump rocmlirTriton](${RUN_URL}) workflow, which checks rocmlirTriton for new releases every hour. If a newer release comes out before this PR is merged, the workflow moves this PR to it, unless someone has pushed commits to the \`${PR_BRANCH}\` branch. Closing this PR without merging it skips this release.
+          Opened by the [Bump rocmlirTriton](${RUN_URL}) workflow, which runs when rocmlirTriton publishes a release and every hour. If a newer release comes out before this PR is merged, the workflow moves this PR to it, unless someone has pushed commits to the \`${PR_BRANCH}\` branch. Closing this PR without merging it skips this release.
 
           ## Changelog Category
 

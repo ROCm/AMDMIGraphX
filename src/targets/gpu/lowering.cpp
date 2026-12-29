@@ -253,7 +253,13 @@ struct miopen_apply
     {
         assert(ins->get_operator().name() == "gpu::precompile_op");
         // some op returns a tuple shape e.g. TopK
-        if(not ins->get_shape().any_of_dynamic())
+        // A kernel bakes in the lengths of its inputs, so an op with a dynamic input is also
+        // compiled at run time, whatever its output
+        const auto& inputs = ins->inputs();
+        if(not ins->get_shape().any_of_dynamic() and
+           std::none_of(inputs.begin(), inputs.end(), [](instruction_ref in) {
+               return in->get_shape().any_of_dynamic();
+           }))
             return ins;
 
         return mod->replace_instruction(

@@ -10069,6 +10069,117 @@ def loop_test_implicit_tripcnt():
     return ([node], [cond, a, b], [b_loop, uout], [iter])
 
 
+def make_loop_unroll_model(stop_nodes,
+                           stop_inits,
+                           max_trip_count=2**63 - 1,
+                           keep_going_cond=True,
+                           scan_rows=None):
+    # The body adds the iteration number and one to the carried value and scans out its double.
+    # stop_nodes compute keep_going from the iteration number (iteration_num) and the new carried
+    # value (acc_out), stop_inits are the outer scope values that they read.
+    body = helper.make_graph([
+        helper.make_node('Cast', ['iteration_num'], ['iteration_f'],
+                         to=TensorProto.FLOAT),
+        helper.make_node('Add', ['acc_in', 'iteration_f'], ['acc_sum']),
+        helper.make_node('Add', ['acc_sum', 'one'], ['acc_out']),
+        helper.make_node('Mul', ['acc_out', 'two'], ['doubled']),
+    ] + stop_nodes, 'body', [
+        helper.make_tensor_value_info('iteration_num', TensorProto.INT64, []),
+        helper.make_tensor_value_info('keep_going_inp', TensorProto.BOOL, []),
+        helper.make_tensor_value_info('acc_in', TensorProto.FLOAT, [1]),
+    ], [
+        helper.make_tensor_value_info('keep_going', TensorProto.BOOL, []),
+        helper.make_tensor_value_info('acc_out', TensorProto.FLOAT, [1]),
+        helper.make_tensor_value_info('doubled', TensorProto.FLOAT, [1]),
+    ])
+
+    node = helper.make_node('Loop',
+                            ['max_trip_count', 'keep_going_cond', 'acc_init'],
+                            ['acc_final', 'scan_out'],
+                            body=body)
+
+    acc_init = helper.make_tensor_value_info('acc_init', TensorProto.FLOAT,
+                                             [1])
+    acc_final = helper.make_tensor_value_info('acc_final', TensorProto.FLOAT,
+                                              [1])
+    scan_out = helper.make_tensor_value_info('scan_out', TensorProto.FLOAT,
+                                             [scan_rows, 1])
+    inits = [
+        helper.make_tensor('max_trip_count', TensorProto.INT64, [],
+                           [max_trip_count]),
+        helper.make_tensor('keep_going_cond', TensorProto.BOOL, [],
+                           [keep_going_cond]),
+        helper.make_tensor('one', TensorProto.FLOAT, [1], [1.0]),
+        helper.make_tensor('two', TensorProto.FLOAT, [1], [2.0]),
+    ] + stop_inits
+
+    return ([node], [acc_init], [acc_final, scan_out], inits)
+
+
+def loop_unroll_iterations_node(last_iteration):
+    # The loop stops after the iteration with the number last_iteration
+    return ([
+        helper.make_node('Less', ['iteration_num', 'last_iteration'],
+                         ['keep_going'])
+    ], [
+        helper.make_tensor('last_iteration', TensorProto.INT64, [],
+                           [last_iteration])
+    ])
+
+
+@onnx_test(opset_version=13)
+def loop_unroll_test():
+    # A while loop without a trip count that runs 3 times, with a scan output
+    stop, inits = loop_unroll_iterations_node(2)
+    return make_loop_unroll_model(stop, inits, scan_rows=3)
+
+
+@onnx_test(opset_version=13)
+def loop_unroll_single_iteration_test():
+    stop, inits = loop_unroll_iterations_node(0)
+    return make_loop_unroll_model(stop, inits, scan_rows=1)
+
+
+@onnx_test(opset_version=13)
+def loop_unroll_over_limit_test():
+    # Runs for more iterations than are unrolled
+    stop, inits = loop_unroll_iterations_node(100)
+    return make_loop_unroll_model(stop, inits, scan_rows=101)
+
+
+@onnx_test(opset_version=13)
+def loop_unroll_dynamic_cond_test():
+    # The condition depends on the carried value, so the number of iterations is not known when
+    # parsing
+    stop = [
+        helper.make_node('Less', ['acc_out', 'limit'], ['keep_going_vec']),
+        helper.make_node('Squeeze', ['keep_going_vec', 'squeeze_axes'],
+                         ['keep_going']),
+    ]
+    inits = [
+        helper.make_tensor('limit', TensorProto.FLOAT, [1], [10.0]),
+        helper.make_tensor('squeeze_axes', TensorProto.INT64, [1], [0]),
+    ]
+    return make_loop_unroll_model(stop, inits, scan_rows=65535)
+
+
+@onnx_test(opset_version=13)
+def loop_unroll_no_iteration_test():
+    # The condition is false before the first iteration, so there is nothing to scan out
+    stop, inits = loop_unroll_iterations_node(2)
+    return make_loop_unroll_model(stop,
+                                  inits,
+                                  keep_going_cond=False,
+                                  scan_rows=65535)
+
+
+@onnx_test(opset_version=13)
+def loop_unroll_trip_count_test():
+    # The loop of loop_unroll_test with its 3 iterations given as the trip count
+    stop = [helper.make_node('Identity', ['keep_going_inp'], ['keep_going'])]
+    return make_loop_unroll_model(stop, [], max_trip_count=3, scan_rows=3)
+
+
 @onnx_test()
 def lpnormalization_axis_error_test():
     x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [2, 3])

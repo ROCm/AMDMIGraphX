@@ -25,6 +25,7 @@
 #include <migraphx/dead_code_elimination.hpp>
 #include <migraphx/gpu/fuse_mlir.hpp>
 #include <migraphx/gpu/context.hpp>
+#include <migraphx/gpu/device_name.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/pass_manager.hpp>
 #include <migraphx/op/common.hpp>
@@ -3838,8 +3839,12 @@ TEST_CASE(kv_flash_decoding_group)
     EXPECT(p.sort() == expected.sort());
 }
 
-TEST_CASE(fp8_dot_large_k)
+TEST_CASE(fp8_dot_large_k_without_hipblaslt)
 {
+    migraphx::gpu::device_description desc;
+    desc.arch = "gfx940";
+    migraphx::gpu::context ctx{desc};
+
     migraphx::shape s1{migraphx::shape::fp8e4m3fn_type, {1, 2, 2048}};
     migraphx::shape s2{migraphx::shape::fp8e4m3fn_type, {1, 2048, 2}};
     migraphx::program p1;
@@ -3850,7 +3855,8 @@ TEST_CASE(fp8_dot_large_k)
         auto dot = mm->add_instruction(migraphx::make_op("dot"), a, b);
         mm->add_return({dot});
     }
-    run_pass(p1);
+    migraphx::run_passes(
+        p1, {migraphx::gpu::fuse_mlir{.ctx = &ctx}, migraphx::dead_code_elimination{}});
     migraphx::program p2;
     {
         auto* mm   = p2.get_main_module();
@@ -3871,8 +3877,12 @@ TEST_CASE(fp8_dot_large_k)
     EXPECT(p1.sort() == p2.sort());
 }
 
-TEST_CASE(fp8_quant_dot_large_k)
+TEST_CASE(fp8_quant_dot_large_k_without_hipblaslt)
 {
+    migraphx::gpu::device_description desc;
+    desc.arch = "gfx940";
+    migraphx::gpu::context ctx{desc};
+
     migraphx::shape s1{migraphx::shape::fp8e4m3fn_type, {1, 2, 2048}};
     migraphx::shape s2{migraphx::shape::fp8e4m3fn_type, {1, 2048, 2}};
     migraphx::program p1;
@@ -3883,7 +3893,73 @@ TEST_CASE(fp8_quant_dot_large_k)
         auto dot = mm->add_instruction(migraphx::make_op("quant_dot"), a, b);
         mm->add_return({dot});
     }
-    run_pass(p1);
+    migraphx::run_passes(
+        p1, {migraphx::gpu::fuse_mlir{.ctx = &ctx}, migraphx::dead_code_elimination{}});
+    migraphx::program p2;
+    {
+        auto* mm   = p2.get_main_module();
+        auto a     = mm->add_parameter("a", s1);
+        auto b     = mm->add_parameter("b", s2);
+        auto fused = add_mlir(
+            p2,
+            "mlir_quant_dot0",
+            {a, b},
+            {"y0", "y1"},
+            [=](auto* pm, const auto& inputs) {
+                auto dot =
+                    pm->add_instruction(migraphx::make_op("quant_dot"), inputs[0], inputs[1]);
+                return std::make_tuple(dot->get_operator(), dot);
+            },
+            "standalone_quant_dot");
+        mm->add_return({fused});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
+// Large fp8 GEMMs are left to hipBLASLt, like those of the other types (ROCM-35692)
+TEST_CASE(fp8_quant_dot_large_k_with_hipblaslt)
+{
+    migraphx::gpu::device_description desc;
+    desc.arch = "gfx950";
+    migraphx::gpu::context ctx{desc};
+    // A build without hipBLASLt gives every fp8 GEMM to MLIR
+    if(not migraphx::gpu::hipblaslt_supported(ctx))
+        return;
+
+    migraphx::shape s1{migraphx::shape::fp8e4m3fn_type, {1, 2, 2048}};
+    migraphx::shape s2{migraphx::shape::fp8e4m3fn_type, {1, 2048, 2}};
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto a   = mm->add_parameter("a", s1);
+        auto b   = mm->add_parameter("b", s2);
+        auto dot = mm->add_instruction(migraphx::make_op("quant_dot"), a, b);
+        mm->add_return({dot});
+    }
+    migraphx::program p2 = p1;
+    migraphx::run_passes(
+        p1, {migraphx::gpu::fuse_mlir{.ctx = &ctx}, migraphx::dead_code_elimination{}});
+    EXPECT(p1.sort() == p2.sort());
+}
+
+TEST_CASE(fp8_quant_dot_small_k_with_hipblaslt)
+{
+    migraphx::gpu::device_description desc;
+    desc.arch = "gfx950";
+    migraphx::gpu::context ctx{desc};
+
+    migraphx::shape s1{migraphx::shape::fp8e4m3fn_type, {1, 2, 768}};
+    migraphx::shape s2{migraphx::shape::fp8e4m3fn_type, {1, 768, 2}};
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto a   = mm->add_parameter("a", s1);
+        auto b   = mm->add_parameter("b", s2);
+        auto dot = mm->add_instruction(migraphx::make_op("quant_dot"), a, b);
+        mm->add_return({dot});
+    }
+    migraphx::run_passes(
+        p1, {migraphx::gpu::fuse_mlir{.ctx = &ctx}, migraphx::dead_code_elimination{}});
     migraphx::program p2;
     {
         auto* mm   = p2.get_main_module();

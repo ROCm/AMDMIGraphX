@@ -247,16 +247,28 @@ struct channelwise_conv_problem
     // whole channel vector when the halo has every input channel, contiguous and vector
     // aligned; this returns one element whenever that is not certain, so it never undercounts
     // the copy loop.
-    std::size_t halo_copy_vector(std::size_t tile_c, std::size_t cvec) const
+    std::size_t halo_copy_vector(std::size_t tile_w,
+                                 std::size_t noutputs,
+                                 std::size_t tile_c,
+                                 std::size_t cvec) const
     {
         const auto& x = inputs.front();
         if(cvec < 2 or multiplier() > 1 or not channels_last() or tile_c != x.lens()[1])
             return 1;
+        // A halo one column wide has a contiguous span of only the channels, which the
+        // kernel copies element by element
+        auto last = num_spatial - 1;
+        if((tile_w * noutputs - 1) * stride[last] + reach(last) == 1)
+            return 1;
         const auto& strides = x.strides();
         if(strides[1] != 1 or strides.back() != x.lens()[1] or x.lens()[1] % cvec != 0)
             return 1;
-        if(std::any_of(strides.begin(), strides.end(), [&](auto s) { return s % cvec != 0; }))
-            return 1;
+        // The channel stride is 1 by the check above, so only the other strides must align
+        for(std::size_t d = 0; d < strides.size(); d++)
+        {
+            if(d != 1 and strides[d] % cvec != 0)
+                return 1;
+        }
         return cvec;
     }
 
@@ -270,7 +282,8 @@ struct channelwise_conv_problem
                                      std::size_t block_size) const
     {
         auto elements = halo_bytes(tile_h, tile_w, noutputs, tile_c, nrows) /
-                        inputs.front().type_size() / halo_copy_vector(tile_c, cvec);
+                        inputs.front().type_size() /
+                        halo_copy_vector(tile_w, noutputs, tile_c, cvec);
         return (elements - 1) / block_size + 1;
     }
 };

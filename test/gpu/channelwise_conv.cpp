@@ -719,12 +719,43 @@ TEST_CASE(channelwise_conv_exhaustive_tuning_copies_halo)
     EXPECT(tc.has_value());
     EXPECT(not tc->solutions.empty());
     EXPECT(std::all_of(tc->solutions.begin(), tc->solutions.end(), [](const migraphx::value& s) {
-        auto get     = [&](const char* k) { return s.at(k).to<std::size_t>(); };
-        auto tile_c  = get("tile_c");
-        auto threads = get("tile_h") * get("tile_w") * (tile_c / get("cvec"));
-        auto halo    = ((get("tile_h") * get("nrows") - 1) + 7) *
-                       ((get("tile_w") * get("noutputs") - 1) + 7) * tile_c;
+        auto tile_h   = s.at("tile_h").to<std::size_t>();
+        auto tile_w   = s.at("tile_w").to<std::size_t>();
+        auto noutputs = s.at("noutputs").to<std::size_t>();
+        auto tile_c   = s.at("tile_c").to<std::size_t>();
+        auto nrows    = s.at("nrows").to<std::size_t>();
+        auto cvec     = s.at("cvec").to<std::size_t>();
+        auto threads  = tile_h * tile_w * (tile_c / cvec);
+        auto halo     = ((tile_h * nrows - 1) + 7) * ((tile_w * noutputs - 1) + 7) * tile_c;
         return (halo - 1) / threads + 1 < 256;
+    }));
+}
+
+// A tile that holds every channel copies whole channel vectors, so it needs far fewer copy
+// iterations than elements per lane and must stay in the search
+TEST_CASE(channelwise_conv_exhaustive_tuning_keeps_full_channel_tile)
+{
+    std::vector<int64_t> perm = {0, 2, 3, 1};
+    auto x_shape =
+        migraphx::shape::from_permutation(migraphx::shape::half_type, {1, 8, 128, 128}, perm);
+    auto w_shape =
+        migraphx::shape::from_permutation(migraphx::shape::half_type, {8, 1, 3, 3}, perm);
+    conv_attrs attrs{{1, 1, 1, 1}};
+    auto out_shape = conv_output(x_shape, w_shape, attrs);
+    auto op        = migraphx::make_op("gpu::channelwise_conv", attrs.to_value());
+    migraphx::program p;
+    auto* mm   = p.get_main_module();
+    auto x     = mm->add_parameter("x", x_shape);
+    auto w     = mm->add_parameter("w", w_shape);
+    auto alloc = mm->add_parameter("output", out_shape);
+    auto ins   = mm->add_instruction(make_precompile_op(op), x, w, alloc);
+    migraphx::gpu::context ctx;
+    auto tc = migraphx::gpu::get_tuning_config(ctx, ins, op, true);
+    EXPECT(tc.has_value());
+    EXPECT(std::any_of(tc->solutions.begin(), tc->solutions.end(), [](const migraphx::value& s) {
+        return s.at("tile_c").to<std::size_t>() == 8 and s.at("cvec").to<std::size_t>() == 8 and
+               s.at("tile_h").to<std::size_t>() == 4 and s.at("tile_w").to<std::size_t>() == 16 and
+               s.at("noutputs").to<std::size_t>() == 8 and s.at("nrows").to<std::size_t>() == 4;
     }));
 }
 

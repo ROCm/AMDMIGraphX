@@ -169,5 +169,8 @@ Limitations and caveats
 * **No memory validation.** Device buffer sizes are not checked against the
   target's available memory during cross-compile, so an out-of-memory condition
   can surface only at load/finalize time on the device.
+* **Calibration runs on the CPU.** ``quantize_int8`` and ``quantize_fp8`` evaluate the
+  program to find the scales. With a cross-compile target they evaluate it on the
+  ``ref`` target, which is slower than on a GPU.
 * **Device operations are unavailable.** Evaluating the program, or calling
   ``copy_to``/``copy_from``/``allocate`` on a cross-compile target, throws.

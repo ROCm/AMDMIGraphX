@@ -125,6 +125,28 @@ TEST_CASE(int8_quantization)
     }
 }
 
+TEST_CASE(int8_quantization_cross_compile)
+{
+    migraphx::shape sa{migraphx::shape::float_type, {5, 16}};
+    migraphx::shape sb{migraphx::shape::float_type, {16, 8}};
+    migraphx::program p1;
+    auto* mm = p1.get_main_module();
+    auto pa  = mm->add_parameter("a", sa);
+    auto pb  = mm->add_parameter("b", sb);
+    mm->add_instruction(migraphx::make_op("dot"), pa, pb);
+    migraphx::program p2 = p1;
+
+    std::vector<migraphx::parameter_map> calibration = {
+        {{"a", migraphx::generate_argument(sa)}, {"b", migraphx::generate_argument(sb)}}};
+
+    // A cross-compile target cannot run the calibration, so it has to match calibrating on ref
+    migraphx::quantize_int8(
+        p1, migraphx::make_target("gpu", migraphx::value{{"gpu_arch", "gfx1100"}}), calibration);
+    migraphx::quantize_int8(p2, migraphx::make_target("ref"), calibration);
+
+    EXPECT(p1 == p2);
+}
+
 TEST_CASE(fp8_quantization)
 {
     if(migraphx::gpu::gfx_has_fp8fnuz_intrinsics() or migraphx::gpu::gfx_has_fp8ocp_intrinsics())

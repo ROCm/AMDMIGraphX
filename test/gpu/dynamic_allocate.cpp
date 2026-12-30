@@ -38,6 +38,7 @@
 #include <migraphx/value.hpp>
 #include <test.hpp>
 
+#include <algorithm>
 #include <numeric>
 
 namespace gpu = migraphx::gpu;
@@ -90,9 +91,9 @@ TEST_CASE(dynamic_allocate_reshape_then_pointwise)
                 params[name] = target.allocate(s);
         auto result = target.copy_from(p.eval(params).front());
 
-        std::vector<float> expected = data;
-        for(auto& e : expected)
-            e = std::max(e, 0.0f);
+        std::vector<float> expected(data.size());
+        std::transform(
+            data.begin(), data.end(), expected.begin(), [](float e) { return std::max(e, 0.0f); });
         EXPECT(result.get_shape().lens() == std::vector<std::size_t>{n, 12});
         EXPECT(result.to_vector<float>() == expected);
     }
@@ -178,9 +179,9 @@ TEST_CASE(dynamic_allocate_reshape_converted_buffer)
                 params[name] = target.allocate(s);
         auto result = target.copy_from(p.eval(params).front());
 
-        std::vector<float> expected = data;
-        for(auto& e : expected)
-            e = std::max(e, 0.0f);
+        std::vector<float> expected(data.size());
+        std::transform(
+            data.begin(), data.end(), expected.begin(), [](float e) { return std::max(e, 0.0f); });
         EXPECT(result.get_shape().lens() == std::vector<std::size_t>{n, 12});
         EXPECT(result.to_vector<float>() == expected);
     }

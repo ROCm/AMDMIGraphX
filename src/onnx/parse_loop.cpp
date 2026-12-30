@@ -44,7 +44,7 @@ struct parse_loop : op_parser<parse_loop>
 
     // The most iterations that are unrolled. Every iteration adds a copy of the body to the module,
     // so the size of the program grows with it. A loop that runs longer keeps the loop operator.
-    static constexpr std::size_t max_unrolled_iterations = 16;
+    static constexpr int64_t max_unrolled_iterations = 16;
 
     // The body of an unrolled loop, parsed into the parent module once per iteration. Returns
     // nullopt when the loop cannot be unrolled; the caller then removes what was added.
@@ -53,7 +53,7 @@ struct parse_loop : op_parser<parse_loop>
                 module* mod,
                 const std::vector<instruction_ref>& args,
                 const onnx::GraphProto& body,
-                std::size_t max_iterations)
+                int64_t max_iterations)
     {
         const std::size_t num_carried = args.size() - 2;
         if(static_cast<std::size_t>(body.input_size()) != num_carried + 2 or
@@ -65,14 +65,14 @@ struct parse_loop : op_parser<parse_loop>
         std::vector<instruction_ref> carried(args.begin() + 2, args.end());
         std::vector<std::vector<instruction_ref>> scans(num_scan);
         bool cond = args.at(1)->eval().at<bool>();
-        for(std::size_t i = 0; cond; ++i)
+        for(int64_t i = 0; cond; ++i)
         {
             if(i == max_iterations)
                 return std::nullopt;
             // The names of the previous iteration are not visible in this one
             parser.instructions = saved_names;
             parser.instructions[body.input(0).name()] =
-                mod->add_literal(literal{shape{shape::int64_type}, {static_cast<int64_t>(i)}});
+                mod->add_literal(literal{shape{shape::int64_type}, {i}});
             parser.instructions[body.input(1).name()] =
                 mod->add_literal(literal{shape{shape::bool_type}, {true}});
             for(std::size_t k = 0; k < num_carried; ++k)
@@ -124,9 +124,8 @@ struct parse_loop : op_parser<parse_loop>
         if(not args.at(1)->can_eval())
             return std::nullopt;
         // A loop that runs longer than the limit is cut short by it, as in the loop operator
-        const auto limit =
-            static_cast<std::size_t>(std::max<int64_t>(0, parser.limit_max_iterations));
-        const auto max_iterations = std::min(max_unrolled_iterations, limit);
+        const auto max_iterations =
+            std::min(max_unrolled_iterations, std::max<int64_t>(0, parser.limit_max_iterations));
 
         auto* mod = info.mod;
         std::unordered_set<instruction_ref> existing;

@@ -130,6 +130,12 @@ struct concat_compiler : compiler<concat_compiler>
         }
         else
         {
+            if(axis == concat_axis and not v.contains("post") and
+               output.type() == shape::half_type and
+               std::all_of(options.virtual_inputs.begin(),
+                           options.virtual_inputs.end(),
+                           [&](const auto& s) { return s.standard() and s.lens()[axis] > 1; }))
+                vec = vectorize::elements(axis, options.virtual_inputs, {8});
             algo                  = "simple";
             auto nelements_per_op = output.elements() / op_names.size();
             options.set_launch_params(v, compute_global_for(ctx, nelements_per_op / vec.size, 256));

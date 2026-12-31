@@ -137,6 +137,47 @@ void transform_convolutions(module& m, const layout_convolution& options)
     }
 }
 
+// A literal can force a concat back to standard layout even when all the activations
+// already have the convolution's layout. Move the copy to the literal so it folds at
+// compile time. A spatial pad between the concat and the convolution preserves layout.
+void fold_concat_layout(module& m, instruction_ref ins, const std::vector<int64_t>& perm)
+{
+    if(ins->outputs().size() != 1)
+        return;
+    auto user = ins->outputs().front();
+    if(not contains({"convolution", "quant_convolution"}, user->name()) or
+       user->inputs().front() != ins)
+        return;
+    auto input  = ins->inputs().front();
+    auto concat = input->name() == "pad" ? input->inputs().front() : input;
+    if(concat->name() != "concat" or concat->get_shape().dynamic() or
+       concat->outputs().size() != 1 or input->outputs().size() != 1)
+        return;
+
+    // A constant concat already folds as a whole. Moving the layout to a literal
+    // requires a type that the layout evaluator can visit.
+    if(not concat->get_shape().computable() or concat->can_eval())
+        return;
+    auto args = concat->inputs();
+    if(not all_of(args, [&](instruction_ref arg) {
+           if(find_permutation(arg->get_shape()) == perm)
+               return true;
+           return arg->name() == "@literal" and arg->outputs().size() == 1 and
+                  arg->get_shape().packed();
+       }))
+        return;
+    std::transform(args.begin(), args.end(), args.begin(), [&](instruction_ref arg) {
+        if(find_permutation(arg->get_shape()) == perm)
+            return arg;
+        return m.insert_instruction(ins, ins->get_operator(), arg);
+    });
+    auto result = m.insert_instruction(ins, concat->get_operator(), args);
+    if(input != concat)
+        result = m.insert_instruction(ins, input->get_operator(), result);
+    if(result->get_shape() == ins->get_shape())
+        m.replace_instruction(ins, result);
+}
+
 void remove_layout(module& m)
 {
     for(auto ins : iterator_for(m))
@@ -145,9 +186,10 @@ void remove_layout(module& m)
             continue;
         auto perm  = ins->get_operator().to_value()["permutation"].to_vector<std::int64_t>();
         auto iperm = find_permutation(ins->inputs().front()->get_shape());
-        if(perm != iperm)
-            continue;
-        m.replace_instruction(ins, ins->inputs().front());
+        if(perm == iperm)
+            m.replace_instruction(ins, ins->inputs().front());
+        else
+            fold_concat_layout(m, ins, perm);
     }
 }
 

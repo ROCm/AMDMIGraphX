@@ -29,6 +29,7 @@
 #include <migraphx/gpu/fuse_mlir.hpp>
 #include <migraphx/gpu/gemm_softmax_gemm.hpp>
 #include <migraphx/pass_manager.hpp>
+#include <migraphx/permutation.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/program.hpp>
 #include <migraphx/generate.hpp>
@@ -810,6 +811,107 @@ TEST_CASE(direct_conv_heuristic_direct_input_half)
                                     {f16, {1, 48, 128, 128}},
                                     {f16, {3, 48, 5, 5}},
                                     {{"padding", {4, 4}}, {"dilation", {2, 2}}}));
+}
+
+// The same fp32 convolution stays on the default path on gfx1151 but is
+// selected for Winograd on gfx12. Isolate it from the gfx12 direct kernel.
+template <bool ChannelsLast>
+static void winograd_fp32_by_device()
+{
+    const auto type = migraphx::shape::float_type;
+    const auto xs =
+        ChannelsLast ? nhwc(type, {1, 256, 16, 16}) : migraphx::shape{type, {1, 128, 28, 28}};
+    const auto c = xs.lens()[1];
+    const migraphx::shape ws{type, {c, c, 3, 3}};
+    migraphx::module m1;
+    auto x = m1.add_parameter("x", xs);
+    // Zero filters stay zero under the Winograd transform.
+    auto w    = m1.add_literal(migraphx::literal{ws, std::vector<float>(ws.elements())});
+    auto conv = migraphx::make_op("convolution", {{"padding", {1, 1}}});
+    m1.add_return({m1.add_instruction(conv, x, w)});
+
+    migraphx::module m2 = m1;
+    migraphx::gpu::context halo{migraphx::gpu::device_description{.arch = "gfx1151", .num_cu = 20}};
+    migraphx::run_passes(m1, {migraphx::gpu::prefuse_ops{.ctx = &halo}});
+    EXPECT(m1 == m2);
+
+    migraphx::gpu::context navi{gfx1201()};
+    migraphx::run_passes(m2,
+                         {migraphx::gpu::prefuse_ops{.ctx = &navi, .disable_direct_conv = true}});
+    migraphx::module expected;
+    auto input = expected.add_parameter("x", xs);
+    // Channels-last uses the v-innermost filter layout for this shape.
+    const auto us =
+        ChannelsLast ? migraphx::shape{type, {4, c, c, 4}} : migraphx::shape{type, {4, 4, c, c}};
+    auto u  = expected.add_literal(migraphx::literal{us, std::vector<float>(us.elements())});
+    auto op = migraphx::make_op("gpu::winograd_conv",
+                                {{"output_layout", migraphx::find_permutation(xs)}});
+    expected.add_return({expected.add_instruction(op, input, u)});
+    EXPECT(m2 == expected);
+}
+TEST_CASE_REGISTER(winograd_fp32_by_device<false>);
+TEST_CASE_REGISTER(winograd_fp32_by_device<true>);
+
+template <bool ChannelsLast>
+static void winograd_fp32_three_outputs_gfx1151()
+{
+    const auto type = migraphx::shape::float_type;
+    const auto xs =
+        ChannelsLast ? nhwc(type, {1, 20, 15, 15}) : migraphx::shape{type, {1, 20, 15, 15}};
+    const migraphx::shape ws{type, {3, 20, 3, 3}};
+    migraphx::module m1;
+    auto x    = m1.add_parameter("x", xs);
+    auto w    = m1.add_literal(migraphx::literal{ws, std::vector<float>(ws.elements())});
+    auto conv = migraphx::make_op("convolution", {{"padding", {1, 1}}});
+    m1.add_return({m1.add_instruction(conv, x, w)});
+    migraphx::gpu::context ctx{migraphx::gpu::device_description{.arch = "gfx1151", .num_cu = 20}};
+    migraphx::run_passes(m1, {migraphx::gpu::prefuse_ops{.ctx = &ctx}});
+
+    migraphx::module m2;
+    auto input = m2.add_parameter("x", xs);
+    const migraphx::shape us{type, {4, 4, 3, 20}};
+    auto u  = m2.add_literal(migraphx::literal{us, std::vector<float>(us.elements())});
+    auto op = migraphx::make_op("gpu::winograd_conv",
+                                {{"output_layout", migraphx::find_permutation(xs)}});
+    m2.add_return({m2.add_instruction(op, input, u)});
+    EXPECT(m1 == m2);
+}
+TEST_CASE_REGISTER(winograd_fp32_three_outputs_gfx1151<false>);
+TEST_CASE_REGISTER(winograd_fp32_three_outputs_gfx1151<true>);
+
+TEST_CASE(winograd_fp32_four_outputs_gfx1151)
+{
+    migraphx::gpu::context ctx{migraphx::gpu::device_description{.arch = "gfx1151", .num_cu = 20}};
+    migraphx::module m1;
+    auto x = m1.add_parameter("x", {migraphx::shape::float_type, {1, 20, 15, 15}});
+    auto w =
+        m1.add_literal(migraphx::generate_literal({migraphx::shape::float_type, {4, 20, 3, 3}}, 1));
+    auto conv = migraphx::make_op("convolution", {{"padding", {1, 1}}});
+    m1.add_return({m1.add_instruction(conv, x, w)});
+    migraphx::module m2 = m1;
+    migraphx::run_passes(m1, {migraphx::gpu::prefuse_ops{.ctx = &ctx}});
+    EXPECT(m1 == m2);
+}
+
+TEST_CASE(winograd_fp16_gfx1151)
+{
+    migraphx::gpu::context ctx{migraphx::gpu::device_description{.arch = "gfx1151", .num_cu = 20}};
+    const migraphx::shape xs{migraphx::shape::half_type, {1, 128, 28, 28}};
+    const migraphx::shape ws{migraphx::shape::half_type, {128, 128, 3, 3}};
+    migraphx::module m1;
+    auto x    = m1.add_parameter("x", xs);
+    auto w    = m1.add_literal(migraphx::literal{ws, std::vector<float>(ws.elements(), 1.0f)});
+    auto conv = migraphx::make_op("convolution", {{"padding", {1, 1}}});
+    m1.add_return({m1.add_instruction(conv, x, w)});
+    migraphx::run_passes(m1, {migraphx::gpu::prefuse_ops{.ctx = &ctx}});
+
+    migraphx::module m2;
+    auto input = m2.add_parameter("x", xs);
+    const migraphx::shape gs{migraphx::shape::half_type, {3, 3, 128, 128}};
+    auto g  = m2.add_literal(migraphx::literal{gs, std::vector<float>(gs.elements(), 1.0f)});
+    auto op = migraphx::make_op("gpu::winograd_conv", {{"full_transform", true}});
+    m2.add_return({m2.add_instruction(op, input, g)});
+    EXPECT(m1 == m2);
 }
 
 // A channels-first 3x3 convolution the kernel reads from global memory is picked ahead of

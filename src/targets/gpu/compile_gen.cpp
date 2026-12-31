@@ -81,9 +81,10 @@ vectorize vectorize::elements(std::size_t axis,
                               const std::vector<std::size_t>& sizes,
                               bool strided)
 {
-    // disable vectorization for fp8 types
+    // disable vectorization for fp8 types, including e8m0, since their classes cannot form vectors
     if(std::any_of(inputs.begin(), inputs.end(), [&](auto ishape) {
-           return contains(fp8_types{}.get(), ishape.type());
+           return contains(fp8_types{}.get(), ishape.type()) or
+                  ishape.type() == shape::fp8e8m0fnu_type;
        }))
         return {1, axis};
     if(std::all_of(
@@ -127,9 +128,10 @@ vectorize vectorize::elements(std::size_t axis,
 
 vectorize vectorize::elements(context& ctx, std::size_t axis, const std::vector<shape>& inputs)
 {
-    // disable vectorization for fp8 types
+    // disable vectorization for fp8 types, including e8m0, since their classes cannot form vectors
     if(std::any_of(inputs.begin(), inputs.end(), [&](auto ishape) {
-           return contains(fp8_types{}.get(), ishape.type());
+           return contains(fp8_types{}.get(), ishape.type()) or
+                  ishape.type() == shape::fp8e8m0fnu_type;
        }))
         return {1, axis};
     if(inputs.empty())

@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2023 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -51,6 +51,26 @@ TEST_CASE(contiguous_test)
 
     std::vector<float> gold = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
     EXPECT(migraphx::verify::verify_rms_range(results_vector, gold));
+}
+
+// A storage-only type cannot be visited, so its bytes are copied
+TEST_CASE(contiguous_fp4x2_test)
+{
+    migraphx::shape a_shape{migraphx::shape::fp4x2_type, {2, 3}, {1, 2}};
+    std::vector<uint8_t> data = {120, 121, 122, 123, 124, 125};
+
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto l   = mm->add_literal(migraphx::literal::from_raw_buffer(a_shape, data.data()));
+    mm->add_instruction(migraphx::make_op("contiguous"), l);
+    p.compile(migraphx::make_target("ref"));
+    auto result = p.eval({}).back();
+
+    EXPECT(result.get_shape() == migraphx::shape{migraphx::shape::fp4x2_type, {2, 3}});
+    auto output = result.get<uint8_t>();
+    std::vector<uint8_t> results_vector(output.begin(), output.end());
+    std::vector<uint8_t> gold = {120, 122, 124, 121, 123, 125};
+    EXPECT(results_vector == gold);
 }
 
 TEST_CASE(contiguous_param_test)

@@ -1,0 +1,30 @@
+name: CI gate
+description: >-
+  Decide how much CI a run needs. Pushes and ordinary pull requests run
+  everything. A pull request that only changes documentation runs the lint,
+  format and spelling checks but no build or test jobs. A Dependabot pull
+  request runs nothing until an owner, member or collaborator approves it;
+  ci-on-approval.yaml then re-runs the workflow. In that case the step fails
+  so the reason is shown on the PR.
+outputs:
+  mode:
+    description: "full, docs-only or blocked"
+    value: ${{ steps.gate.outputs.mode }}
+  lint:
+    description: "'true' when the lint, format and spelling jobs should run"
+    value: ${{ steps.gate.outputs.lint }}
+  build:
+    description: "'true' when the build and test jobs should run"
+    value: ${{ steps.gate.outputs.build }}
+runs:
+  using: composite
+  steps:
+    - id: gate
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EVENT_NAME: ${{ github.event_name }}
+        REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+      run: '"${GITHUB_ACTION_PATH}/gate.sh"'

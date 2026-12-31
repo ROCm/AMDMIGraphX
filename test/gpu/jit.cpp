@@ -548,7 +548,8 @@ TEST_CASE(compile_math)
         std::set<migraphx::shape::type_t> fp8_types = {migraphx::shape::fp8e4m3fnuz_type,
                                                        migraphx::shape::fp8e5m2fnuz_type,
                                                        migraphx::shape::fp8e4m3fn_type,
-                                                       migraphx::shape::fp8e5m2_type};
+                                                       migraphx::shape::fp8e5m2_type,
+                                                       migraphx::shape::fp8e8m0fnu_type};
         if(not contains(fp8_types, t))
         {
             migraphx::transform(vec_sizes, std::back_inserter(data_types), [&](auto i) {
@@ -611,7 +612,17 @@ TEST_CASE(assert_type_min_max)
             // Note 9223372036854775808 is a constant literal that is outside the range of long
             // long type For the same reason, 18446744073709551616 needs postfix ULL to be parsed
             // correctly
-            if(t == migraphx::shape::int64_type)
+            using type = typename decltype(as)::type;
+            if constexpr(std::is_same<type, migraphx::fp8::fp8e8m0fnu>{})
+            {
+                // to_string prints the lowest value, 2^-127, as 0, so compare the bits
+                const std::string from_bits = "${type}(${bits}, ${type}::from_bits())";
+                min                         = migraphx::interpolate_string(
+                    from_bits, {{"type", name}, {"bits", std::to_string(as.min().data)}});
+                max = migraphx::interpolate_string(
+                    from_bits, {{"type", name}, {"bits", std::to_string(as.max().data)}});
+            }
+            else if(t == migraphx::shape::int64_type)
             {
                 min = "(" + std::to_string(as.min() + 1) + "LL - 1)";
                 max = std::to_string(as.max());

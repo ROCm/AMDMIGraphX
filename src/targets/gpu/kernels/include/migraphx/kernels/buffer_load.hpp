@@ -46,32 +46,41 @@ __device__ inline __amdgpu_buffer_rsrc_t make_oob_buffer_rsrc(const T* p, uint32
 }
 
 // Raw buffer load of N contiguous T (N*sizeof(T) must be 2/4/8/16 bytes ->
-// b16/b32/b64/b128; gfx12 tolerates 4-byte alignment). OOB bytes read as 0.
+// b16/b32/b64/b128; gfx12 tolerates 4-byte alignment). OOB bytes read as 0. The range check
+// applies to the sum of the two offsets; a wave-uniform scalar_offset stays out of the
+// vector registers.
 template <class T, index_int N>
-__device__ inline vec<T, N> buffer_load_vec(__amdgpu_buffer_rsrc_t rsrc, int byte_offset)
+__device__ inline vec<T, N>
+buffer_load_vec(__amdgpu_buffer_rsrc_t rsrc, int byte_offset, int scalar_offset = 0)
 {
     constexpr index_int bytes = N * sizeof(T);
     static_assert(bytes == 2 or bytes == 4 or bytes == 8 or bytes == 16,
                   "buffer_load_vec width must be 2, 4, 8, or 16 bytes");
     if constexpr(bytes == 16)
-        return bit_cast<vec<T, N>>(__builtin_amdgcn_raw_buffer_load_b128(rsrc, byte_offset, 0, 0));
+        return bit_cast<vec<T, N>>(
+            __builtin_amdgcn_raw_buffer_load_b128(rsrc, byte_offset, scalar_offset, 0));
     else if constexpr(bytes == 8)
-        return bit_cast<vec<T, N>>(__builtin_amdgcn_raw_buffer_load_b64(rsrc, byte_offset, 0, 0));
+        return bit_cast<vec<T, N>>(
+            __builtin_amdgcn_raw_buffer_load_b64(rsrc, byte_offset, scalar_offset, 0));
     else if constexpr(bytes == 4)
-        return bit_cast<vec<T, N>>(__builtin_amdgcn_raw_buffer_load_b32(rsrc, byte_offset, 0, 0));
+        return bit_cast<vec<T, N>>(
+            __builtin_amdgcn_raw_buffer_load_b32(rsrc, byte_offset, scalar_offset, 0));
     else
-        return bit_cast<vec<T, N>>(__builtin_amdgcn_raw_buffer_load_b16(rsrc, byte_offset, 0, 0));
+        return bit_cast<vec<T, N>>(
+            __builtin_amdgcn_raw_buffer_load_b16(rsrc, byte_offset, scalar_offset, 0));
 }
 
 // Raw buffer load of a single T (2- or 4-byte element). OOB reads as 0.
 template <class T>
-__device__ inline T buffer_load(__amdgpu_buffer_rsrc_t rsrc, int byte_offset)
+__device__ inline T buffer_load(__amdgpu_buffer_rsrc_t rsrc, int byte_offset, int scalar_offset = 0)
 {
     static_assert(sizeof(T) == 2 or sizeof(T) == 4, "buffer_load element must be 2 or 4 bytes");
     if constexpr(sizeof(T) == 2)
-        return bit_cast<T>(__builtin_amdgcn_raw_buffer_load_b16(rsrc, byte_offset, 0, 0));
+        return bit_cast<T>(
+            __builtin_amdgcn_raw_buffer_load_b16(rsrc, byte_offset, scalar_offset, 0));
     else
-        return bit_cast<T>(__builtin_amdgcn_raw_buffer_load_b32(rsrc, byte_offset, 0, 0));
+        return bit_cast<T>(
+            __builtin_amdgcn_raw_buffer_load_b32(rsrc, byte_offset, scalar_offset, 0));
 }
 
 } // namespace migraphx

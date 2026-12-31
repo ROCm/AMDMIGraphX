@@ -30,8 +30,11 @@
 #include <migraphx/check_shapes.hpp>
 #include <migraphx/functional.hpp>
 #include <migraphx/dyn_output.hpp>
+#include <migraphx/stringutils.hpp>
 #include <migraphx/value.hpp>
+#include <algorithm>
 #include <cassert>
+#include <functional>
 #include <utility>
 
 namespace migraphx {
@@ -99,6 +102,40 @@ struct hip_allocate
     {
         return allocate_gpu(output_shape);
     }
+};
+
+// A view of a buffer that holds the maximum size of a dynamic shape, with the dims that are only
+// known at run time. The dims are read on the host. It needs no context, like the other views,
+// so that adjust_allocation does not give it a buffer of the shape of the view.
+struct hip_view_dims
+{
+    shape s;
+
+    template <class Self, class F>
+    static auto reflect(Self& self, F f)
+    {
+        return pack(f(self.s, "shape"));
+    }
+
+    std::string name() const { return "hip::view_dims"; }
+
+    shape compute_shape(const std::vector<shape>& inputs) const
+    {
+        check_shapes{inputs, *this}.has(2);
+        return s;
+    }
+    argument compute(const shape&, const std::vector<argument>& args) const
+    {
+        std::vector<std::size_t> dims;
+        args.at(1).visit([&](auto d) { dims.assign(d.begin(), d.end()); });
+        const auto max_lens = s.max_lens();
+        if(dims.size() != max_lens.size() or
+           not std::equal(dims.begin(), dims.end(), max_lens.begin(), std::less_equal<>{}))
+            MIGRAPHX_THROW("hip::view_dims: dims {" + to_string_range(dims) +
+                           "} do not fit in the buffer of " + to_string(s));
+        return args.front().reshape(shape{s.type(), dims});
+    }
+    std::vector<std::size_t> output_alias(const std::vector<shape>&) const { return {0}; }
 };
 
 struct hip_fill
@@ -273,7 +310,19 @@ struct hip_copy
         {
             result = result.reshape(args[0].get_shape());
         }
-        gpu_copy(ctx, args[0], result);
+        argument input = args[0].share();
+        // A standard input with the output's element count but other lens is viewed with the
+        // output's lens: its elements are in memory order, so this copies in logical order
+        const auto& in_shape  = input.get_shape();
+        const auto& out_shape = result.get_shape();
+        if(in_shape.lens() != out_shape.lens())
+        {
+            if(not in_shape.standard() or in_shape.elements() != out_shape.elements())
+                MIGRAPHX_THROW("hip::copy: cannot copy " + to_string(in_shape) + " into " +
+                               to_string(out_shape));
+            input = input.reshape(shape{in_shape.type(), out_shape.lens()});
+        }
+        gpu_copy(ctx, input, result);
         return args[1];
     }
     std::vector<std::size_t> output_alias(const std::vector<shape>&) const { return {1}; }

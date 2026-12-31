@@ -25,6 +25,7 @@
 #include <migraphx/sym.hpp>
 #include <migraphx/serialize.hpp>
 #include <cstdint>
+#include <limits>
 #include <sstream>
 #include <utility>
 #include "test.hpp"
@@ -531,6 +532,19 @@ TEST_CASE(hash_consistency)
     check(h + 0, h);
     check(h * 1, h);
     check(lit(5), lit(5));
+}
+
+TEST_CASE(hash_literal_outside_int64)
+{
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT(lit(inf).hash() == lit(inf).hash());
+    EXPECT(lit(-inf).hash() == lit(-inf).hash());
+    EXPECT(lit(1e30).hash() == lit(1e30).hash());
+    EXPECT(lit(nan).hash() == lit(nan).hash());
+    EXPECT(lit(5.0).hash() == lit(5).hash());
+    const int64_t lowest = std::numeric_limits<int64_t>::min();
+    EXPECT(lit(static_cast<double>(lowest)).hash() == lit(lowest).hash());
 }
 
 // ===================================================================

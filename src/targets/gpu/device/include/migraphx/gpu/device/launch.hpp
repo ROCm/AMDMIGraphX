@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2023 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -77,7 +77,9 @@ inline auto launch(hipStream_t stream, index_int global, index_int local)
 {
     return [=](auto f) {
         assert(local > 0);
-        assert(global > 0);
+        // An empty tensor has nothing to run, and a launch of no threads is an error
+        if(global == 0)
+            return;
         using f_type = decltype(f);
         dim3 nblocks(global / local);
         dim3 nthreads(local);

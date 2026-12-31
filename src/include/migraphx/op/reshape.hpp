@@ -68,6 +68,8 @@ struct reshape
 
     std::string name() const { return "reshape"; }
 
+    value attributes() const { return {{"moves_data", true}}; }
+
     // Assumes that the shape from the `dims` attribute will be valid at run-time.
     // Makes no checks for the validity of the `dims` attribute for the given input shape.
     shape dyn_1arg_compute_shape(shape s0) const

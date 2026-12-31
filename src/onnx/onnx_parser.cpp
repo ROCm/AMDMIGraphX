@@ -486,7 +486,8 @@ static std::unordered_map<std::string, instruction_ref>
 parse_inputs(onnx_parser& parser,
              module* mod,
              const onnx::GraphProto& graph,
-             std::unordered_map<std::string, instruction_ref> mod_insts)
+             std::unordered_map<std::string, instruction_ref> mod_insts,
+             bool inlining)
 {
     const auto resolved_dim_params =
         parser.use_symbolic_shapes ? resolve_repeated_dim_params(parser, graph, mod_insts)
@@ -505,6 +506,12 @@ parse_inputs(onnx_parser& parser,
         }
         else
         {
+            // An inlined graph reads the inputs that its caller has already bound
+            if(inlining and contains(parser.instructions, name))
+            {
+                mod_insts[name] = parser.instructions.at(name);
+                continue;
+            }
             if(contains(parser.instructions, name))
             {
                 MIGRAPHX_THROW("module \"" + mod->name() + "\" has parameter name \"" + name +
@@ -810,7 +817,7 @@ onnx_parser::parse_graph(module* mod, const onnx::GraphProto& graph, bool inlini
     std::unordered_map<std::string, instruction_ref> mod_insts =
         parse_initializer(*this, mod, graph);
 
-    mod_insts = parse_inputs(*this, mod, graph, mod_insts);
+    mod_insts = parse_inputs(*this, mod, graph, mod_insts, inlining);
 
     std::copy(mod_insts.begin(), mod_insts.end(), std::inserter(instructions, instructions.end()));
 
@@ -1105,19 +1112,16 @@ literal onnx_parser::parse_tensor(const onnx::TensorProto& t) const
 
     case onnx::TensorProto::FLOAT: return create_literal(shape::float_type, dims, t.float_data());
 
-    case onnx::TensorProto::FLOAT8E4M3FNUZ: {
-        std::vector<int32_t> data_int32(t.int32_data().begin(), t.int32_data().end());
-        std::vector<migraphx::fp8::fp8e4m3fnuz> data_fp8;
-        std::transform(data_int32.begin(),
-                       data_int32.end(),
-                       std::back_inserter(data_fp8),
-                       [](float raw_val) { return migraphx::fp8::fp8e4m3fnuz{raw_val}; });
-        return create_literal(shape::fp8e4m3fnuz_type, dims, data_fp8);
+    // ONNX stores each fp8 element of int32_data as its 8-bit pattern, not as a value
+    case onnx::TensorProto::FLOAT8E4M3FNUZ:
+    case onnx::TensorProto::FLOAT8E4M3FN:
+    case onnx::TensorProto::FLOAT8E5M2:
+    case onnx::TensorProto::FLOAT8E8M0: {
+        std::vector<char> bits(t.int32_data().begin(), t.int32_data().end());
+        return create_literal(type, dims, bits.data(), bits.size());
     }
 
     case onnx::TensorProto::FLOAT8E5M2FNUZ:
-    case onnx::TensorProto::FLOAT8E5M2:
-    case onnx::TensorProto::FLOAT8E4M3FN:
     case onnx::TensorProto::UNDEFINED:
     case onnx::TensorProto::STRING:
     case onnx::TensorProto::COMPLEX64:
@@ -1257,15 +1261,16 @@ shape::type_t get_type(int dtype)
     case 11: return shape::double_type;
     case 12: return shape::uint32_type;
     case 13: return shape::uint64_type;
+    case 17: return shape::fp8e4m3fn_type;
     case 18: return shape::fp8e4m3fnuz_type;
+    case 19: return shape::fp8e5m2_type;
     case 21: return shape::uint8_type;
     case 22: return shape::int8_type;
     case 23: return shape::fp4x2_type;
+    case 24: return shape::fp8e8m0fnu_type;
     case 14:
     case 15:
     case 16: return shape::bf16_type;
-    case 17:
-    case 19:
     case 20:
     default: {
         MIGRAPHX_THROW("Prototensor data type " + std::to_string(dtype) + " not supported");

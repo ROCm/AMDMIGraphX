@@ -25,11 +25,15 @@
 #include "auto_print.hpp"
 #include "verify_program.hpp"
 #include "test.hpp"
+#include <migraphx/dead_code_elimination.hpp>
 #include <migraphx/env.hpp>
+#include <migraphx/fp_to_double.hpp>
 #include <migraphx/register_target.hpp>
 #include <migraphx/ranges.hpp>
 #include <migraphx/generate.hpp>
 #include <migraphx/load_save.hpp>
+#include <migraphx/pass_manager.hpp>
+#include <migraphx/simplify_qdq.hpp>
 #include <migraphx/tmp_dir.hpp>
 #include <migraphx/verify_args.hpp>
 
@@ -185,6 +189,17 @@ static migraphx::parameter_map copy_params(const migraphx::parameter_map& m)
     return result;
 }
 
+// Compute the half and float instructions in double, with the passes that program verify runs
+// on its ref program. The outputs are converted back to their own types.
+static migraphx::program compute_in_double(migraphx::program p)
+{
+    migraphx::run_passes(p,
+                         {migraphx::fp_to_double{},
+                          migraphx::simplify_qdq{.remove_qdq_only = true},
+                          migraphx::dead_code_elimination{}});
+    return p;
+}
+
 void run_verify::verify(const program_info& pi) const
 {
     const std::string name    = pi.name;
@@ -234,8 +249,10 @@ void run_verify::verify(const program_info& pi) const
         const migraphx::compile_options& c_opts = pi.compile_options;
         // Each init-capture below deep-copies m on this thread, before the task that
         // owns the copy starts, so no two tasks ever read or write the same buffer.
-        auto ref_f = detach_async(
-            [this, p, inputs = copy_params(m), c_opts] { return run_ref(p, inputs, c_opts); });
+        auto ref_p = pi.ref_with_double ? compute_in_double(p) : p;
+        auto ref_f = detach_async([this, ref_p, inputs = copy_params(m), c_opts] {
+            return run_ref(ref_p, inputs, c_opts);
+        });
         for(const auto& tname : target_names)
         {
             target_info ti = get_target_info(tname);

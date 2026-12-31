@@ -1183,6 +1183,89 @@ def cast_test():
     return ([node], [x], [y])
 
 
+@onnx_test(opset_version=25)
+def cast_e8m0_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT8E8M0, [8])
+
+    node = onnx.helper.make_node('Cast',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 to=TensorProto.FLOAT8E8M0)
+
+    return ([node], [x], [y])
+
+
+@onnx_test(opset_version=25)
+def cast_e8m0_down_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT8E8M0, [8])
+
+    node = onnx.helper.make_node('Cast',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 to=TensorProto.FLOAT8E8M0,
+                                 round_mode='down')
+
+    return ([node], [x], [y])
+
+
+@onnx_test(opset_version=25)
+def cast_e8m0_nearest_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT8E8M0, [8])
+
+    node = onnx.helper.make_node('Cast',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 to=TensorProto.FLOAT8E8M0,
+                                 round_mode='nearest')
+
+    return ([node], [x], [y])
+
+
+@onnx_test(opset_version=25)
+def cast_e8m0_no_saturate_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT8E8M0, [8])
+
+    node = onnx.helper.make_node('Cast',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 to=TensorProto.FLOAT8E8M0,
+                                 saturate=0)
+
+    return ([node], [x], [y])
+
+
+@onnx_test(opset_version=25)
+def cast_e8m0_nearest_no_saturate_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT8E8M0, [8])
+
+    node = onnx.helper.make_node('Cast',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 to=TensorProto.FLOAT8E8M0,
+                                 round_mode='nearest',
+                                 saturate=0)
+
+    return ([node], [x], [y])
+
+
+@onnx_test(opset_version=25)
+def cast_from_e8m0_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT8E8M0, [8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [8])
+
+    node = onnx.helper.make_node('Cast',
+                                 inputs=['x'],
+                                 outputs=['y'],
+                                 to=TensorProto.FLOAT)
+
+    return ([node], [x], [y])
+
+
 @onnx_test()
 def castlike_test():
     input = helper.make_tensor_value_info('0', TensorProto.FLOAT16, [10])
@@ -1192,6 +1275,22 @@ def castlike_test():
     node = onnx.helper.make_node('CastLike',
                                  inputs=['0', '1'],
                                  outputs=['out'])
+
+    return ([node], [input, target_type], [output])
+
+
+@onnx_test(opset_version=25)
+def castlike_e8m0_nearest_test():
+    input = helper.make_tensor_value_info('0', TensorProto.FLOAT, [8])
+    target_type = helper.make_tensor_value_info('1', TensorProto.FLOAT8E8M0,
+                                                [8])
+    output = helper.make_tensor_value_info('out', TensorProto.FLOAT8E8M0, [8])
+
+    node = onnx.helper.make_node('CastLike',
+                                 inputs=['0', '1'],
+                                 outputs=['out'],
+                                 round_mode='nearest',
+                                 saturate=1)
 
     return ([node], [input, target_type], [output])
 
@@ -1685,6 +1784,58 @@ def constant_test():
             dims=x.shape,
             vals=x.flatten().astype(float),
         ),
+    )
+
+    return ([node], [], [y])
+
+
+# int32_data holds fp8 bit patterns; make_tensor would encode values instead
+@onnx_test()
+def constant_fp8e4m3fn_int32_data_test():
+    y = helper.make_tensor_value_info('0', TensorProto.FLOAT8E4M3FN, [3])
+
+    node = onnx.helper.make_node(
+        'Constant',
+        inputs=[],
+        outputs=['0'],
+        value=TensorProto(name='const_tensor',
+                          data_type=TensorProto.FLOAT8E4M3FN,
+                          dims=[3],
+                          int32_data=[0x38, 0xB8, 0x01]),
+    )
+
+    return ([node], [], [y])
+
+
+@onnx_test()
+def constant_fp8e5m2_int32_data_test():
+    y = helper.make_tensor_value_info('0', TensorProto.FLOAT8E5M2, [3])
+
+    node = onnx.helper.make_node(
+        'Constant',
+        inputs=[],
+        outputs=['0'],
+        value=TensorProto(name='const_tensor',
+                          data_type=TensorProto.FLOAT8E5M2,
+                          dims=[3],
+                          int32_data=[0x38, 0xB8, 0x01]),
+    )
+
+    return ([node], [], [y])
+
+
+@onnx_test()
+def constant_fp8e4m3fnuz_int32_data_test():
+    y = helper.make_tensor_value_info('0', TensorProto.FLOAT8E4M3FNUZ, [3])
+
+    node = onnx.helper.make_node(
+        'Constant',
+        inputs=[],
+        outputs=['0'],
+        value=TensorProto(name='const_tensor',
+                          data_type=TensorProto.FLOAT8E4M3FNUZ,
+                          dims=[3],
+                          int32_data=[0x38, 0xB8, 0x01]),
     )
 
     return ([node], [], [y])
@@ -2734,6 +2885,72 @@ def conv_transpose_output_padding_test():
 
 
 @onnx_test()
+def conv_transpose_output_padding_pads_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [1, 1, 3, 3])
+    w = helper.make_tensor_value_info('w', TensorProto.FLOAT, [1, 2, 3, 3])
+    b = helper.make_tensor_value_info('b', TensorProto.FLOAT, [2])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [1, 2, 6, 6])
+
+    node = onnx.helper.make_node('ConvTranspose',
+                                 inputs=['x', 'w', 'b'],
+                                 outputs=['y'],
+                                 strides=[2, 2],
+                                 pads=[1, 1, 1, 1],
+                                 output_padding=[1, 1])
+
+    return ([node], [x, w, b], [y])
+
+
+@onnx_test()
+def conv_transpose_output_padding_pads_mixed_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [1, 1, 3, 3])
+    w = helper.make_tensor_value_info('w', TensorProto.FLOAT, [1, 2, 3, 3])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [1, 2, 6, 8])
+
+    node = onnx.helper.make_node('ConvTranspose',
+                                 inputs=['x', 'w'],
+                                 outputs=['y'],
+                                 strides=[2, 2],
+                                 pads=[1, 0, 1, 0],
+                                 output_padding=[1, 1])
+
+    return ([node], [x, w], [y])
+
+
+@onnx_test()
+def conv_transpose_output_padding_large_pads_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [1, 1, 1])
+    w = helper.make_tensor_value_info('w', TensorProto.FLOAT, [1, 1, 1])
+    b = helper.make_tensor_value_info('b', TensorProto.FLOAT, [1])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [1, 1, 2])
+
+    node = onnx.helper.make_node('ConvTranspose',
+                                 inputs=['x', 'w', 'b'],
+                                 outputs=['y'],
+                                 strides=[6],
+                                 pads=[2, 2],
+                                 output_padding=[5])
+
+    return ([node], [x, w, b], [y])
+
+
+@onnx_test()
+def conv_transpose_dyn_output_padding_pads_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [None, 1, 3, 3])
+    w = helper.make_tensor_value_info('w', TensorProto.FLOAT, [1, 2, 3, 3])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [None, 2, 6, 6])
+
+    node = onnx.helper.make_node('ConvTranspose',
+                                 inputs=['x', 'w'],
+                                 outputs=['y'],
+                                 strides=[2, 2],
+                                 pads=[1, 1, 1, 1],
+                                 output_padding=[1, 1])
+
+    return ([node], [x, w], [y])
+
+
+@onnx_test()
 def conv_transpose_output_padding_3d_test():
     x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [1, 1, 3, 3, 3])
     w = helper.make_tensor_value_info('w', TensorProto.FLOAT, [1, 2, 3, 3, 3])
@@ -3161,6 +3378,156 @@ def dequantizelinear_3d_blocked_with_zp_runt_block_test():
                                  block_size=3)
 
     return ([node], [x, scale, zp], [y])
+
+
+@onnx_test(opset_version=21)
+def quantizelinear_x_and_scale_type_mismatch_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT16, [2, 4])
+    scale = helper.make_tensor_value_info('scale', TensorProto.FLOAT, [1])
+    y = helper.make_tensor_value_info('y', TensorProto.INT8, [2, 4])
+
+    node = onnx.helper.make_node('QuantizeLinear',
+                                 inputs=['x', 'scale'],
+                                 outputs=['y'],
+                                 output_dtype=TensorProto.INT8)
+
+    return ([node], [x, scale], [y])
+
+
+@onnx_test(opset_version=23)
+def quantizelinear_mixed_types_fp4_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT16, [2, 8])
+    scale = helper.make_tensor_value_info('scale', TensorProto.FLOAT, [2, 2])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 8])
+
+    q = onnx.helper.make_node('QuantizeLinear',
+                              inputs=['x', 'scale'],
+                              outputs=['q'],
+                              axis=1,
+                              block_size=4,
+                              output_dtype=TensorProto.FLOAT4E2M1)
+    dq = onnx.helper.make_node('DequantizeLinear',
+                               inputs=['q', 'scale'],
+                               outputs=['y'],
+                               axis=1,
+                               block_size=4)
+
+    return ([q, dq], [x, scale], [y])
+
+
+@onnx_test(opset_version=25)
+def quantizelinear_mixed_types_e8m0_fp4_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT16, [2, 8])
+    scale = helper.make_tensor_value_info('scale', TensorProto.FLOAT8E8M0,
+                                          [2, 2])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 8])
+
+    q = onnx.helper.make_node('QuantizeLinear',
+                              inputs=['x', 'scale'],
+                              outputs=['q'],
+                              axis=1,
+                              block_size=4,
+                              output_dtype=TensorProto.FLOAT4E2M1)
+    dq = onnx.helper.make_node('DequantizeLinear',
+                               inputs=['q', 'scale'],
+                               outputs=['y'],
+                               axis=1,
+                               block_size=4,
+                               output_dtype=TensorProto.FLOAT)
+
+    return ([q, dq], [x, scale], [y])
+
+
+@onnx_test(opset_version=25)
+def quantizelinear_e8m0_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [2, 8])
+    scale = helper.make_tensor_value_info('scale', TensorProto.FLOAT8E8M0,
+                                          [2, 2])
+    y = helper.make_tensor_value_info('y', TensorProto.INT8, [2, 8])
+
+    node = onnx.helper.make_node('QuantizeLinear',
+                                 inputs=['x', 'scale'],
+                                 outputs=['y'],
+                                 axis=1,
+                                 block_size=4,
+                                 output_dtype=TensorProto.INT8)
+
+    return ([node], [x, scale], [y])
+
+
+@onnx_test(opset_version=25)
+def dequantizelinear_e8m0_test():
+    x = helper.make_tensor_value_info('x', TensorProto.INT8, [2, 8])
+    scale = helper.make_tensor_value_info('scale', TensorProto.FLOAT8E8M0,
+                                          [2, 2])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 8])
+
+    node = onnx.helper.make_node('DequantizeLinear',
+                                 inputs=['x', 'scale'],
+                                 outputs=['y'],
+                                 axis=1,
+                                 block_size=4,
+                                 output_dtype=TensorProto.FLOAT)
+
+    return ([node], [x, scale], [y])
+
+
+@onnx_test(opset_version=25)
+def dequantizelinear_e8m0_fp16_test():
+    x = helper.make_tensor_value_info('x', TensorProto.INT8, [2, 8])
+    scale = helper.make_tensor_value_info('scale', TensorProto.FLOAT8E8M0,
+                                          [2, 2])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT16, [2, 8])
+
+    node = onnx.helper.make_node('DequantizeLinear',
+                                 inputs=['x', 'scale'],
+                                 outputs=['y'],
+                                 axis=1,
+                                 block_size=4,
+                                 output_dtype=TensorProto.FLOAT16)
+
+    return ([node], [x, scale], [y])
+
+
+@onnx_test(opset_version=25)
+def dequantizelinear_e8m0_raw_test():
+    x = helper.make_tensor_value_info('x', TensorProto.INT8, [2, 8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 8])
+    # E8M0 bytes: 0.5, 1, 2, 2^-127
+    scale = helper.make_tensor('scale',
+                               TensorProto.FLOAT8E8M0, [2, 2],
+                               bytes([126, 127, 128, 0]),
+                               raw=True)
+
+    node = onnx.helper.make_node('DequantizeLinear',
+                                 inputs=['x', 'scale'],
+                                 outputs=['y'],
+                                 axis=1,
+                                 block_size=4,
+                                 output_dtype=TensorProto.FLOAT)
+
+    return ([node], [x], [y], [scale])
+
+
+@onnx_test(opset_version=25)
+def dequantizelinear_e8m0_int32_data_test():
+    x = helper.make_tensor_value_info('x', TensorProto.INT8, [2, 8])
+    y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 8])
+    # Without raw data ONNX stores each E8M0 byte in int32_data
+    scale = TensorProto()
+    scale.name = 'scale'
+    scale.data_type = TensorProto.FLOAT8E8M0
+    scale.dims.extend([2, 2])
+    scale.int32_data.extend([126, 127, 128, 0])
+
+    node = onnx.helper.make_node('DequantizeLinear',
+                                 inputs=['x', 'scale'],
+                                 outputs=['y'],
+                                 axis=1,
+                                 block_size=4,
+                                 output_dtype=TensorProto.FLOAT)
+
+    return ([node], [x], [y], [scale])
 
 
 @onnx_test()
@@ -9702,6 +10069,117 @@ def loop_test_implicit_tripcnt():
     return ([node], [cond, a, b], [b_loop, uout], [iter])
 
 
+def make_loop_unroll_model(stop_nodes,
+                           stop_inits,
+                           max_trip_count=2**63 - 1,
+                           keep_going_cond=True,
+                           scan_rows=None):
+    # The body adds the iteration number and one to the carried value and scans out its double.
+    # stop_nodes compute keep_going from the iteration number (iteration_num) and the new carried
+    # value (acc_out), stop_inits are the outer scope values that they read.
+    body = helper.make_graph([
+        helper.make_node('Cast', ['iteration_num'], ['iteration_f'],
+                         to=TensorProto.FLOAT),
+        helper.make_node('Add', ['acc_in', 'iteration_f'], ['acc_sum']),
+        helper.make_node('Add', ['acc_sum', 'one'], ['acc_out']),
+        helper.make_node('Mul', ['acc_out', 'two'], ['doubled']),
+    ] + stop_nodes, 'body', [
+        helper.make_tensor_value_info('iteration_num', TensorProto.INT64, []),
+        helper.make_tensor_value_info('keep_going_inp', TensorProto.BOOL, []),
+        helper.make_tensor_value_info('acc_in', TensorProto.FLOAT, [1]),
+    ], [
+        helper.make_tensor_value_info('keep_going', TensorProto.BOOL, []),
+        helper.make_tensor_value_info('acc_out', TensorProto.FLOAT, [1]),
+        helper.make_tensor_value_info('doubled', TensorProto.FLOAT, [1]),
+    ])
+
+    node = helper.make_node('Loop',
+                            ['max_trip_count', 'keep_going_cond', 'acc_init'],
+                            ['acc_final', 'scan_out'],
+                            body=body)
+
+    acc_init = helper.make_tensor_value_info('acc_init', TensorProto.FLOAT,
+                                             [1])
+    acc_final = helper.make_tensor_value_info('acc_final', TensorProto.FLOAT,
+                                              [1])
+    scan_out = helper.make_tensor_value_info('scan_out', TensorProto.FLOAT,
+                                             [scan_rows, 1])
+    inits = [
+        helper.make_tensor('max_trip_count', TensorProto.INT64, [],
+                           [max_trip_count]),
+        helper.make_tensor('keep_going_cond', TensorProto.BOOL, [],
+                           [keep_going_cond]),
+        helper.make_tensor('one', TensorProto.FLOAT, [1], [1.0]),
+        helper.make_tensor('two', TensorProto.FLOAT, [1], [2.0]),
+    ] + stop_inits
+
+    return ([node], [acc_init], [acc_final, scan_out], inits)
+
+
+def loop_unroll_iterations_node(last_iteration):
+    # The loop stops after the iteration with the number last_iteration
+    return ([
+        helper.make_node('Less', ['iteration_num', 'last_iteration'],
+                         ['keep_going'])
+    ], [
+        helper.make_tensor('last_iteration', TensorProto.INT64, [],
+                           [last_iteration])
+    ])
+
+
+@onnx_test(opset_version=13)
+def loop_unroll_test():
+    # A while loop without a trip count that runs 3 times, with a scan output
+    stop, inits = loop_unroll_iterations_node(2)
+    return make_loop_unroll_model(stop, inits, scan_rows=3)
+
+
+@onnx_test(opset_version=13)
+def loop_unroll_single_iteration_test():
+    stop, inits = loop_unroll_iterations_node(0)
+    return make_loop_unroll_model(stop, inits, scan_rows=1)
+
+
+@onnx_test(opset_version=13)
+def loop_unroll_over_limit_test():
+    # Runs for more iterations than are unrolled
+    stop, inits = loop_unroll_iterations_node(100)
+    return make_loop_unroll_model(stop, inits, scan_rows=101)
+
+
+@onnx_test(opset_version=13)
+def loop_unroll_dynamic_cond_test():
+    # The condition depends on the carried value, so the number of iterations is not known when
+    # parsing
+    stop = [
+        helper.make_node('Less', ['acc_out', 'limit'], ['keep_going_vec']),
+        helper.make_node('Squeeze', ['keep_going_vec', 'squeeze_axes'],
+                         ['keep_going']),
+    ]
+    inits = [
+        helper.make_tensor('limit', TensorProto.FLOAT, [1], [10.0]),
+        helper.make_tensor('squeeze_axes', TensorProto.INT64, [1], [0]),
+    ]
+    return make_loop_unroll_model(stop, inits, scan_rows=65535)
+
+
+@onnx_test(opset_version=13)
+def loop_unroll_no_iteration_test():
+    # The condition is false before the first iteration, so there is nothing to scan out
+    stop, inits = loop_unroll_iterations_node(2)
+    return make_loop_unroll_model(stop,
+                                  inits,
+                                  keep_going_cond=False,
+                                  scan_rows=65535)
+
+
+@onnx_test(opset_version=13)
+def loop_unroll_trip_count_test():
+    # The loop of loop_unroll_test with its 3 iterations given as the trip count
+    stop = [helper.make_node('Identity', ['keep_going_inp'], ['keep_going'])]
+    return make_loop_unroll_model(stop, [], max_trip_count=3, scan_rows=3)
+
+
 @onnx_test()
 def lpnormalization_axis_error_test():
     x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [2, 3])
@@ -15431,6 +15909,194 @@ def randomuniformlike_type_error_test():
     return ([node], [input], [output])
 
 
+def range_bounded_limit_graph(limit_nodes,
+                              start_type=TensorProto.INT64,
+                              start_value=0,
+                              inputs=None,
+                              inits=None,
+                              delta_value=1,
+                              limit_name='limit'):
+    # count is the number of elements of x above 0.5, at most 8; limit_nodes compute the limit,
+    # which is the input of Range named limit_name
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
+    out = helper.make_tensor_value_info('y', start_type, ['M'])
+
+    half = helper.make_tensor('half', TensorProto.FLOAT, [], [0.5])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
+    start = helper.make_tensor('start', start_type, [], [start_value])
+    delta = helper.make_tensor('delta', start_type, [], [delta_value])
+
+    nodes = [
+        helper.make_node('Greater', ['x', 'half'], ['above']),
+        helper.make_node('Cast', ['above'], ['above_int'],
+                         to=TensorProto.INT64),
+        helper.make_node('ReduceSum', ['above_int', 'axes'], ['count'],
+                         keepdims=0),
+    ] + limit_nodes + [
+        helper.make_node('Range', ['start', limit_name, 'delta'], ['y'])
+    ]
+
+    return (nodes, [x] + (inputs or []), [out],
+            [half, axes, start, delta] + (inits or []))
+
+
+@onnx_test()
+def range_bounded_limit_test():
+    # The limit is the count, only known at run time but at most 8
+    return range_bounded_limit_graph([], limit_name='count')
+
+
+@onnx_test()
+def range_bounded_limit_start_above_test():
+    # The start is above every value the limit can take, so the range is empty
+    return range_bounded_limit_graph(
+        [helper.make_node('Identity', ['count'], ['limit'])], start_value=10)
+
+
+@onnx_test()
+def range_bounded_limit_start_far_above_test():
+    # The limit minus a start of 1e30 is below the smallest int64, so the range is empty
+    return range_bounded_limit_graph(
+        [helper.make_node('Cast', ['count'], ['limit'], to=TensorProto.FLOAT)],
+        start_type=TensorProto.FLOAT,
+        start_value=1e30)
+
+
+@onnx_test()
+def range_bounded_limit_negative_start_test():
+    # A start of -3 gives 3 more elements than the limit's bound
+    return range_bounded_limit_graph(
+        [helper.make_node('Identity', ['count'], ['limit'])], start_value=-3)
+
+
+@onnx_test()
+def range_bounded_limit_delta_test():
+    # A delta other than 1
+    return range_bounded_limit_graph(
+        [helper.make_node('Identity', ['count'], ['limit'])], delta_value=2)
+
+
+@onnx_test()
+def range_bounded_limit_unbounded_test():
+    # The limit adds an input without a known range
+    p = helper.make_tensor_value_info('p', TensorProto.INT64, [])
+    return range_bounded_limit_graph(
+        [helper.make_node('Add', ['count', 'p'], ['limit'])], inputs=[p])
+
+
+@onnx_test()
+def range_bounded_limit_sentinel_test():
+    # The limit is count, or INT64_MAX as a no-limit value, cast to int32
+    four = helper.make_tensor('four', TensorProto.INT64, [], [4])
+    big = helper.make_tensor('big', TensorProto.INT64, [],
+                             [9223372036854775807])
+    return range_bounded_limit_graph([
+        helper.make_node('Less', ['count', 'four'], ['cond']),
+        helper.make_node('Where', ['cond', 'count', 'big'], ['wide']),
+        helper.make_node('Cast', ['wide'], ['limit'], to=TensorProto.INT32),
+    ],
+                                     start_type=TensorProto.INT32,
+                                     inits=[four, big])
+
+
+@onnx_test()
+def range_bounded_limit_wrap_test():
+    # count - 1 is -1 when nothing is selected, which a uint8 wraps to 255
+    one = helper.make_tensor('one', TensorProto.INT64, [], [1])
+    return range_bounded_limit_graph([
+        helper.make_node('Sub', ['count', 'one'], ['less_one']),
+        helper.make_node('Cast', ['less_one'], ['narrow'],
+                         to=TensorProto.UINT8),
+        helper.make_node('Cast', ['narrow'], ['limit'], to=TensorProto.INT64),
+    ],
+                                     inits=[one])
+
+
+@onnx_test()
+def range_bounded_limit_fraction_test():
+    # A start of -0.5 gives one more element than the limit's bound
+    return range_bounded_limit_graph(
+        [helper.make_node('Cast', ['count'], ['limit'], to=TensorProto.FLOAT)],
+        start_type=TensorProto.FLOAT,
+        start_value=-0.5)
+
+
+@onnx_test()
+def range_bounded_limit_large_test():
+    # The limit is at most 8 * 2^31, which is more than the largest length
+    big = helper.make_tensor('big', TensorProto.INT64, [], [2147483648])
+    return range_bounded_limit_graph(
+        [helper.make_node('Mul', ['count', 'big'], ['limit'])], inits=[big])
+
+
+@onnx_test()
+def range_bounded_limit_arith_test():
+    # The limit is computed from a count of the elements of x above 0.5, at most 8, through the ops
+    # whose value ranges are inferred: max(min((count + 1) * 2 - 1, 20), 3) is at most 17, and a
+    # where with 5, a cast to float and back keep that bound
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [8])
+    out = helper.make_tensor_value_info('y', TensorProto.INT64, ['M'])
+
+    half = helper.make_tensor('half', TensorProto.FLOAT, [], [0.5])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
+    start = helper.make_tensor('start', TensorProto.INT64, [], [0])
+    one = helper.make_tensor('one', TensorProto.INT64, [], [1])
+    two = helper.make_tensor('two', TensorProto.INT64, [], [2])
+    three = helper.make_tensor('three', TensorProto.INT64, [], [3])
+    five = helper.make_tensor('five', TensorProto.INT64, [], [5])
+    twenty = helper.make_tensor('twenty', TensorProto.INT64, [], [20])
+
+    nodes = [
+        helper.make_node('Greater', ['x', 'half'], ['above']),
+        helper.make_node('Cast', ['above'], ['above_int'],
+                         to=TensorProto.INT64),
+        helper.make_node('ReduceSum', ['above_int', 'axes'], ['count'],
+                         keepdims=0),
+        helper.make_node('Add', ['count', 'one'], ['a']),
+        helper.make_node('Mul', ['a', 'two'], ['b']),
+        helper.make_node('Sub', ['b', 'one'], ['c']),
+        helper.make_node('Min', ['c', 'twenty'], ['d']),
+        helper.make_node('Max', ['d', 'three'], ['e']),
+        helper.make_node('Less', ['e', 'twenty'], ['cond']),
+        helper.make_node('Where', ['cond', 'e', 'five'], ['f']),
+        helper.make_node('Cast', ['f'], ['f_float'], to=TensorProto.FLOAT),
+        helper.make_node('Cast', ['f_float'], ['limit'], to=TensorProto.INT64),
+        helper.make_node('Range', ['start', 'limit', 'one'], ['y']),
+    ]
+
+    return (nodes, [x], [out],
+            [half, axes, start, one, two, three, five, twenty])
+
+
+@onnx_test()
+def range_float_min_test():
+    # Range over min(5, len(x)), computed in float the way tf2onnx exports a TensorFlow minimum
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, ['N'])
+    out = helper.make_tensor_value_info('y', TensorProto.INT32, ['M'])
+
+    zero = helper.make_tensor('zero', TensorProto.INT64, [1], [0])
+    one = helper.make_tensor('one', TensorProto.INT64, [1], [1])
+    limit = helper.make_tensor('limit', TensorProto.FLOAT, [], [5.0])
+    start = helper.make_tensor('start', TensorProto.INT32, [], [0])
+    delta = helper.make_tensor('delta', TensorProto.INT32, [], [1])
+
+    nodes = [
+        helper.make_node('Shape', ['x'], ['x_shape']),
+        helper.make_node('Cast', ['x_shape'], ['x_shape_int32'],
+                         to=TensorProto.INT32),
+        helper.make_node('Slice', ['x_shape_int32', 'zero', 'one'], ['n']),
+        helper.make_node('Squeeze', ['n', 'zero'], ['n_scalar']),
+        helper.make_node('Cast', ['n_scalar'], ['n_float'],
+                         to=TensorProto.FLOAT),
+        helper.make_node('Min', ['limit', 'n_float'], ['count_float']),
+        helper.make_node('Cast', ['count_float'], ['count'],
+                         to=TensorProto.INT32),
+        helper.make_node('Range', ['start', 'count', 'delta'], ['y']),
+    ]
+
+    return (nodes, [x], [out], [zero, one, limit, start, delta])
+
+
 @onnx_test()
 def range_test():
 
@@ -18845,6 +19511,64 @@ def skip_layer_normalization_invalid_input_test():
 
 
 @onnx_test()
+def slice_gather_end_test():
+    # The end is read with a run-time index from a tensor holding one repeated value, like the
+    # per-image box count in the TensorFlow object detection postprocessing
+    data = helper.make_tensor_value_info('data', TensorProto.FLOAT, [8, 4])
+    index = helper.make_tensor_value_info('index', TensorProto.INT64, [])
+    out = helper.make_tensor_value_info('y', TensorProto.FLOAT, [5, 4])
+
+    counts = helper.make_tensor('counts', TensorProto.INT64, [2], [5, 5])
+    starts = helper.make_tensor('starts', TensorProto.INT64, [1], [0])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
+
+    nodes = [
+        helper.make_node('Gather', ['counts', 'index'], ['count'], axis=0),
+        helper.make_node('Unsqueeze', ['count', 'axes'], ['ends']),
+        helper.make_node('Slice', ['data', 'starts', 'ends', 'axes'], ['y']),
+    ]
+
+    return (nodes, [data, index], [out], [counts, starts, axes])
+
+
+@onnx_test()
+def slice_gather_end_loop_test():
+    # counts is in the outer scope and the Loop body reads the end from it with the iteration number
+    body = helper.make_graph([
+        helper.make_node('Identity', ['keep_going_inp'], ['keep_going']),
+        helper.make_node('Gather', ['counts', 'iteration_num'], ['count'],
+                         axis=0),
+        helper.make_node('Unsqueeze', ['count', 'axes'], ['ends']),
+        helper.make_node('Slice', ['data', 'starts', 'ends', 'axes'],
+                         ['rows']),
+    ], 'body', [
+        helper.make_tensor_value_info('iteration_num', TensorProto.INT64, []),
+        helper.make_tensor_value_info('keep_going_inp', TensorProto.BOOL, []),
+    ], [
+        helper.make_tensor_value_info('keep_going', TensorProto.BOOL, []),
+        helper.make_tensor_value_info('rows', TensorProto.FLOAT, [5, 4]),
+    ])
+
+    node = helper.make_node('Loop', ['max_trip_count', 'keep_going_cond'],
+                            ['y'],
+                            body=body)
+
+    data = helper.make_tensor_value_info('data', TensorProto.FLOAT, [8, 4])
+    out = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2, 5, 4])
+
+    max_trip_count = helper.make_tensor('max_trip_count', TensorProto.INT64,
+                                        [], [2])
+    keep_going_cond = helper.make_tensor('keep_going_cond', TensorProto.BOOL,
+                                         [], [True])
+    counts = helper.make_tensor('counts', TensorProto.INT64, [2], [5, 5])
+    starts = helper.make_tensor('starts', TensorProto.INT64, [1], [0])
+    axes = helper.make_tensor('axes', TensorProto.INT64, [1], [0])
+
+    return ([node], [data], [out],
+            [max_trip_count, keep_going_cond, counts, starts, axes])
+
+
+@onnx_test()
 def slice_test():
     x = helper.make_tensor_value_info('0', TensorProto.FLOAT, [3, 2])
     y = helper.make_tensor_value_info('1', TensorProto.FLOAT, [1, 2])
@@ -21146,6 +21870,18 @@ def tile_test_3x2():
 
     return ([node], [x, y], [z],
             [helper.make_tensor('y', TensorProto.INT64, [2], [3, 2])])
+
+
+@onnx_test()
+def tile_dyn_input_test():
+    x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [None, 1, 2])
+    y = helper.make_tensor_value_info('y', TensorProto.INT64, [3])
+    z = helper.make_tensor_value_info('z', TensorProto.FLOAT, [None, 3, 4])
+
+    node = onnx.helper.make_node('Tile', inputs=['x', 'y'], outputs=['z'])
+
+    return ([node], [x, y], [z],
+            [helper.make_tensor('y', TensorProto.INT64, [3], [2, 3, 2])])
 
 
 @onnx_test()

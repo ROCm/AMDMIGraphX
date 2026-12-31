@@ -440,10 +440,15 @@ struct rewrite_reshapes
             auto dims2  = T::base_dims(x_ins);
             bool rebase = broadcasts_to_inputs(input_ins, x_ins);
             auto desc   = chain_descriptor(x_ins, input_ins);
-            if(rebase)
-                desc = desc.rebase(dims2);
             if(desc.empty())
                 return;
+            // Rebasing can move a broadcast onto an axis of x, so its common dims
+            // and axes both come from a copy rebased onto its inputs
+            auto x_desc = desc.rebase(dims2);
+            if(x_desc.empty())
+                return;
+            if(rebase)
+                desc = x_desc;
 
             // A pointwise expanding into ins is moved into the common dims,
             // where the next fusion absorbs it
@@ -453,8 +458,9 @@ struct rewrite_reshapes
                desc.elements() != (rebase ? elements(dims2) : x_ins->get_shape().elements()))
                 return;
 
+            auto x_axes_map = x_desc.common_axes_map_from_src();
             // cppcheck-suppress knownConditionTrueFalse
-            if(not supports(x_ins, desc.common_dims(dims2), desc.common_axes_map_from_src()))
+            if(not supports(x_ins, x_desc.common_dims(), x_axes_map))
                 return;
             common_rewrite cr{ins, input_ins, std::move(desc)};
             // cppcheck-suppress knownConditionTrueFalse
@@ -467,7 +473,7 @@ struct rewrite_reshapes
             std::transform(x_inputs.begin(), x_inputs.end(), x_inputs.begin(), [&](auto input) {
                 return insert_transforms(m, x_ins, to_common_src, input);
             });
-            auto new_x_ins = insert(mpm, x_ins, x_inputs, cr.desc.common_axes_map_from_src());
+            auto new_x_ins = insert(mpm, x_ins, x_inputs, x_axes_map);
             // Only broadcast the op1 output to the common dims when op2 read
             // duplicated elements to begin with: a pointwise needs matching
             // lens, and a chain with a broadcast fed op2 the duplicates as

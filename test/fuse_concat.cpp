@@ -873,4 +873,72 @@ TEST_CASE(pointwise_concat_of_slices_single_input)
     EXPECT(p1 == p2);
 }
 
+TEST_CASE(repeated_pointwise_concat)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    migraphx::program p1;
+    {
+        auto* mm    = p1.get_main_module();
+        auto x      = mm->add_parameter("x", s);
+        auto y      = mm->add_parameter("y", s);
+        auto sub    = add_pointwise(p1, "main:pointwise0", {x, y}, single_pointwise("sub"));
+        auto concat = mm->add_instruction(migraphx::make_op("concat", {{"axis", 1}}), sub, y, sub);
+        mm->add_return({concat});
+    }
+    run_pass(p1);
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto x   = mm->add_parameter("x", s);
+        auto y   = mm->add_parameter("y", s);
+        auto* sub_pm =
+            create_pointwise_module(p2, "concat:main:pointwise0", {x, y}, single_pointwise("sub"));
+        auto* noop_pm = create_pointwise_module(p2, "main:concat:noop0", {y}, noop_pointwise());
+        auto* post_pm = p2.create_module("main:noop:concat2");
+        post_pm->set_bypass();
+        auto px0 = post_pm->add_parameter("!x0", migraphx::shape{migraphx::shape::float_type});
+        post_pm->add_return({px0});
+        auto fused_concat = mm->add_instruction(migraphx::make_op("fused_concat", {{"axis", 1}}),
+                                                {x, y, y, x, y},
+                                                {sub_pm, noop_pm, sub_pm, post_pm});
+        mm->add_return({fused_concat});
+    }
+    EXPECT(p1 == p2);
+}
+
+TEST_CASE(repeated_pointwise_concat_pointwise)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 3}};
+    migraphx::program p1;
+    {
+        auto* mm    = p1.get_main_module();
+        auto x      = mm->add_parameter("x", s);
+        auto y      = mm->add_parameter("y", s);
+        auto sub    = add_pointwise(p1, "main:pointwise0", {x, y}, single_pointwise("sub"));
+        auto concat = mm->add_instruction(migraphx::make_op("concat", {{"axis", 1}}), sub, y, sub);
+        auto relu   = add_pointwise(p1, "main:pointwise1", {concat}, single_pointwise("relu"));
+        mm->add_return({relu});
+    }
+    run_pass(p1);
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto x   = mm->add_parameter("x", s);
+        auto y   = mm->add_parameter("y", s);
+        auto* sub_pm =
+            create_pointwise_module(p2, "concat:main:pointwise0", {x, y}, single_pointwise("sub"));
+        auto* noop_pm = create_pointwise_module(p2, "main:concat:noop1", {y}, noop_pointwise());
+        auto* post_pm = p2.create_module("main:pointwise1:concat");
+        post_pm->set_bypass();
+        auto px0  = post_pm->add_parameter("!x0", migraphx::shape{migraphx::shape::float_type});
+        auto relu = post_pm->add_instruction(migraphx::make_op("relu"), px0);
+        post_pm->add_return({relu});
+        auto fused_concat = mm->add_instruction(migraphx::make_op("fused_concat", {{"axis", 1}}),
+                                                {x, y, y, x, y},
+                                                {sub_pm, noop_pm, sub_pm, post_pm});
+        mm->add_return({fused_concat});
+    }
+    EXPECT(p1 == p2);
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

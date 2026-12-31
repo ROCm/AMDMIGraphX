@@ -79,7 +79,8 @@ struct pointwise_compiler : compiler<pointwise_compiler>
         options.virtual_inputs = reduce_dims(normalize_permutation(options.inputs));
         options.emplace_param("-Wno-float-equal");
         auto axis           = find_fast_axis(options.virtual_inputs);
-        auto vec            = vectorize::elements(ctx, axis, options.virtual_inputs);
+        auto vec = v.get("vectorize", true) ? vectorize::elements(ctx, axis, options.virtual_inputs)
+                                            : vectorize{1, axis};
         options.kernel_name = v.get("kernel", "kernel");
         auto noutputs       = options.inputs.size() - inputs.size() + 1;
         auto t              = tile::elements(options.virtual_inputs, noutputs);

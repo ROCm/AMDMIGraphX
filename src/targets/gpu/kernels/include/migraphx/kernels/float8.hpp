@@ -2,7 +2,7 @@
  *
  * The MIT License (MIT)
  *
- * Copyright (C) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -559,5 +559,7 @@ constexpr T numeric_lowest(migraphx::fp8::f8_type unused = migraphx::fp8::f8_typ
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif // __clang__
+
+#include <migraphx/kernels/float8_e8m0.hpp>
 
 #endif // MIGRAPHX_GUARD_KERNELS_FLOAT8_HPP

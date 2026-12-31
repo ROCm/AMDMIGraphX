@@ -98,7 +98,8 @@ struct concat_compiler : compiler<concat_compiler>
         {
             const auto& name = op_names[i];
             auto n           = args.at(name).to<std::size_t>();
-            auto prefix      = to_c_id(name + std::to_string(i) + "_concat_x");
+            // Delimit name from index so e.g. pointwise1 at 112 and pointwise11 at 12 stay distinct
+            auto prefix = to_c_id(name + "_" + std::to_string(i) + "_concat_x");
             transform(range(n), std::back_inserter(concat_params), [&](auto j) {
                 return "auto " + prefix + std::to_string(j);
             });
@@ -166,19 +167,17 @@ struct concat_compiler : compiler<concat_compiler>
         if(op.name() == "fused_concat")
         {
             std::unordered_map<std::string, std::string> mod_names_lookup;
-            transform(range(ins->module_inputs().size()),
-                      std::inserter(mod_names_lookup, mod_names_lookup.end()),
-                      [&](auto i) {
-                          return std::make_pair(ins->module_inputs()[i]->name(),
-                                                "pointwise" + std::to_string(i));
-                      });
             v["preamble"] = transform_accumulate(
                 ins->module_inputs().begin(),
                 ins->module_inputs().end(),
                 std::string{},
                 std::plus<>{},
-                [&](module_ref mod) {
-                    return generate_pointwise(*mod, mod_names_lookup.at(mod->name())) + "\n";
+                [&](module_ref mod) -> std::string {
+                    auto [it, inserted] = mod_names_lookup.emplace(
+                        mod->name(), "pointwise" + std::to_string(mod_names_lookup.size()));
+                    if(not inserted)
+                        return "";
+                    return generate_pointwise(*mod, it->second) + "\n";
                 });
             std::vector<std::string> mod_names;
             std::transform(ins->module_inputs().begin(),

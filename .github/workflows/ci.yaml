@@ -15,7 +15,34 @@ env:
 permissions:
   contents: read
 
+# A new push to a PR cancels the run for the PR's previous commit, and a push to
+# develop/master/release cancels the previous run on that branch (this replaces
+# the former styfle/cancel-workflow-action job, which could not cancel runs for
+# PRs from forks because their token is read-only). Runs of a PR that gets
+# closed or merged are cancelled by clean-closed-pr-caches.yaml.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  gate:
+    name: CI gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.gate.outputs.mode }}
+      lint: ${{ steps.gate.outputs.lint }}
+      build: ${{ steps.gate.outputs.build }}
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      with:
+        sparse-checkout: .github/actions/ci-gate
+        persist-credentials: false
+    - id: gate
+      uses: ./.github/actions/ci-gate
+
   cancel:
     runs-on: ubuntu-latest
     permissions:
@@ -25,10 +52,12 @@ jobs:
         uses: styfle/cancel-workflow-action@85880fa0301c86cca9da44039ee3bb12d3bedbfa  # 0.12.1
         with:
           access_token: ${{ github.token }}
-
+          
   check_image:
     name: Check if image exists in registry
     runs-on: ubuntu-latest
+    needs: gate
+    if: ${{ needs.gate.outputs.lint == 'true' }}
     outputs:
       imageexists:  ${{ steps.check_image.outputs.imageexists }}
       imagetag:  ${{ steps.image_hash.outputs.imagetag }}
@@ -72,9 +101,10 @@ jobs:
   build_image:
     name: Build image
     runs-on: ROCM-Ubuntu
-    needs: check_image
+    needs: [ gate, check_image ]
     if: >-
-      ${{ needs.check_image.outputs.imageexists != 'true'
+      ${{ needs.gate.outputs.lint == 'true'
+      && needs.check_image.outputs.imageexists != 'true'
       && (github.event_name != 'pull_request'
           || github.event.pull_request.head.repo.full_name == github.repository) }}
     env:
@@ -100,9 +130,10 @@ jobs:
   build_SLES_image:
     name: Build SLES image
     runs-on: ROCM-Ubuntu
-    needs: check_image
+    needs: [ gate, check_image ]
     if: >-
-      ${{ needs.check_image.outputs.imageexists_sles != 'true'
+      ${{ needs.gate.outputs.build == 'true'
+      && needs.check_image.outputs.imageexists_sles != 'true'
       && (github.event_name != 'pull_request'
           || github.event.pull_request.head.repo.full_name == github.repository) }}
     env:
@@ -127,14 +158,14 @@ jobs:
 
   tidy:
     runs-on: ROCM-Ubuntu
-    needs: [ build_image, check_image ]
+    needs: [ gate, build_image, check_image ]
     permissions:
       contents: read
       actions: write
     env:
       DOCKER_TAG_UBUNTU: ${{ needs.check_image.outputs.imagetag }}
 
-    if: ${{ !cancelled() && (needs.build_image.result == 'success' || needs.build_image.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.gate.outputs.build == 'true' && (needs.build_image.result == 'success' || needs.build_image.result == 'skipped') }}
     steps: 
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
 
@@ -184,24 +215,46 @@ jobs:
 
   cppcheck:
     runs-on: ROCM-Ubuntu
-    needs: [ build_image, check_image ]
+    needs: [ gate, build_image, check_image ]
     permissions:
       contents: read
-      actions: write
     env:
       DOCKER_TAG_UBUNTU: ${{ needs.check_image.outputs.imagetag }}
 
-    if: ${{ !cancelled() && (needs.build_image.result == 'success' || needs.build_image.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.gate.outputs.build == 'true' && (needs.build_image.result == 'success' || needs.build_image.result == 'skipped') }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+    # cppcheck reuses its per-file results from --cppcheck-build-dir and only
+    # re-analyzes files whose content (or included headers) changed. The key is
+    # defined once so the restore and save steps can't drift apart. Each run
+    # saves a new entry (caches are immutable) and restores the newest one for
+    # this ref, falling back to the base branch.
+    - name: Compute cppcheck cache key
+      id: cppcheck_key
+      shell: bash
+      env:
+        CONFIG_HASH: ${{ hashFiles('tools/cppcheck/rules.xml', 'tools/cppcheck/migraphx.py', 'CMakeLists.txt') }}
+        REF: ${{ github.ref }}
+        RUN_ID: ${{ github.run_id }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+      run: |
+        prefix="cppcheck-cache-2-${CONFIG_HASH}-"
+        {
+          echo "prefix=${prefix}"
+          echo "ref_prefix=${prefix}${REF}-"
+          echo "key=${prefix}${REF}-${RUN_ID}-${RUN_ATTEMPT}"
+        } >> "$GITHUB_OUTPUT"
 
     - name: Restore cache files for cppcheck
       id: cppcheck_restore
       uses: actions/cache/restore@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0
       with:
         path: cppcheck-cache
-        key: cppcheck-cache-1-${{ hashFiles('tools/cppcheck/rules.xml', 'tools/cppcheck/migraphx.py', 'CMakeLists.txt') }}-${{ github.ref }}
-        restore-keys: cppcheck-cache-1-${{ hashFiles('tools/cppcheck/rules.xml', 'tools/cppcheck/migraphx.py', 'CMakeLists.txt') }}-
+        key: ${{ steps.cppcheck_key.outputs.key }}
+        restore-keys: |
+          ${{ steps.cppcheck_key.outputs.ref_prefix }}
+          ${{ steps.cppcheck_key.outputs.prefix }}
 
     - name: Cppcheck
       shell: bash -c "docker run -i -v=$GITHUB_WORKSPACE:/data -w /data $DOCKER_IMAGE_UBUNTU:$DOCKER_TAG_UBUNTU bash < {0}"
@@ -216,35 +269,24 @@ jobs:
           ..
         make -j$(nproc) cppcheck && ../tools/cppcheck/test.sh
 
-    # GH actions can not update existing cache, as a workaround clear cache and then save it
-    - name: Clear cppcheck cache before saving
-      continue-on-error: true
-      if: ${{ steps.cppcheck_restore.outputs.cache-hit }}
-      shell: bash
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        gh extension install actions/gh-actions-cache --pin v1.0.1
-        gh actions-cache delete ${{ steps.cppcheck_restore.outputs.cache-matched-key }} --confirm
-
     - name: Save cache files for cppcheck
       uses: actions/cache/save@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0
       if: always()
       with:
         path: cppcheck-cache
-        key: cppcheck-cache-${{ hashFiles('cppcheck.rules', 'CMakeLists.txt') }}-${{ github.ref }}
+        key: ${{ steps.cppcheck_key.outputs.key }}
 
 
   format:
     runs-on: ubuntu-latest
-    needs: [ build_image, check_image ]
+    needs: [ gate, build_image, check_image ]
     permissions:
       contents: read
       pull-requests: write
     env:
       DOCKER_TAG_UBUNTU: ${{ needs.check_image.outputs.imagetag }}
 
-    if: ${{ !cancelled() && (needs.build_image.result == 'success' || needs.build_image.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.gate.outputs.lint == 'true' && (needs.build_image.result == 'success' || needs.build_image.result == 'skipped') }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       with:
@@ -290,14 +332,14 @@ jobs:
 
   sles:
     runs-on: ROCM-Ubuntu
-    needs: [ build_SLES_image, check_image ]
+    needs: [ gate, build_SLES_image, check_image ]
     permissions:
       contents: read
       actions: write
     env:
       DOCKER_TAG_SLES: ${{ needs.check_image.outputs.imagetag_sles }}
     
-    if: ${{ !cancelled() && (needs.build_SLES_image.result == 'success' || (needs.build_SLES_image.result == 'skipped' && needs.check_image.outputs.imageexists_sles == 'true')) }}
+    if: ${{ !cancelled() && needs.gate.outputs.build == 'true' && (needs.build_SLES_image.result == 'success' || (needs.build_SLES_image.result == 'skipped' && needs.check_image.outputs.imageexists_sles == 'true')) }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       with:
@@ -351,6 +393,8 @@ jobs:
 
   pyflakes:
     runs-on: ubuntu-24.04
+    needs: gate
+    if: ${{ needs.gate.outputs.lint == 'true' }}
 
     steps:
     - name: Free space
@@ -382,6 +426,8 @@ jobs:
 
   licensing:
     runs-on: ubuntu-24.04
+    needs: gate
+    if: ${{ needs.gate.outputs.lint == 'true' }}
 
     steps:
     - name: Free space
@@ -409,7 +455,8 @@ jobs:
       run: python3 tools/check_stamped.py "origin/$BASE_REF"
 
   linux:
-
+    needs: gate
+    if: ${{ needs.gate.outputs.build == 'true' }}
     runs-on: ${{ matrix.os }}
 
     permissions:
@@ -539,6 +586,8 @@ jobs:
         echo "Uploaded"
 
   linux-fpga:
+    needs: gate
+    if: ${{ needs.gate.outputs.build == 'true' }}
     continue-on-error: true
     runs-on: ${{ matrix.os }}
 
@@ -647,9 +696,48 @@ jobs:
         path: ${{ github.workspace }}/ccache
         key: ${{ matrix.os }}-${{ matrix.configuration }}-ccache-${{ github.ref }}
 
+  # Stand-ins for the required matrix checks of linux and linux-fpga when a PR
+  # only changes documentation. A skipped matrix job is reported once under its
+  # unexpanded name, not as "linux (ubuntu-24.04, debug)" etc., so without these
+  # the required checks would wait forever. Keep the matrices in sync with the
+  # real jobs above.
+  linux-docs-only:
+    name: linux
+    needs: gate
+    if: ${{ needs.gate.outputs.mode == 'docs-only' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    strategy:
+      matrix:
+        os:
+          - ubuntu-24.04
+        configuration:
+          - debug
+          - release
+          - codecov
+    steps:
+    - run: echo "Only documentation changed, so the build and tests were skipped."
+
+  linux-fpga-docs-only:
+    name: linux-fpga
+    needs: gate
+    if: ${{ needs.gate.outputs.mode == 'docs-only' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    strategy:
+      matrix:
+        os:
+          - ubuntu-24.04
+        configuration:
+          - debug
+    steps:
+    - run: echo "Only documentation changed, so the build and tests were skipped."
+
   misspell:
     name: misspell
     runs-on: ubuntu-24.04
+    needs: gate
+    if: ${{ needs.gate.outputs.lint == 'true' }}
     permissions:
       contents: read
       checks: write

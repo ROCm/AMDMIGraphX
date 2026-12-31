@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2023 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -36,21 +36,21 @@ TEST_CASE(hardsigmoid_default_test)
     float alpha = 0.2;
     float beta  = 0.5;
 
-    auto mb_alpha = mm->add_instruction(
-        migraphx::make_op("multibroadcast", {{"out_lens", input_lens}}),
-        mm->add_literal(migraphx::literal{migraphx::shape{input_type}, {alpha}}));
-    auto mb_beta = mm->add_instruction(
-        migraphx::make_op("multibroadcast", {{"out_lens", input_lens}}),
-        mm->add_literal(migraphx::literal{migraphx::shape{input_type}, {beta}}));
-    auto mb_zero =
-        mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", input_lens}}),
-                            mm->add_literal(migraphx::literal{migraphx::shape{input_type}, {0}}));
-    auto mb_one =
-        mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", input_lens}}),
-                            mm->add_literal(migraphx::literal{migraphx::shape{input_type}, {1}}));
+    auto l_alpha = mm->add_literal(migraphx::literal{migraphx::shape{input_type}, {alpha}});
+    auto l_beta  = mm->add_literal(migraphx::literal{migraphx::shape{input_type}, {beta}});
+    auto l_zero  = mm->add_literal(migraphx::literal{migraphx::shape{input_type}, {0}});
+    auto l_one   = mm->add_literal(migraphx::literal{migraphx::shape{input_type}, {1}});
 
-    auto mul = mm->add_instruction(migraphx::make_op("mul"), mb_alpha, x);
-    auto add = mm->add_instruction(migraphx::make_op("add"), mb_beta, mul);
+    auto mb_alpha = mm->add_instruction(
+        migraphx::make_op("multibroadcast", {{"out_lens", input_lens}}), l_alpha);
+    auto mul     = mm->add_instruction(migraphx::make_op("mul"), mb_alpha, x);
+    auto mb_beta = mm->add_instruction(
+        migraphx::make_op("multibroadcast", {{"out_lens", input_lens}}), l_beta);
+    auto add     = mm->add_instruction(migraphx::make_op("add"), mb_beta, mul);
+    auto mb_zero = mm->add_instruction(
+        migraphx::make_op("multibroadcast", {{"out_lens", input_lens}}), l_zero);
+    auto mb_one =
+        mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", input_lens}}), l_one);
     mm->add_instruction(migraphx::make_op("clip"), add, mb_zero, mb_one);
 
     auto prog = optimize_onnx("hardsigmoid_default_test.onnx");

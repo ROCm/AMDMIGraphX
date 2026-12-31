@@ -55,6 +55,7 @@
 #include <algorithm>
 #include <map>
 #include <iterator>
+#include <list>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
@@ -286,13 +287,15 @@ struct dynamic_code_object_op
 {
     operation pre_op = precompile_op{};
 
-    // This implementation currently caches for each dynamic_code_object_op instance
-    // It will be updated to store compiled code objects for all encountered shapes
-    //  in a way that can be used by all dynamic_code_object_op instances
-    using cache_map_type = std::unordered_map<const dynamic_code_object_op*, dynamic_op_cache>;
+    // Each dynamic_code_object_op instance keeps the modules of the last few input shapes it ran
+    // with, so that shapes that alternate between runs do not rebuild their module every time. The
+    // compiled code of a shape is also shared by all instances through the binary cache.
+    static constexpr std::size_t max_cached_shapes = 8;
+    using cache_type                               = std::list<dynamic_op_cache>;
+    using cache_map_type = std::unordered_map<const dynamic_code_object_op*, cache_type>;
     std::shared_ptr<cache_map_type> cache_map = std::make_shared<cache_map_type>();
 
-    dynamic_op_cache& get_cache() const { return (*cache_map)[this]; }
+    cache_type& get_cache() const { return (*cache_map)[this]; }
 
     template <class Self, class F>
     static auto reflect(Self& self, F f)
@@ -326,11 +329,15 @@ struct dynamic_code_object_op
         auto static_args = std::vector<argument>{args.begin(), args.end()};
         auto output_arg  = static_args.back();
 
-        auto& cache = get_cache();
-        if(cache.mod.size() > 0 and cache.input_shapes == to_shapes(args))
+        auto& cache       = get_cache();
+        const auto shapes = to_shapes(args);
+        auto cached       = std::find_if(cache.begin(), cache.end(), [&](const auto& entry) {
+            return entry.mod.size() > 0 and entry.input_shapes == shapes;
+        });
+        if(cached != cache.end())
         {
-            static_args[static_args.size() - 1] = output_arg.reshape(cache.output_shape);
-            auto* mod                           = &cache.mod;
+            static_args[static_args.size() - 1] = output_arg.reshape(cached->output_shape);
+            auto* mod                           = &cached->mod;
             auto param_map                      = build_param_map(static_args, mod);
             auto results                        = run(mod, param_map);
             if(results.size() > 1)
@@ -408,10 +415,9 @@ struct dynamic_code_object_op
         runtime_mod.finalize(contexts);
 
         // Update cache
-        // TODO: This will be updated to store compiled code objects for all encountered shapes
-        cache.mod          = runtime_mod;
-        cache.input_shapes = to_shapes(args);
-        cache.output_shape = static_args.back().get_shape();
+        cache.push_back({runtime_mod, shapes, static_args.back().get_shape()});
+        if(cache.size() > max_cached_shapes)
+            cache.pop_front();
 
         // Build param_map based on ACTUAL parameters that exist
         module_ref runtime_mod_ref = &runtime_mod;
@@ -1126,6 +1132,10 @@ static void replace_inserted_device_ops(context& ctx,
     }
     cm.compile();
     assert(cm.cps.empty());
+    // Replacing a kernel leaves its precompile_op unused. Remove it here, since a benchmark
+    // program is saved right after this and would fail to run with it.
+    for(auto* m : mods)
+        run_passes(*m, {dead_code_elimination{}});
 }
 
 /// The root module and every module reachable from it, each once, skipping bypassed modules as

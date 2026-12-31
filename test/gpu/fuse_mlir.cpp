@@ -1448,6 +1448,161 @@ TEST_CASE(standalone_attention)
     EXPECT(p1 == p2);
 }
 
+// dot -> reduce whose pointwise first converts the dot result to float. With add_direct, the
+// pointwise also reads the dot result unconverted. With standalone, the dot is a standalone MLIR
+// op.
+static migraphx::program make_dot_widening_reduce(migraphx::shape::type_t type,
+                                                  bool add_direct = false,
+                                                  bool standalone = false)
+{
+    migraphx::shape s1{type, {2, 32, 64}};
+    migraphx::shape s2{type, {2, 64, 32}};
+    auto to_float = migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}});
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto a   = mm->add_parameter("a", s1);
+    auto b   = mm->add_parameter("b", s2);
+    auto dot =
+        standalone
+            ? add_mlir(
+                  p,
+                  "mlir_dot0",
+                  {a, b},
+                  {"y0", "y1"},
+                  [](auto* pm, const auto& inputs) {
+                      auto d = pm->add_instruction(migraphx::make_op("dot"), inputs[0], inputs[1]);
+                      return std::make_tuple(d->get_operator(), d);
+                  },
+                  "standalone_dot")
+            : mm->add_instruction(migraphx::make_op("dot"), a, b);
+    auto rmax = add_reduce(
+        p,
+        "main:pointwise0:main:reduce_max0",
+        {dot},
+        {2},
+        [&](auto* rm, const auto& inputs, const auto& axes) {
+            auto pw = add_pointwise(p, rm, "main:pointwise0", inputs, [&](auto* pm, const auto& x) {
+                auto f = pm->add_instruction(to_float, x[0]);
+                if(add_direct)
+                    f = pm->add_instruction(
+                        migraphx::make_op("add"),
+                        f,
+                        pm->add_instruction(
+                            to_float, pm->add_instruction(migraphx::make_op("add"), x[0], x[0])));
+                return pm->add_instruction(migraphx::make_op("mul"), f, f);
+            });
+            return rm->add_instruction(migraphx::make_op("reduce_max", {{"axes", axes}}), pw);
+        });
+    mm->add_return({rmax});
+    return p;
+}
+
+// The MLIR op of a half dot that writes float
+static migraphx::instruction_ref
+add_dot_to_float(migraphx::program& p, migraphx::instruction_ref a, migraphx::instruction_ref b)
+{
+    return add_mlir(
+        p,
+        "mlir_main:pointwise0:main:reduce_max0:convert",
+        {a, b},
+        [](auto* pm, const auto& inputs) {
+            auto dot = pm->add_instruction(migraphx::make_op("dot"), inputs[0], inputs[1]);
+            auto f   = pm->add_instruction(
+                migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), dot);
+            return std::make_tuple(dot->get_operator(), f);
+        },
+        "dot_pointwise");
+}
+
+TEST_CASE(dot_widening_reduce)
+{
+    migraphx::program p1 = make_dot_widening_reduce(migraphx::shape::half_type);
+    run_pass(p1);
+    migraphx::program p2;
+    {
+        auto* mm  = p2.get_main_module();
+        auto a    = mm->add_parameter("a", {migraphx::shape::half_type, {2, 32, 64}});
+        auto b    = mm->add_parameter("b", {migraphx::shape::half_type, {2, 64, 32}});
+        auto dot  = add_dot_to_float(p2, a, b);
+        auto rmax = add_reduce(
+            p2,
+            "main:pointwise0:main:reduce_max0:float",
+            {dot},
+            {2},
+            [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto pw = add_pointwise(
+                    p2, rm, "main:pointwise0:float", inputs, [](auto* pm, const auto& x) {
+                        return pm->add_instruction(migraphx::make_op("mul"), x[0], x[0]);
+                    });
+                return rm->add_instruction(migraphx::make_op("reduce_max", {{"axes", axes}}), pw);
+            });
+        mm->add_return({rmax});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
+TEST_CASE(dot_widening_reduce_skips_bf16_and_unconverted)
+{
+    // bf16 does not overflow, and a dot result the reduce also reads unconverted stays half
+    for(auto [type, add_direct] : {std::make_pair(migraphx::shape::bf16_type, false),
+                                   std::make_pair(migraphx::shape::half_type, true)})
+    {
+        migraphx::program p1 = make_dot_widening_reduce(type, add_direct);
+        run_pass(p1);
+        migraphx::program p2 = make_dot_widening_reduce(type, add_direct, true);
+        EXPECT(p1.sort() == p2.sort());
+    }
+}
+
+TEST_CASE(dot_widening_reduce_keeps_other_converts)
+{
+    // Only the convert of the dot result goes; the convert of y to bool stays
+    migraphx::shape s1{migraphx::shape::half_type, {2, 32, 64}};
+    migraphx::shape s2{migraphx::shape::half_type, {2, 64, 32}};
+    migraphx::shape sy{migraphx::shape::float_type, {2, 32, 32}};
+    auto to_float = migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}});
+    auto to_bool  = migraphx::make_op("convert", {{"target_type", migraphx::shape::bool_type}});
+    auto add_rmax = [&](migraphx::program& p,
+                        const std::string& name,
+                        const std::vector<migraphx::instruction_ref>& inputs,
+                        bool convert_x) {
+        return add_reduce(
+            p, name, inputs, {2}, [&](auto* rm, const auto& rinputs, const auto& axes) {
+                auto pw = add_pointwise(
+                    p,
+                    rm,
+                    convert_x ? "main:pointwise0" : "main:pointwise0:float",
+                    rinputs,
+                    [&](auto* pm, const auto& x) {
+                        auto f = convert_x ? pm->add_instruction(to_float, x[0]) : x[0];
+                        auto c = pm->add_instruction(to_bool, x[1]);
+                        return pm->add_instruction(migraphx::make_op("where"), c, f, x[1]);
+                    });
+                return rm->add_instruction(migraphx::make_op("reduce_max", {{"axes", axes}}), pw);
+            });
+    };
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto a   = mm->add_parameter("a", s1);
+        auto b   = mm->add_parameter("b", s2);
+        auto y   = mm->add_parameter("y", sy);
+        auto dot = mm->add_instruction(migraphx::make_op("dot"), a, b);
+        mm->add_return({add_rmax(p1, "main:pointwise0:main:reduce_max0", {dot, y}, true)});
+    }
+    run_pass(p1);
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto a   = mm->add_parameter("a", s1);
+        auto b   = mm->add_parameter("b", s2);
+        auto y   = mm->add_parameter("y", sy);
+        auto dot = add_dot_to_float(p2, a, b);
+        mm->add_return({add_rmax(p2, "main:pointwise0:main:reduce_max0:float", {dot, y}, false)});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
 TEST_CASE(fused_attention)
 {
     migraphx::shape s1{migraphx::shape::half_type, {1, 12, 256, 256}};
@@ -2297,6 +2452,180 @@ TEST_CASE(dot_add_dot_abc_fp16)
     std::string program_str = ss.str();
 
     EXPECT(program_str.find("geg") != std::string::npos);
+}
+
+TEST_CASE(dot_add_dot_abc_bf16)
+// MLIR currently only supports (A*B)*C GEG patterns
+{
+    if(migraphx::enabled(MIGRAPHX_DISABLE_MLIR_GEG_FUSION{}))
+        return;
+    migraphx::shape s1{migraphx::shape::bf16_type, {196608, 13}};
+    migraphx::shape s2{migraphx::shape::bf16_type, {13, 512}};
+    migraphx::shape s3{migraphx::shape::bf16_type, {196608, 512}};
+    migraphx::shape s4{migraphx::shape::bf16_type, {512, 128}};
+    migraphx::program p1;
+    {
+        auto* mm  = p1.get_main_module();
+        auto a    = mm->add_parameter("a", s1);
+        auto b    = mm->add_parameter("b", s2);
+        auto x    = mm->add_parameter("x", s3);
+        auto y    = mm->add_parameter("y", s4);
+        auto dot1 = mm->add_instruction(migraphx::make_op("dot"), a, b);
+        auto add  = add_pointwise(p1, "main:pointwise0", {dot1, x}, single_pointwise("add"));
+        auto dot2 = mm->add_instruction(migraphx::make_op("dot"), add, y);
+        mm->add_return({dot2});
+    }
+    run_pass(p1);
+    std::stringstream ss;
+    ss << p1;
+    std::string program_str = ss.str();
+
+    EXPECT(program_str.find("geg") != std::string::npos);
+}
+
+// rocMLIR cannot build a tuning key for a gemm-gemm kernel over int8, so a quantized chain must
+// stay as two kernels even where the float version fuses
+TEST_CASE(quant_dot_convert_quant_dot_no_geg)
+{
+    if(migraphx::enabled(MIGRAPHX_DISABLE_MLIR_GEG_FUSION{}))
+        return;
+    migraphx::shape s1{migraphx::shape::int8_type, {98304, 13}};
+    migraphx::shape s2{migraphx::shape::int8_type, {13, 512}};
+    migraphx::shape s3{migraphx::shape::int8_type, {512, 256}};
+    migraphx::shape s4{migraphx::shape::float_type, {98304, 512}};
+    migraphx::program p1;
+    {
+        auto* mm   = p1.get_main_module();
+        auto a     = mm->add_parameter("a", s1);
+        auto b     = mm->add_parameter("b", s2);
+        auto y     = mm->add_parameter("y", s3);
+        auto scale = mm->add_parameter("scale", s4);
+        auto bias  = mm->add_parameter("bias", s4);
+        auto dot1  = mm->add_instruction(migraphx::make_op("quant_dot"), a, b);
+        // dequantize, add the bias, relu, then quantize back to int8 for the second gemm
+        auto act = add_pointwise(
+            p1, "main:pointwise0", {dot1, scale, bias}, [=](auto* pm, const auto& inputs) {
+                auto dq = pm->add_instruction(
+                    migraphx::make_op("dequantizelinear"), inputs[0], inputs[1]);
+                auto add  = pm->add_instruction(migraphx::make_op("add"), dq, inputs[2]);
+                auto relu = pm->add_instruction(migraphx::make_op("relu"), add);
+                return pm->add_instruction(
+                    migraphx::make_op("quantizelinear", {{"out_type", migraphx::shape::int8_type}}),
+                    relu,
+                    inputs[1]);
+            });
+        auto dot2 = mm->add_instruction(migraphx::make_op("quant_dot"), act, y);
+        mm->add_return({dot2});
+    }
+    run_pass(p1);
+    // Neither the quantized chain nor the second quant_dot fuses into a GEG kernel: the first
+    // quant_dot takes its epilogue and feeds a standalone quant_dot
+    migraphx::program p2;
+    {
+        auto* mm   = p2.get_main_module();
+        auto a     = mm->add_parameter("a", s1);
+        auto b     = mm->add_parameter("b", s2);
+        auto y     = mm->add_parameter("y", s3);
+        auto scale = mm->add_parameter("scale", s4);
+        auto bias  = mm->add_parameter("bias", s4);
+        auto dot1  = add_mlir(
+            p2,
+            "mlir_main:pointwise0",
+            {a, b, scale, bias},
+            [=](auto* pm, const auto& inputs) {
+                auto dot =
+                    pm->add_instruction(migraphx::make_op("quant_dot"), inputs[0], inputs[1]);
+                auto dq =
+                    pm->add_instruction(migraphx::make_op("dequantizelinear"), dot, inputs[2]);
+                auto add  = pm->add_instruction(migraphx::make_op("add"), dq, inputs[3]);
+                auto relu = pm->add_instruction(migraphx::make_op("relu"), add);
+                auto q    = pm->add_instruction(
+                    migraphx::make_op("quantizelinear", {{"out_type", migraphx::shape::int8_type}}),
+                    relu,
+                    inputs[2]);
+                return std::make_tuple(dot->get_operator(), q);
+            },
+            "dot_pointwise");
+        auto dot2 = add_mlir(
+            p2,
+            "mlir_quant_dot1",
+            {dot1, y},
+            {"y0", "y1"},
+            [=](auto* pm, const auto& inputs) {
+                auto dot =
+                    pm->add_instruction(migraphx::make_op("quant_dot"), inputs[0], inputs[1]);
+                return std::make_tuple(dot->get_operator(), dot);
+            },
+            "standalone_quant_dot");
+        mm->add_return({dot2});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
+// Only the second gemm is ineligible: the first is an fp16 dot whose result is quantized for an
+// int8 quant_dot, so the first check passes and the second one has to reject the fusion
+TEST_CASE(dot_quantize_quant_dot_no_geg)
+{
+    if(migraphx::enabled(MIGRAPHX_DISABLE_MLIR_GEG_FUSION{}))
+        return;
+    migraphx::shape s1{migraphx::shape::half_type, {98304, 13}};
+    migraphx::shape s2{migraphx::shape::half_type, {13, 512}};
+    migraphx::shape s3{migraphx::shape::half_type, {98304, 512}};
+    migraphx::shape s4{migraphx::shape::int8_type, {512, 256}};
+    migraphx::program p1;
+    {
+        auto* mm   = p1.get_main_module();
+        auto a     = mm->add_parameter("a", s1);
+        auto b     = mm->add_parameter("b", s2);
+        auto scale = mm->add_parameter("scale", s3);
+        auto y     = mm->add_parameter("y", s4);
+        auto dot1  = mm->add_instruction(migraphx::make_op("dot"), a, b);
+        auto quant =
+            add_pointwise(p1, "main:pointwise0", {dot1, scale}, [=](auto* pm, const auto& inputs) {
+                return pm->add_instruction(
+                    migraphx::make_op("quantizelinear", {{"out_type", migraphx::shape::int8_type}}),
+                    inputs[0],
+                    inputs[1]);
+            });
+        auto dot2 = mm->add_instruction(migraphx::make_op("quant_dot"), quant, y);
+        mm->add_return({dot2});
+    }
+    run_pass(p1);
+    // The fp16 dot takes the quantize as its epilogue and feeds a standalone quant_dot
+    migraphx::program p2;
+    {
+        auto* mm   = p2.get_main_module();
+        auto a     = mm->add_parameter("a", s1);
+        auto b     = mm->add_parameter("b", s2);
+        auto scale = mm->add_parameter("scale", s3);
+        auto y     = mm->add_parameter("y", s4);
+        auto dot1  = add_mlir(
+            p2,
+            "mlir_main:pointwise0",
+            {a, b, scale},
+            [=](auto* pm, const auto& inputs) {
+                auto dot = pm->add_instruction(migraphx::make_op("dot"), inputs[0], inputs[1]);
+                auto q   = pm->add_instruction(
+                    migraphx::make_op("quantizelinear", {{"out_type", migraphx::shape::int8_type}}),
+                    dot,
+                    inputs[2]);
+                return std::make_tuple(dot->get_operator(), q);
+            },
+            "dot_pointwise");
+        auto dot2 = add_mlir(
+            p2,
+            "mlir_quant_dot1",
+            {dot1, y},
+            {"y0", "y1"},
+            [=](auto* pm, const auto& inputs) {
+                auto dot =
+                    pm->add_instruction(migraphx::make_op("quant_dot"), inputs[0], inputs[1]);
+                return std::make_tuple(dot->get_operator(), dot);
+            },
+            "standalone_quant_dot");
+        mm->add_return({dot2});
+    }
+    EXPECT(p1.sort() == p2.sort());
 }
 
 TEST_CASE(dot_add_dot_cab)

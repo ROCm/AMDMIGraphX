@@ -97,15 +97,19 @@ struct quantizelinear : op_builder<quantizelinear>
     std::vector<instruction_ref>
     insert(module& m, instruction_ref /*ins*/, const std::vector<instruction_ref>& args) const
     {
+        auto args_in = args;
+        // The quantizelinear op takes a float scale, so e8m0 is converted before it is expanded
+        if(args_in.at(1)->get_shape().type() == shape::fp8e8m0fnu_type)
+            args_in.at(1) = m.add_instruction(
+                make_op("convert", {{"target_type", shape::float_type}}), args_in.at(1));
         auto args_new =
-            transform_quantize_dequantize_linear_inputs(m, name(), block_size, axis, args);
+            transform_quantize_dequantize_linear_inputs(m, name(), block_size, axis, args_in);
+        convert_arg_to_common_type(m, args_new);
 
         if(output_type == migraphx::shape::fp4x2_type)
         {
             return handle_fp4x2(m, args_new);
         }
-
-        convert_arg_to_common_type(m, args_new);
 
         if(output_type.has_value())
             return {m.add_instruction(make_op("quantizelinear", {{"out_type", *output_type}}),

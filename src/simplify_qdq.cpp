@@ -47,8 +47,11 @@
 #include <migraphx/reshape_dims.hpp>
 #include <migraphx/shape_transform_descriptor.hpp>
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <numeric>
 #include <optional>
+#include <unordered_set>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -436,9 +439,63 @@ instruction_ref materialize_constant(module& m, instruction_ref ins)
     return result;
 }
 
-// Copy dq with its scale divided by out_scale and replay the ops between dq and op_arg. The math
-// runs in the common scale type: converts between dq and op_arg are dropped, since narrowing the
-// folded-scale output to fp16 could overflow intermediates finite in the original.
+instruction_ref strip_scale_views(instruction_ref ins)
+{
+    while(
+        contains({"broadcast", "multibroadcast", "contiguous", "squeeze", "unsqueeze", "transpose"},
+                 ins->name()))
+        ins = ins->inputs().front();
+    return ins;
+}
+
+argument eval_collapsed_scale(instruction_ref ins)
+{
+    ins = strip_scale_views(ins);
+    std::optional<shape::type_t> convert_to_type;
+    if(ins->name() == "convert")
+    {
+        convert_to_type = ins->get_shape().type();
+        ins             = strip_scale_views(ins->inputs().front());
+    }
+    auto data     = ins->eval();
+    const auto& s = data.get_shape();
+    if(s.broadcasted())
+    {
+        auto lens           = s.lens();
+        const auto& strides = s.strides();
+        for(std::size_t i = 0; i < lens.size(); ++i)
+        {
+            if(strides[i] == 0)
+                lens[i] = 1;
+        }
+        data = data.reshape(shape{s.type(), lens, strides});
+    }
+    if(convert_to_type.has_value() and data.get_shape().type() != *convert_to_type)
+        data = data.convert(*convert_to_type);
+    return data;
+}
+
+bool folded_scale_overflows(const std::vector<instruction_ref>& scales, instruction_ref out_scale)
+{
+    // For 8-bit inputs |x - zero_point| can reach 255. Even a finite half ratio
+    // can then produce infinities that cancel to NaN in add.
+    const auto divisor = eval_collapsed_scale(out_scale).at<half>();
+    return std::any_of(scales.begin(), scales.end(), [=](instruction_ref scale) {
+        const auto data   = eval_collapsed_scale(scale);
+        const auto values = data.get<half>();
+        std::unordered_set<float> seen;
+        return std::any_of(values.begin(), values.end(), [&](half x) {
+            if(not seen.insert(static_cast<float>(x)).second)
+                return false;
+            const float ratio = x / divisor;
+            return std::abs(ratio) * 255 > std::numeric_limits<half>::max();
+        });
+    });
+}
+
+// Copy dq with its scale divided by out_scale and replay the ops between dq and op_arg in
+// `type`. Skip all converts between dq and op_arg so the replayed math stays in `type`
+// (avoiding narrowing back to fp16 or mixing precision when folding into float).
 instruction_ref requantize_input(module& m,
                                  instruction_ref dq,
                                  instruction_ref scale,
@@ -474,6 +531,21 @@ void replace_with_unit_scale(module& m, instruction_ref q, instruction_ref x)
     inputs[1]   = m.insert_instruction(
         q, make_op("multibroadcast", {{"out_lens", x->get_shape().lens()}}), one);
     m.replace_instruction(q, q->get_operator(), inputs);
+}
+
+// Rescale an already-dequantized branch in float without folding out_scale into dq, so dq keeps
+// its original fp16 rounding while avoiding overflow in the folded scale ratio or intermediates.
+instruction_ref rescale_fp16_overflow_input(module& m,
+                                            instruction_ref pos,
+                                            instruction_ref op_arg,
+                                            instruction_ref out_scale)
+{
+    auto val         = convert_to(m, pos, op_arg, shape::float_type);
+    auto out_f       = convert_to(m, pos, out_scale, shape::float_type);
+    const auto& lens = val->get_shape().lens();
+    if(out_f->get_shape().lens() != lens)
+        out_f = m.insert_instruction(pos, make_op("multibroadcast", {{"out_lens", lens}}), out_f);
+    return m.insert_instruction(pos, make_op("div"), val, out_f);
 }
 
 // Rewrites the QLinearAdd/QLinearConcat pattern quantizelinear(op(dq(xi, si, zi)...), s, z) to
@@ -532,7 +604,8 @@ struct match_find_quantizable_add_concat
         out_scale   = materialize_constant(m, out_scale);
         auto shapes = to_shapes(scales);
         shapes.push_back(out_scale->get_shape());
-        auto type = compute_common_types(shapes);
+        auto type      = compute_common_types(shapes);
+        bool overflows = type == shape::half_type and folded_scale_overflows(scales, out_scale);
         std::vector<instruction_ref> inputs;
         std::transform(
             branches.begin(),
@@ -540,6 +613,8 @@ struct match_find_quantizable_add_concat
             op->inputs().begin(),
             std::back_inserter(inputs),
             [&](const auto& b, auto arg) {
+                if(overflows)
+                    return rescale_fp16_overflow_input(m, q, arg, out_scale);
                 return requantize_input(
                     m, b.instructions["dq"], b.instructions["scale"], out_scale, arg, type);
             });

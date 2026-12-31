@@ -24,6 +24,7 @@
  */
 #include <migraphx/gpu/compiler.hpp>
 #include <migraphx/gpu/context.hpp>
+#include <migraphx/gpu/device_name.hpp>
 #include <migraphx/gpu/compile_hip_code_object.hpp>
 #include <migraphx/gpu/compile_hip.hpp>
 #include <migraphx/gpu/compile_gen.hpp>
@@ -188,7 +189,7 @@ struct direct_conv_problem
         return from_value(inputs,
                           v,
                           device.get_max_shared_memory_per_block(),
-                          starts_with(device.get_gfx_name(), "gfx12"));
+                          supports_direct_conv_buffer_loads(device.get_gfx_name()));
     }
 
     // Tuning cache key: stride, dilation and padding change the halo and indexing
@@ -685,8 +686,67 @@ struct direct_conv_solutions
         }
     }
 
-    void add_default()
+    // Split the reduction across waves until there are enough threads for the device.
+    void split_channels(direct_conv_config& c, std::size_t max_split, std::size_t target) const
     {
+        const auto threads = problem.num_blocks(c) * c.lanes();
+        while(c.csplit < max_split and threads * c.csplit < target and
+              problem.in_channels() % (2 * c.csplit) == 0)
+            c.csplit *= 2;
+    }
+
+    // Four-row runs that fit in one wave can split the reduction over up to eight waves.
+    void add_stride2_channel_runs()
+    {
+        direct_conv_config c{1, wave, 1, 4, 8, 8, 1, 1, true, true};
+        if(problem.row_runs(c) > wave or problem.in_channels() % 8 != 0)
+            c.nrows = 2;
+        // On large inputs group blocks that reuse the same patch of the input.
+        c.k_fastest = problem.inputs.front().bytes() > (std::size_t{1} << 23);
+        c.raster    = not c.k_fastest;
+        if(c.k_fastest)
+            c.tile_h = 2;
+        split_channels(c, c.nrows == 4 ? 8 : 4, max_threads / 2);
+        c.split_store = c.csplit > 1;
+        // Interleave four waves over consecutive channels to keep their weight reads close.
+        c.tile_c = c.csplit == 4 ? 1 : problem.in_channels() / c.csplit;
+        add(c);
+    }
+
+    // On gfx1200 and gfx1201, use wider vectors when there are enough output elements to keep
+    // the device busy. For large outputs, one row per lane needs fewer lane copies.
+    void add_gfx12_stride2_channel_runs()
+    {
+        const auto outputs = problem.inputs.back().elements();
+        const bool wide    = outputs > 2 * max_threads;
+        const auto kvec    = wide ? 16u : 8u;
+        const auto rows    = outputs > 4 * max_threads ? 1u : 2u;
+        direct_conv_config c{1, wave, 1, rows, kvec, kvec, 1, 1, true, true};
+        c.raster = true;
+        split_channels(c, 8, wide ? max_threads / 2 : max_threads / 4);
+        c.split_store = c.csplit > 1 and rows > 1;
+        // With eight copies, let each wave read a contiguous run of input channels.
+        c.k_fastest = not wide and c.csplit < 8;
+        c.tile_c    = c.k_fastest or rows == 1 ? 1 : problem.in_channels() / c.csplit;
+        add(c);
+    }
+
+    void add_default(const context& ctx)
+    {
+        const auto& gfx  = ctx.get_current_device().get_gfx_name();
+        const bool gfx12 = contains({"gfx1200", "gfx1201"}, gfx);
+        if((gfx12 or contains({"gfx1100", "gfx1151"}, gfx)) and
+           problem.stride == std::vector<std::size_t>{2, 2} and problem.row_taps() == 3 and
+           problem.taps() == 9 and problem.inputs[1].strides().front() == 1 and
+           problem.inputs.front().standard() and problem.dilation == std::vector<std::size_t>{1, 1})
+        {
+            if(gfx12 and problem.inputs.front().bytes() <= (std::size_t{1} << 23))
+                add_gfx12_stride2_channel_runs();
+            else
+                add_stride2_channel_runs();
+            if(not solutions.empty())
+                return;
+        }
         if(problem.out_channels() <= 8)
             add_few_outputs();
         else
@@ -758,7 +818,7 @@ struct direct_conv_compiler : compiler<direct_conv_compiler>
         else
         {
             direct_conv_solutions solutions{problem, wave, device_threads(ctx)};
-            solutions.add_default();
+            solutions.add_default(ctx);
             if(solutions.solutions.empty())
                 MIGRAPHX_THROW("direct_conv: no valid configuration");
             config = from_value<direct_conv_config>(solutions.solutions.front());
@@ -829,7 +889,7 @@ struct direct_conv_compiler : compiler<direct_conv_compiler>
         if(exhaustive)
             solutions.add_exhaustive();
         else
-            solutions.add_default();
+            solutions.add_default(ctx);
         tc.solutions = std::move(solutions.solutions);
         return tc;
     }

@@ -23,7 +23,6 @@
  */
 #include <algorithm>
 #include <array>
-#include <limits>
 #include <tuple>
 #include <migraphx/dfor.hpp>
 #include <migraphx/matcher.hpp>
@@ -32,6 +31,7 @@
 #include <migraphx/ranges.hpp>
 #include <migraphx/shape_transform_descriptor.hpp>
 #include <migraphx/gpu/prefuse_ops.hpp>
+#include <migraphx/gpu/device_name.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/gpu/gemm_softmax_gemm.hpp>
 #include <migraphx/register_op.hpp>
@@ -52,7 +52,6 @@ MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_ENABLE_WINOGRAD);
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_WINOGRAD_FP32_SSTORE);
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_DISABLE_WINOGRAD);
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_WINOGRAD_FULL_TRANSFORM);
-MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_DISABLE_CONV3X3S2);
 
 namespace {
 
@@ -374,14 +373,14 @@ struct direct_conv_traits
 };
 
 // The kernel reads a standard-layout input from global memory on devices whose buffer loads
-// return zero out of range in the format it builds, which gfx12 has, when its 32-bit padding
-// offsets cover the input. Standard fp32 weights are then read from global memory too.
+// return zero out of range and whose 32-bit padding offsets cover the input.
+// Standard fp32 weights are then read from global memory too.
 bool direct_conv_reads_input(const std::string& gfx_name,
                              const shape& x_shape,
                              const shape& w_shape)
 {
-    return starts_with(gfx_name, "gfx12") and x_shape.standard() and w_shape.standard() and
-           x_shape.bytes() <= (std::size_t{1} << 30);
+    return supports_direct_conv_buffer_loads(gfx_name) and x_shape.standard() and
+           w_shape.standard() and x_shape.bytes() <= (std::size_t{1} << 30);
 }
 
 // Where the kernel reads constant fp32 3x3 weights from global memory, its lanes compute 16
@@ -1302,98 +1301,6 @@ void find_direct_convolutions(module_pass_manager& mpm, const context& ctx, dire
                                 .compute_units = std::max<std::size_t>(compute_units, 1)});
 }
 
-// FP32 3x3 stride-2 padding-1 convolution as a direct convolution (kernels/conv3x3s2.hpp).
-// Inputs are the NCHW activation and the transposed, zero-padded weight [C, 9, KPAD].
-struct conv3x3s2
-{
-    std::size_t out_channels = 0;
-
-    template <class Self, class F>
-    static auto reflect(Self& self, F f)
-    {
-        return pack(f(self.out_channels, "out_channels"));
-    }
-
-    std::string name() const { return "gpu::conv3x3s2"; }
-
-    shape compute_shape(std::vector<shape> inputs) const
-    {
-        check_shapes{inputs, *this}.has(2);
-        const auto& x_lens = inputs.front().lens();
-        return {inputs.front().type(), {x_lens[0], out_channels, x_lens[2] / 2, x_lens[3] / 2}};
-    }
-};
-MIGRAPHX_REGISTER_OP(conv3x3s2);
-
-// [K, C, 3, 3] -> [C, 9, KPAD] with tap = r*3 + s: the kernel reads the TK weights of one
-// (channel, tap) as one contiguous block, the same for every lane. KPAD rounds K up to 16 so
-// every TK (8 or 16) divides it; the extra channels are 0 and are never stored.
-literal compute_conv3x3s2_weights(const argument& w_arg)
-{
-    const auto& lens        = w_arg.get_shape().lens(); // [K, C, 3, 3]
-    const std::size_t out_c = lens[0];
-    const std::size_t in_c  = lens[1];
-    const std::size_t kpad  = (out_c + 15) / 16 * 16;
-    std::vector<float> wt(in_c * 9 * kpad, 0.0f);
-    w_arg.visit([&](auto w) {
-        for(std::size_t k = 0; k < out_c; ++k)
-            for(std::size_t c = 0; c < in_c; ++c)
-                for(std::size_t t = 0; t < 9; ++t)
-                    wt[(c * 9 + t) * kpad + k] = static_cast<float>(w[(k * in_c + c) * 9 + t]);
-    });
-    return literal{shape{shape::float_type, {in_c, 9, kpad}}, wt};
-}
-
-// Measured on the YOLO26n stride-2 shapes (640x480 down to 40x30 input) against rocmlirTriton:
-// 1.4-3.7x faster from 16 input channels up, slower with 3, so few-channel inputs stay on
-// rocmlirTriton.
-MIGRAPHX_PRED_MATCHER(conv_3x3s2_fp32, instruction_ref ins)
-{
-    if(ins->name() != "convolution")
-        return false;
-    auto v = ins->get_operator().to_value();
-    // Other padding modes place the padding differently from the kernel's fixed leading 1
-    if(v.at("group").to<std::size_t>() != 1 or v.at("padding_mode").to<int>() != 0)
-        return false;
-    auto all_equal = [&](const char* key, std::size_t x) {
-        return all_of(v.at(key), [&](const value& e) { return e.to<std::size_t>() == x; });
-    };
-    if(not all_equal("stride", 2) or not all_equal("dilation", 1) or not all_equal("padding", 1))
-        return false;
-    const auto& x_s = ins->inputs().front()->get_shape();
-    const auto& w_s = ins->inputs().back()->get_shape();
-    if(x_s.dynamic() or w_s.dynamic() or x_s.type() != shape::float_type)
-        return false;
-    if(x_s.lens().size() != 4 or w_s.lens().size() != 4 or w_s.lens()[2] != 3 or w_s.lens()[3] != 3)
-        return false;
-    const auto& xl = x_s.lens();
-    const auto& xs = x_s.strides();
-    if(xl[1] < 8 or xl[2] % 2 != 0 or xl[3] % 2 != 0)
-        return false;
-    // The kernel addresses the input with 32-bit signed byte offsets
-    if(x_s.bytes() > std::numeric_limits<int32_t>::max())
-        return false;
-    if(xs[3] != 1 or xs[2] != xl[3] or not ins->get_shape().standard())
-        return false;
-    if(not ins->inputs().back()->can_eval())
-        return false;
-    return not enabled(MIGRAPHX_DISABLE_CONV3X3S2{});
-}
-
-struct find_conv3x3s2
-{
-    auto matcher() const { return conv_3x3s2_fp32(); }
-
-    void apply(module& m, const match::matcher_result& r) const
-    {
-        auto ins     = r.result;
-        auto weights = ins->inputs().back();
-        auto wt      = m.add_literal(compute_conv3x3s2_weights(weights->eval()));
-        m.replace_instruction(
-            ins, conv3x3s2{weights->get_shape().lens()[0]}, ins->inputs().front(), wt);
-    }
-};
-
 void inline_group_sub_module(module_pass_manager& mpm)
 {
     auto& m = mpm.get_module();
@@ -1413,15 +1320,10 @@ void inline_group_sub_module(module_pass_manager& mpm)
 void prefuse_ops::apply(module_pass_manager& mpm) const
 {
     const auto& device_name = ctx == nullptr ? "" : ctx->get_current_device().get_gfx_name();
-    const bool is_navi = starts_with(device_name, "gfx11") or starts_with(device_name, "gfx12");
-    // The F(2,3) winograd kernel uses gfx12 wave32 WMMA + the gfx12 buffer SRD
-    // format, so it is gfx12-only. On gfx12 it is enabled by default and the
-    // matcher's perf heuristic decides per-shape; MIGRAPHX_ENABLE_WINOGRAD
-    // forces it on for every eligible shape (heuristic bypass). Running here
-    // (after layout_convolution) means winograd inherits the layout that pass
-    // chose and replaces the convolution in place via its layout-matching
-    // compute_shape.
-    const bool supports_winograd = device_name == "gfx1151" or starts_with(device_name, "gfx12");
+    const bool is_gfx12     = starts_with(device_name, "gfx12");
+    const bool is_navi      = starts_with(device_name, "gfx11") or is_gfx12;
+    // Run Winograd after layout_convolution so it inherits the selected layout.
+    const bool supports_winograd = device_name == "gfx1151" or is_gfx12;
     match::find_matches(mpm, find_gemm_softmax_gemm{enable_attention});
     // On gfx9 the depthwise convolutions would otherwise run on MLIR, which is several times slower
     // for channels-last
@@ -1431,14 +1333,12 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
             mpm.get_module(),
             find_channelwise_convolution{
                 .max_lds_bytes = ctx->get_current_device().get_max_shared_memory_per_block()});
-    // The direct kernel's heuristics are measured on gfx12 and gfx94x; other devices run it
-    // only when forced on. A forced kernel takes every convolution it supports ahead of
-    // winograd. Otherwise only the convolutions it reads from global memory go ahead of
-    // winograd, which it beats there; winograd then keeps the 3x3 convolutions its heuristic
-    // picks, which the staged kernel only ties.
-    const bool direct_conv_enabled = ctx != nullptr and not disable_direct_conv and
-                                     (enable_direct_conv or starts_with(device_name, "gfx12") or
-                                      starts_with(device_name, "gfx94"));
+    // A forced kernel takes every supported convolution. Otherwise the direct kernel
+    // gets first pick only when it can read the input from global memory.
+    const bool direct_conv_enabled =
+        ctx != nullptr and not disable_direct_conv and
+        (enable_direct_conv or supports_direct_conv_buffer_loads(device_name) or
+         starts_with(device_name, "gfx94"));
     if(direct_conv_enabled)
         find_direct_convolutions(mpm,
                                  *ctx,
@@ -1447,7 +1347,6 @@ void prefuse_ops::apply(module_pass_manager& mpm) const
     if(supports_winograd)
     {
         match::find_matches(mpm.get_module(), find_winograd_f23{});
-        match::find_matches(mpm.get_module(), find_conv3x3s2{});
         mpm.run_pass(dead_code_elimination{});
     }
     if(direct_conv_enabled and not enable_direct_conv)

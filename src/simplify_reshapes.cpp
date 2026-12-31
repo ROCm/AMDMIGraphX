@@ -1776,7 +1776,7 @@ struct find_gather
     {
         return match::name("gather")(
             match::none_of(match::is_constant()),
-            match::args(match::any().bind("data"), match::is_constant().bind("indices")));
+            match::args(match::static_shape().bind("data"), match::is_constant().bind("indices")));
     }
 
     void apply(module& m, const match::matcher_result& r) const
@@ -1944,6 +1944,9 @@ struct find_gather_slice_concat
         auto gather_op_axis = gather_ins->get_operator().to_value().at("axis").to<int64_t>();
         auto data_ins       = gather_ins->inputs().at(0);
         auto indices_ins    = gather_ins->inputs().at(1);
+        // A gather of fixed rows can have a static output while its data is still dynamic.
+        if(data_ins->get_shape().dynamic())
+            return;
 
         const auto& data_lens = data_ins->get_shape().lens();
         if(data_lens.empty())

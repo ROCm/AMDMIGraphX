@@ -3241,10 +3241,10 @@ struct find_neg_unit_ops
 {
     auto matcher() const
     {
-        auto mul_neg_1 = match::name("mul")(
-            match::either_arg(0, 1)(match::has_value(-1.0f), match::any().bind("x")));
-        auto div_neg_1 =
-            match::name("div")(match::args(match::any().bind("x"), match::has_value(-1.0f)));
+        auto mul_neg_1 = match::name("mul")(match::either_arg(0, 1)(
+            match::has_value(-1.0f, {.atol = 0, .rtol = 0}), match::any().bind("x")));
+        auto div_neg_1 = match::name("div")(
+            match::args(match::any().bind("x"), match::has_value(-1.0f, {.atol = 0, .rtol = 0})));
         auto sub_0 = match::name("sub")(
             match::args(match::has_value(0.0f, {.atol = 0, .rtol = 0}), match::any().bind("x")));
         return match::any_of(mul_neg_1, div_neg_1, sub_0);

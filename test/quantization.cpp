@@ -1335,4 +1335,63 @@ TEST_CASE(test_op_capture)
     EXPECT(migraphx::verify::verify_rms_range(vec, cap_vec));
 }
 
+TEST_CASE(quantize_bf16_preserves_near_one_mul_and_selu)
+{
+    // Reproducer from #5491: Mul(Relu(x), 1.0507) must keep the multiply after quantize_bf16.
+    {
+        migraphx::program p;
+        auto* mm = p.get_main_module();
+        migraphx::shape s{migraphx::shape::float_type, {1, 1}};
+        auto x = mm->add_parameter("x", s);
+        auto r = mm->add_instruction(migraphx::make_op("relu"), x);
+        auto k = mm->add_literal(migraphx::literal{s, {1.0507f}});
+        mm->add_instruction(migraphx::make_op("mul"), r, k);
+
+        migraphx::quantize_bf16(p);
+        p.compile(migraphx::make_target("ref"));
+
+        std::vector<float> x_data = {4.0f};
+        migraphx::parameter_map pp;
+        pp["x"]  = migraphx::argument(s, x_data.data());
+        auto res = p.eval(pp).back();
+        std::vector<float> out;
+        res.visit([&](auto v) { out.assign(v.begin(), v.end()); });
+        // bf16(1.0507) == 1.046875, 4.0 * 1.046875 == 4.1875 (was 4.0 when Mul was dropped).
+        EXPECT(migraphx::verify::allclose(
+            out, std::vector<float>{4.1875f}, {.atol = 1e-4, .rtol = 1e-4}));
+    }
+
+    // SELU lowering: gamma * (max(0, x) + min(0, alpha * (exp(x) - 1))) through quantize_bf16.
+    {
+        migraphx::program p;
+        auto* mm = p.get_main_module();
+        migraphx::shape s{migraphx::shape::float_type, {7}};
+        auto x          = mm->add_parameter("x", s);
+        auto zero       = mm->add_literal(migraphx::literal{s, std::vector<float>(7, 0.0f)});
+        auto one        = mm->add_literal(migraphx::literal{s, std::vector<float>(7, 1.0f)});
+        auto alpha      = mm->add_literal(migraphx::literal{s, std::vector<float>(7, 1.67326324f)});
+        auto gamma      = mm->add_literal(migraphx::literal{s, std::vector<float>(7, 1.05070099f)});
+        auto pos        = mm->add_instruction(migraphx::make_op("max"), zero, x);
+        auto ex         = mm->add_instruction(migraphx::make_op("exp"), x);
+        auto exm1       = mm->add_instruction(migraphx::make_op("sub"), ex, one);
+        auto scaled_neg = mm->add_instruction(migraphx::make_op("mul"), alpha, exm1);
+        auto neg        = mm->add_instruction(migraphx::make_op("min"), zero, scaled_neg);
+        auto combined   = mm->add_instruction(migraphx::make_op("add"), pos, neg);
+        mm->add_instruction(migraphx::make_op("mul"), gamma, combined);
+
+        migraphx::quantize_bf16(p);
+        p.compile(migraphx::make_target("ref"));
+
+        std::vector<float> x_data = {-2.0f, 1.0f, 8.0f, 17.0f, 20.0f, 50.0f, 89.0f};
+        migraphx::parameter_map pp;
+        pp["x"]  = migraphx::argument(s, x_data.data());
+        auto res = p.eval(pp).back();
+        std::vector<float> out;
+        res.visit([&](auto v) { out.assign(v.begin(), v.end()); });
+        // Positive branch must reflect gamma (~1.046875 in bf16), not identity x.
+        std::vector<float> gold = {-1.515625f, 1.046875f, 8.375f, 17.75f, 20.875f, 52.25f, 93.0f};
+        EXPECT(migraphx::verify::allclose(out, gold, {.atol = 0.01, .rtol = 0.01}));
+    }
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

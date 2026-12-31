@@ -1,7 +1,7 @@
 #####################################################################################
 # The MIT License (MIT)
 #
-# Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -47,6 +47,11 @@ def test_create_shape_broadcast():
     assert s.broadcasted()
     assert s.lens() == [1, 64, 3, 3]
     assert s.strides() == [0, 1, 0, 0]
+
+
+def test_create_shape_scalar():
+    s = migraphx.shape(type='float', lens=[], strides=[])
+    assert s == migraphx.shape(type='float', lens=[1], strides=[0])
 
 
 def test_create_shape_type():
@@ -102,6 +107,7 @@ def test_type_enum():
 if __name__ == "__main__":
     test_create_shape()
     test_create_shape_broadcast()
+    test_create_shape_scalar()
     test_create_shape_type()
     test_create_dyn_dims()
     test_create_dyn_shape()

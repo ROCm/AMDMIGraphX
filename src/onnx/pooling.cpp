@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -34,6 +34,13 @@ namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
 namespace onnx {
 
+static bool has_dynamic_spatial_dims(const shape& s)
+{
+    return s.dynamic() and std::any_of(s.dyn_dims().cbegin() + 2,
+                                       s.dyn_dims().cend(),
+                                       [](const auto& dd) { return not dd.is_fixed(); });
+}
+
 value handle_pooling_values(const op_desc& opd,
                             onnx_parser::node_info info,
                             const shape& in_shape,
@@ -43,9 +50,7 @@ value handle_pooling_values(const op_desc& opd,
     if(starts_with(opd.onnx_name, "Global") or starts_with(opd.onnx_name, "QLinearGlobal"))
     {
         // if spatial dimensions are dynamic use dyn_global flag
-        if(in_shape.dynamic() and std::any_of(in_shape.dyn_dims().cbegin() + 2,
-                                              in_shape.dyn_dims().cend(),
-                                              [](const auto& dd) { return not dd.is_fixed(); }))
+        if(has_dynamic_spatial_dims(in_shape))
         {
             values["dyn_global"] = true;
             values["lengths"]    = std::vector<size_t>();
@@ -175,7 +180,7 @@ instruction_ref add_pooling_op(const op_desc& opd, onnx_parser::node_info info, 
         auto auto_pad = to_upper(info.attributes["auto_pad"].s());
         // don't use the given padding sizes, if any
         // values["padding"].clear();
-        if(in_shape.dynamic())
+        if(has_dynamic_spatial_dims(in_shape))
         {
             // set padding_mode to trigger auto padding at runtime
             bool is_same_upper     = (auto_pad.find("SAME_UPPER") != std::string::npos);
@@ -190,7 +195,7 @@ instruction_ref add_pooling_op(const op_desc& opd, onnx_parser::node_info info, 
                                   values,
                                   values["lengths"].to_vector<std::size_t>(),
                                   values["dilations"].to_vector<std::size_t>(),
-                                  in_shape.lens(),
+                                  in_shape.max_lens(),
                                   paddings);
             values["padding"] = paddings;
             // default padding_mode indicates that padding sizes are not calculated dynamically
@@ -204,7 +209,7 @@ instruction_ref add_pooling_op(const op_desc& opd, onnx_parser::node_info info, 
 
     if(not slice_start.empty())
     {
-        if(in_shape.dynamic())
+        if(has_dynamic_spatial_dims(in_shape))
         {
             MIGRAPHX_THROW(
                 "PARSE_POOLING: asymmetric padding not supported for dynamic input shape");
@@ -216,7 +221,7 @@ instruction_ref add_pooling_op(const op_desc& opd, onnx_parser::node_info info, 
         shape padded_shape = pad.compute_shape({l0->get_shape()});
 
         // make an op just to get its output shape
-        auto out_lens = make_op("pooling", values).compute_shape({padded_shape}).lens();
+        auto out_lens = make_op("pooling", values).compute_shape({padded_shape}).max_lens();
         // compute slice_end information
         slice_end.resize(slice_start.size());
         std::transform(out_lens.begin() + 2,

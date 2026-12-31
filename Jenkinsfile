@@ -146,10 +146,12 @@ def cmake_build = { bconf ->
     }
 }
 
-def setCommitStatus(String sha, String state, String context, String description = '') {
+// failOnError: throw on an HTTP error instead of ignoring it, so the caller can retry.
+def setCommitStatus(String sha, String state, String context, String description = '', boolean failOnError = false) {
     def GITHUB_API_URL="https://api.github.com/repos/ROCm/AMDMIGraphX/statuses/${sha}"
+    def failFlag = failOnError ? '--fail' : ''
     withCredentials([usernamePassword(credentialsId: "${env.migraphx_ci_creds}", usernameVariable: 'USERNAME', passwordVariable: 'TOKEN')]) {
-        sh """curl -L \
+        sh """curl -L ${failFlag} --connect-timeout 10 --max-time 60 \
               -X POST \
               -H "Accept: application/vnd.github+json" \
               -H "Authorization: Bearer \$TOKEN" \
@@ -343,10 +345,226 @@ def setupstaticdriver = {
     unstash 'migraphx-static-driver'
 }
 
-pipeline {
-    agent {
-        label "(rocmtest || migraphx)"
+// ---- PR approval gate: fork and Dependabot PRs ---------------------------------------------
+// A PR from a fork runs only after a maintainer has approved it on GitHub. It is the same
+// approval that lets the PR's GitHub Actions run, so one approval covers both CIs:
+//   - "Approve and run" on the PR's GitHub Actions run, when GitHub held it for approval, or
+//   - "Re-run all jobs" on the PR's GitHub Actions ci run, when GitHub did not hold it.
+// Either creates a new attempt of the ci run, triggered by the maintainer. Both need write
+// access, so the PR author cannot approve their own PR. Every new commit needs a new approval.
+// PRs from branches of this repository, and forks by org members and collaborators, run
+// without approval, as in GitHub Actions.
+//
+// Dependabot PRs come from branches of this repository but run only after an owner, member or
+// collaborator approves the PR in a review (see trustedApprover()).
+//
+// The gate always checks the commit this build checks out (the revision branch indexing pinned
+// it to), never the PR's current head, so approving a newer commit cannot release an older one.
+//
+// A waiting build holds no executor: every GATE_POLL_MINUTES it checks GitHub on any node for a
+// few seconds. It stops as NOT_BUILT when the PR is closed or gets a newer commit (Jenkins
+// builds that commit separately), and gives up GATE_MAX_WAIT_HOURS after the build started. Fork
+// and Dependabot PRs show the gate's state in the "Jenkins - CI gate" commit status.
+//
+// If GitHub can't be reached GATE_API_ERRORS_BEFORE_FALLBACK times in a row, a PR from a branch
+// of this repository (not Dependabot) runs anyway, since it needs no approval; fork and
+// Dependabot PRs keep waiting.
+//
+// "Restart from Stage" skips the gate; see ciAllowed().
+GITHUB_REPO = 'ROCm/AMDMIGraphX'
+GATE_NODE_LABEL = '(rocmtest || migraphx)'
+GATE_STATUS_CONTEXT = 'Jenkins - CI gate'
+GATE_POLL_MINUTES = 10
+GATE_MAX_WAIT_HOURS = 168
+GATE_API_ERRORS_BEFORE_FALLBACK = 3
+TRUSTED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR']
+DEPENDABOT_LOGIN = 'dependabot[bot]'
+
+def githubGet(String path) {
+    def response = ''
+    withCredentials([usernamePassword(credentialsId: "${env.migraphx_ci_creds}", usernameVariable: 'USERNAME', passwordVariable: 'TOKEN')]) {
+        response = sh(returnStdout: true, script: """
+            curl -sSf -L --retry 3 --connect-timeout 10 --max-time 60 \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer \$TOKEN" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "https://api.github.com/repos/${GITHUB_REPO}/${path}"
+        """).trim()
     }
+    return response
+}
+
+@NonCPS
+def parsePullRequest(String text) {
+    def pr = new groovy.json.JsonSlurper().parseText(text)
+    return [
+        state        : pr.state as String,
+        headSha      : pr.head?.sha as String,
+        headRepo     : pr.head?.repo?.full_name as String,  // null when the fork was deleted
+        author       : pr.user?.login as String,
+        trustedAuthor: TRUSTED_ASSOCIATIONS.contains(pr.author_association),
+    ]
+}
+
+// The owner, member or collaborator whose latest review approves the PR, or null. Comments
+// don't change a reviewer's state; a later "changes requested" or a dismissal does.
+@NonCPS
+def trustedApprover(String text) {
+    def latest = [:]
+    (new groovy.json.JsonSlurper().parseText(text) ?: []).each { review ->
+        if (TRUSTED_ASSOCIATIONS.contains(review.author_association) &&
+                ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].contains(review.state)) {
+            latest[review.user?.login as String] = review.state as String
+        }
+    }
+    return latest.find { it.value == 'APPROVED' }?.key
+}
+
+// The maintainer who approved or re-ran a GitHub Actions ci run of this commit from this fork,
+// or null. GitHub reports a run that waits for approval as completed / action_required.
+@NonCPS
+def githubActionsApprover(String text, String author, String headRepo) {
+    def runs = new groovy.json.JsonSlurper().parseText(text).workflow_runs ?: []
+    def approved = runs.find { run ->
+        run.head_repository?.full_name == headRepo &&
+            run.conclusion != 'action_required' && (run.run_attempt ?: 1) > 1 &&
+            run.triggering_actor?.login && run.triggering_actor.login != author
+    }
+    return approved?.triggering_actor?.login as String
+}
+
+// [action: 'run' | 'wait' | 'stop', notify: bool, reason: ...] for the PR build of commit `sha`.
+// `notify` posts the decision as the "Jenkins - CI gate" commit status.
+def gateDecision(String sha) {
+    def pr = parsePullRequest(githubGet("pulls/${env.CHANGE_ID}"))
+    if (pr.state != 'open') {
+        return [action: 'stop', notify: false, reason: 'PR is closed']
+    }
+    if (pr.headSha != sha) {
+        return [action: 'stop', notify: false, reason: "PR has a newer commit ${pr.headSha}, built separately"]
+    }
+    if (pr.author == DEPENDABOT_LOGIN) {
+        def reviewer = trustedApprover(githubGet("pulls/${env.CHANGE_ID}/reviews?per_page=100"))
+        return reviewer
+            ? [action: 'run', notify: true, reason: "Dependabot PR approved by ${reviewer}"]
+            : [action: 'wait', notify: true, reason: 'Dependabot PR: waiting for a maintainer to approve the PR']
+    }
+    if (pr.headRepo == GITHUB_REPO) {
+        return [action: 'run', notify: false, reason: 'PR from a branch of this repository']
+    }
+    if (pr.trustedAuthor) {
+        return [action: 'run', notify: true, reason: 'Fork PR by an org member or collaborator']
+    }
+    def runs = githubGet("actions/workflows/ci.yaml/runs?event=pull_request&head_sha=${pr.headSha}&per_page=20")
+    def approver = githubActionsApprover(runs, pr.author, pr.headRepo)
+    return approver
+        ? [action: 'run', notify: true, reason: "Fork PR approved by ${approver}"]
+        : [action: 'wait', notify: true, reason: 'Fork PR: waiting for a maintainer to approve its GitHub Actions ci run']
+}
+
+// Whether the stages after the CI gate may run. "Restart from Stage" skips the gate, so CI_RUN
+// is unset then: allow that only for branch builds and PRs from branches of this repository,
+// so a restart can never run unapproved fork code. A fork PR restart ends as NOT_BUILT; rebuild
+// the PR instead, and the gate lets it through at once if its commit is approved.
+def ciAllowed() {
+    if (env.CI_RUN != null) {
+        return env.CI_RUN == 'true'
+    }
+    if (env.CHANGE_FORK) {
+        echo 'CI gate: "Restart from Stage" skips the gate, so it is not allowed for fork PRs. Rebuild the PR instead.'
+        currentBuild.result = 'NOT_BUILT'
+        env.CI_RUN = 'false'
+        return false
+    }
+    return true
+}
+
+// Posts the gate's commit status, trying 3 times. Returns whether it was posted. A failure must
+// neither fail nor hold the build: a waiting build posts again on its next check.
+def postGateStatus(String sha, String state, String description) {
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        try {
+            setCommitStatus(sha, state, GATE_STATUS_CONTEXT, description, true)
+            return true
+        } catch (InterruptedException ex) {
+            throw ex   // aborted
+        } catch (Exception ex) {
+            echo "CI gate: could not post the commit status (attempt ${attempt} of 3): ${ex.message}"
+            if (attempt < 3) {
+                sleep(time: 10, unit: 'SECONDS')
+            }
+        }
+    }
+    return false
+}
+
+// Waits until this build may run; returns the final decision.
+def ciGate() {
+    if (!env.CHANGE_ID) {
+        return [action: 'run', reason: "Branch build of ${env.BRANCH_NAME}"]
+    }
+
+    def sha = null
+    def posted = null
+    int apiErrors = 0
+    // Wall-clock deadline, so time spent waiting for a node or retrying GitHub counts too.
+    long deadline = currentBuild.startTimeInMillis + GATE_MAX_WAIT_HOURS * 3600L * 1000L
+    while (true) {
+        def decision = null
+        node(GATE_NODE_LABEL) {
+            try {
+                // This build's pinned commit. Not resolveSha(): with the pipeline-github plugin it
+                // returns the PR's current head, which may be a newer commit than the one built.
+                sha = sha ?: shaFromSCMRevisionAction()
+                if (!sha) {
+                    decision = [action: 'retry', notify: false, reason: 'Commit of this build not known yet']
+                    return
+                }
+                decision = gateDecision(sha)
+                apiErrors = 0
+                if (decision.notify && decision.reason != posted &&
+                        postGateStatus(sha, decision.action == 'run' ? 'success' : 'pending', decision.reason)) {
+                    posted = decision.reason
+                }
+            } catch (InterruptedException ex) {
+                throw ex   // aborted
+            } catch (Exception ex) {
+                // A GitHub API error must not fail the build, nor start a build that needs approval:
+                // check again soon. A PR from a branch of this repository needs no approval, so it
+                // runs after GATE_API_ERRORS_BEFORE_FALLBACK errors in a row (e.g. an expired token).
+                apiErrors++
+                echo "CI gate: could not check the PR (${apiErrors} error(s) in a row): ${ex.message}"
+                if (apiErrors >= GATE_API_ERRORS_BEFORE_FALLBACK && !env.CHANGE_FORK && env.CHANGE_AUTHOR != DEPENDABOT_LOGIN) {
+                    decision = [action: 'run', notify: false, reason: 'GitHub API unavailable; a PR from a branch of this repository needs no approval']
+                } else {
+                    decision = [action: 'retry', notify: false, reason: 'GitHub API error']
+                }
+            }
+        }
+        if (decision.action == 'run' || decision.action == 'stop') {
+            return decision
+        }
+        if (System.currentTimeMillis() >= deadline) {
+            def reason = "Gave up after waiting ${GATE_MAX_WAIT_HOURS}h: push a commit or rebuild"
+            if (sha && posted) {
+                node(GATE_NODE_LABEL) {
+                    if (!postGateStatus(sha, 'error', reason)) {
+                        echo 'CI gate: the gate status still shows the last state'
+                    }
+                }
+            }
+            return [action: 'stop', reason: reason]
+        }
+        def minutes = decision.action == 'retry' ? 1 : GATE_POLL_MINUTES
+        echo "CI gate: ${decision.reason}. Checking again in ${minutes} minute(s)."
+        sleep(time: minutes, unit: 'MINUTES')
+    }
+}
+
+pipeline {
+    // No pipeline-wide agent: a fork PR can wait days for approval in the CI gate and must not
+    // hold an executor meanwhile. Every stage that needs a node asks for its own.
+    agent none
 
     options {
         skipDefaultCheckout()
@@ -358,7 +576,28 @@ pipeline {
     }
 
     stages {
+        stage('CI gate') {
+            steps {
+                script {
+                    def decision = ciGate()
+                    echo "CI gate: ${decision.reason}"
+                    env.CI_RUN = decision.action == 'run' ? 'true' : 'false'
+                    if (env.CI_RUN == 'false') {
+                        currentBuild.result = 'NOT_BUILT'
+                    }
+                }
+            }
+        }
+
+        // Later stages run only if ciAllowed(), which also covers "Restart from Stage".
         stage('Check image') {
+            agent {
+                label "(rocmtest || migraphx)"
+            }
+            when {
+                beforeAgent true
+                expression { ciAllowed() }
+            }
             steps {
                 script {
                     autoSetGitStatus(credentialsId: "${env.migraphx_ci_creds}", gitHubContext: "Jenkins - Check image", account: 'ROCm', repo: 'AMDMIGraphX', description: 'Checking image', failureDescription: 'Failed to check image', successDescription: 'Image check succeeded') {
@@ -376,12 +615,21 @@ pipeline {
                     }
                 }
             }
+            post {
+                always {
+                    cleanWs()
+                }
+            }
         }
 
 
         stage('Build image') {
+            agent {
+                label "(rocmtest || migraphx)"
+            }
             when {
-                expression { env.IMAGE_EXISTS == 'false' || params.FORCE_DOCKER_IMAGE_BUILD }
+                beforeAgent true
+                expression { ciAllowed() && (env.IMAGE_EXISTS == 'false' || params.FORCE_DOCKER_IMAGE_BUILD) }
             }
             steps {
                 script {
@@ -403,10 +651,18 @@ pipeline {
                     }
                 }
             }
+            post {
+                always {
+                    cleanWs()
+                }
+            }
         }
 
 
         stage('Tests') {
+            when {
+                expression { ciAllowed() }
+            }
             parallel {
                 stage('All Targets Release') {
                     agent {
@@ -558,6 +814,13 @@ pipeline {
             }
         }
         stage('Check ORT image') {
+            agent {
+                label "(rocmtest || migraphx)"
+            }
+            when {
+                beforeAgent true
+                expression { ciAllowed() }
+            }
             steps {
                 script {
                     autoSetGitStatus(credentialsId: "${env.migraphx_ci_creds}", gitHubContext: "Jenkins - Check ORT image", account: 'ROCm', repo: 'AMDMIGraphX', description: 'Checking ORT image', failureDescription: 'Failed to check ORT image', successDescription: 'ORT image check succeeded') {
@@ -574,11 +837,20 @@ pipeline {
                     }
                 }
             }
+            post {
+                always {
+                    cleanWs()
+                }
+            }
         }
 
         stage('Build ORT image') {
+            agent {
+                label "(rocmtest || migraphx)"
+            }
             when {
-                expression { env.IMAGE_EXISTS_ORT == 'false' || params.FORCE_DOCKER_IMAGE_BUILD }
+                beforeAgent true
+                expression { ciAllowed() && (env.IMAGE_EXISTS_ORT == 'false' || params.FORCE_DOCKER_IMAGE_BUILD) }
             }
             steps {
                 script {
@@ -600,9 +872,17 @@ pipeline {
                     }
                 }
             }
+            post {
+                always {
+                    cleanWs()
+                }
+            }
         }
 
         stage('ONNX Runtime Tests') {
+            when {
+                expression { ciAllowed() }
+            }
             parallel {
                 stage('ONNX Runtime Tests') {
                     agent {
@@ -642,12 +922,6 @@ pipeline {
                     }
                 }
             }
-        }
-    }
-
-    post {
-        always {
-            cleanWs()
         }
     }
 }

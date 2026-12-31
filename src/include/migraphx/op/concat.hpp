@@ -58,7 +58,7 @@ struct concat
     {
         value normalize;
         normalize["axis"] = value::array{normalize_attribute::include_min};
-        return {{"normalize_axes", normalize}};
+        return {{"normalize_axes", normalize}, {"moves_data", true}};
     }
 
     std::string name() const { return "concat"; }

@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -103,9 +103,14 @@ MSGPACK_API_VERSION_NAMESPACE(MSGPACK_DEFAULT_API_NS)
                         o.via.array.ptr,
                         o.via.array.ptr + o.via.array.size,
                         [&](const msgpack::object& so) {
+                            // Only the first chunk was checked, and the union holds no bytes
+                            // for any other type
+                            if(so.type != msgpack::type::BIN)
+                                MIGRAPHX_THROW("msgpack: binary chunk array holds a non-binary "
+                                               "element");
                             bin.insert(bin.end(), so.via.bin.ptr, so.via.bin.ptr + so.via.bin.size);
                         });
-                    v = bin;
+                    v = std::move(bin);
                 }
                 else
                 {
@@ -114,7 +119,7 @@ MSGPACK_API_VERSION_NAMESPACE(MSGPACK_DEFAULT_API_NS)
                         o.via.array.ptr,
                         o.via.array.ptr + o.via.array.size,
                         [&](const msgpack::object& so) { r.push_back(so.as<migraphx::value>()); });
-                    v = r;
+                    v = std::move(r);
                 }
                 break;
             }
@@ -125,7 +130,7 @@ MSGPACK_API_VERSION_NAMESPACE(MSGPACK_DEFAULT_API_NS)
                               [&](const msgpack::object_kv& p) {
                                   r[p.key.as<std::string>()] = p.val.as<migraphx::value>();
                               });
-                v = r;
+                v = std::move(r);
                 break;
             }
             case msgpack::type::EXT: {

@@ -58,6 +58,15 @@ Overall, this workflow automates the process of building and testing the AMDMIGr
 
      - On push to the `develop`, `master`, and `release/**` branches.
 
+- ## CI gate
+    The first job, `gate` ("CI gate", shared with `windows.yaml` through `.github/actions/ci-gate`), decides how much of the workflow a run needs:
+
+     - Pushes and ordinary pull requests run every job.
+
+     - A pull request that only changes documentation (`docs/**` except CMake files, `*.md`, `*.rst`, `.readthedocs.yaml`) runs the lint, format and spelling jobs (`format`, `pyflakes`, `licensing`, `misspell`) and skips the build, test and static-analysis jobs. Small stand-in jobs report the required `linux (...)`, `linux-fpga (...)` and `windows-cpu (...)` checks as passed, because a skipped matrix job is reported under its unexpanded name and would leave those checks waiting.
+
+     - A Dependabot pull request runs nothing until an owner, member or collaborator approves it. Until then the gate job fails with "Waiting for approval" and every other job is skipped. `ci-on-approval.yaml` then re-runs the blocked runs.
+
 - ## Jobs
     The following jobs are executed in the workflow:
      - `cancel`: This job is responsible for canceling any previous runs of the workflow that may still be running. It runs on an `ubuntu-latest` runner and uses the `styfle/cancel-workflow-action` action to cancel any previous runs of the workflow.
@@ -83,22 +92,32 @@ Overall, this workflow automates the process of building and testing the AMDMIGr
     For more details, please refer to the [ci.yaml](https://github.com/ROCm/AMDMIGraphX/blob/develop/.github/workflows/ci.yaml) file in the repository.
 
 ---
-## `clean-closed-pr-caches.yaml`
+## `ci-on-approval.yaml`
 
 <p>
-This workflow has purpose to clean up any cached data related to the pull request.
+Re-runs the CI of a Dependabot pull request once it is approved.
 </p>
 
 - ## Trigger
-    The workflow is triggered by the following events:
-
-     - A pull request being closed.
+    A pull request review is submitted. The job only runs when the review approves a Dependabot PR and the reviewer is an owner, member or collaborator.
 
 - ## Jobs
-    The workflow has a single job named `cleanup`. The following steps are executed in this job:
-     - `Check out code`: step checks out the codebase from the repository.
+     - `rerun`: finds the `ci.yaml` and `windows.yaml` runs for the PR's head commit whose `CI gate` job failed (blocked waiting for approval) and re-runs them. The gate then sees the approval and runs every job. If the gate already passed, for example on a re-approval while CI is running, it stops right away; it waits up to 15 minutes in total for runs that are still queued.
 
-     - `Cleanup`: step performs the actual cache cleanup using a series of commands.
+---
+## `clean-closed-pr-caches.yaml`
+
+<p>
+This workflow cleans up after a pull request is closed or merged: it stops the PR's workflow runs and deletes its caches.
+</p>
+
+- ## Trigger
+    The workflow is triggered by `pull_request_target` when a pull request is closed (including when it is merged). `pull_request_target` gives the token write access to Actions for PRs from forks too; the workflow never checks out or runs code from the pull request.
+
+- ## Jobs
+     - `cancel-runs`: cancels every queued or in-progress run started by the PR before it was closed (`pull_request` and review events on the PR's head branch), so closing or merging a PR stops all of its workflows. It does nothing if the PR was reopened in the meantime, and it leaves alone runs that may belong to another open PR from the same branch. It then waits for the cancelled runs to finish, because their `if: always()` steps still save caches.
+
+     - `delete-caches`: runs after `cancel-runs` and deletes the Actions caches saved for `refs/pull/<number>/merge`, unless the PR was reopened.
 
     For more details, please refer to the [clean-closed-pr-caches.yaml](https://github.com/ROCm/AMDMIGraphX/blob/develop/.github/workflows/clean-closed-pr-caches.yaml) file in the repository.
 

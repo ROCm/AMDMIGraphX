@@ -1388,6 +1388,31 @@ TEST_CASE(dot_sym_2_d_both_test)
     EXPECT(migraphx::verify::verify_rms_range(results_vector, gold));
 }
 
+TEST_CASE(quant_dot_scaled_mixed_types)
+{
+    migraphx::program p;
+
+    auto* mm = p.get_main_module();
+    auto a = mm->add_literal(migraphx::literal{{migraphx::shape::fp8e4m3fn_type, {2, 4}},
+                                               {1.0f, 2.0f, 3.0f, 4.0f, 0.5f, 1.0f, -1.0f, 2.0f}});
+    auto b = mm->add_literal(migraphx::literal{{migraphx::shape::fp8e5m2_type, {4, 2}},
+                                               {1.0f, 2.0f, 0.5f, 1.0f, 2.0f, -1.0f, 1.0f, 1.0f}});
+    auto scale_a = mm->add_literal(migraphx::literal{
+        {migraphx::shape::float_type, {2, 4}}, {2.0f, 2.0f, 2.0f, 2.0f, 0.5f, 0.5f, 0.5f, 0.5f}});
+    auto scale_b =
+        mm->add_literal(migraphx::literal{{migraphx::shape::fp8e4m3fn_type, {4, 2}},
+                                          {1.5f, 1.5f, 1.5f, 1.5f, 0.75f, 0.75f, 0.75f, 0.75f}});
+    mm->add_instruction(migraphx::make_op("quant_dot"), a, b, scale_a, scale_b);
+
+    std::vector<float> gold = {21.0f, 13.5f, 0.75f, 2.625f};
+
+    p.compile(migraphx::make_target("ref"));
+    auto result = p.eval({}).back();
+    std::vector<float> m;
+    result.visit([&](auto output) { m.assign(output.begin(), output.end()); });
+    EXPECT(migraphx::verify::verify_rms_range(m, gold));
+}
+
 TEST_CASE(quant_dot_2args_multi4_1)
 {
     migraphx::program p;

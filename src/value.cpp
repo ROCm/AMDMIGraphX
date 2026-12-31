@@ -424,13 +424,13 @@ std::pair<value*, bool> value::insert(const value& v)
         return std::make_pair(&get_array_impl(x)[p.first->second], p.second);
     }
 }
-value* value::insert(const value* pos, const value& v)
+value* value::insert(const value* pos, value v)
 {
     assert(v.key.empty());
     if(not x)
         x = std::make_shared<array_value_holder>();
     auto&& a = get_array_impl(x);
-    auto it  = a.insert(a.begin() + (pos - begin()), v);
+    auto it  = a.insert(a.begin() + (pos - begin()), std::move(v));
     return std::addressof(*it);
 }
 

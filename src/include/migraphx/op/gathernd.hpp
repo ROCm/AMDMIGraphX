@@ -25,6 +25,7 @@
 #define MIGRAPHX_GUARD_OPERATORS_GATHERND_HPP
 
 #include <migraphx/check_shapes.hpp>
+#include <migraphx/value.hpp>
 #include <migraphx/dyn_output.hpp>
 #include <migraphx/shape_for_each.hpp>
 #include <migraphx/par_for.hpp>
@@ -45,6 +46,8 @@ struct gathernd
     }
 
     std::string name() const { return "gathernd"; }
+
+    value attributes() const { return {{"moves_data", true}}; }
 
     shape compute_shape(std::vector<shape> inputs) const
     {

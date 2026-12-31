@@ -212,6 +212,17 @@ struct npy_format_descriptor<migraphx::fp8::fp8e5m2>
 };
 
 template <>
+struct npy_format_descriptor<migraphx::fp8::fp8e8m0fnu>
+{
+    static std::string format()
+    {
+        // TODO: no standard format in numpy for fp8
+        return "z";
+    }
+    static constexpr auto name() { return _("fp8e8m0fnu"); }
+};
+
+template <>
 struct npy_format_descriptor<migraphx::bf16>
 {
     static std::string format()

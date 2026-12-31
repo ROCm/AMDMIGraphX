@@ -74,6 +74,11 @@ struct parse_dequantizelinear : op_parser<parse_dequantizelinear>
             options.insert({"block_size", info.attributes.at("block_size").i()});
         }
 
+        if(contains(info.attributes, "output_dtype"))
+        {
+            options.insert({"output_type", get_type(info.attributes.at("output_dtype").i())});
+        }
+
         return op::builder::add("dequantizelinear", *info.mod, args, options).at(0);
     }
 };

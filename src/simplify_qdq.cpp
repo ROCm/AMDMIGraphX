@@ -40,8 +40,12 @@
 #include <migraphx/op/concat.hpp>
 #include <migraphx/register_op.hpp>
 #include <migraphx/fp8_types.hpp>
+#include <migraphx/functional.hpp>
 #include <migraphx/match/dq_helpers.hpp>
+#include <migraphx/match/unit_ops.hpp>
+#include <migraphx/permutation.hpp>
 #include <migraphx/reshape_dims.hpp>
+#include <migraphx/shape_transform_descriptor.hpp>
 #include <algorithm>
 #include <numeric>
 #include <optional>
@@ -111,6 +115,21 @@ rebias_uint8_to_int8(module& m, instruction_ref pos, instruction_ref qdata, inst
     zp = subtract_128(m, pos, zp);
     return subtract_128(m, pos, qdata);
 }
+
+// Remove mul/div by 1 and add/sub of 0 on a dq, which hide it from the matchers below
+struct match_dq_unit_ops
+{
+    auto matcher() const { return match::unit_op(match::name("dequantizelinear").bind("x")); }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto ins = r.result;
+        auto x   = r.instructions["x"];
+        if(ins->get_shape() != x->get_shape())
+            return;
+        m.replace_instruction(ins, x);
+    }
+};
 
 struct match_find_quantizable_ops
 {
@@ -542,6 +561,160 @@ inline auto block_dq(const std::string& scale)
     // clang-format on
 }
 
+// Ops that only reshape, broadcast, transpose or convert what they are given
+bool is_view_or_convert(instruction_ref ins)
+{
+    return contains({"broadcast",
+                     "multibroadcast",
+                     "unsqueeze",
+                     "squeeze",
+                     "reshape",
+                     "reshape_lazy",
+                     "transpose",
+                     "contiguous",
+                     "convert"},
+                    ins->name());
+}
+
+// The number of consecutive values along `axis` that share one scale, or 0 when the scales do
+// not repeat in blocks along it. `ins_between` are the instructions between the
+// dequantizelinear and the quantized op, which are replayed on the scale.
+std::size_t get_scale_block_size(instruction_ref scale,
+                                 const std::vector<instruction_ref>& ins_between,
+                                 std::size_t axis)
+{
+    auto [root, ops] = get_input_ops_if(scale, &is_view_or_convert);
+    std::transform(ins_between.rbegin(),
+                   ins_between.rend(),
+                   std::back_inserter(ops),
+                   [](instruction_ref ins) { return ins->get_operator(); });
+    // shape_transform_descriptor rejects convert, which keeps the lens and strides. Keep
+    // contiguous, since a later reshape_lazy relies on the layout it makes.
+    ops.erase(std::remove_if(ops.begin(),
+                             ops.end(),
+                             [](const operation& op) { return op.name() == "convert"; }),
+              ops.end());
+    if(root->get_shape().dynamic())
+        return 0;
+    auto desc = shape_transform_descriptor::create(root->get_shape().lens(), ops);
+    if(desc.empty() or axis >= desc.dimensions.size())
+        return 0;
+    // A block is a run of broadcasted subdimensions at the end of the axis, so each scale covers
+    // consecutive values. A broadcast before a source subdimension interleaves the scales.
+    const auto& subs  = desc.dimensions[axis].subdimensions;
+    auto is_broadcast = [](const auto& sub) { return sub.axis.empty(); };
+    auto block_start  = std::find_if_not(subs.rbegin(), subs.rend(), is_broadcast).base();
+    if(std::any_of(subs.begin(), block_start, is_broadcast))
+        return 0;
+    return std::accumulate(block_start, subs.end(), std::size_t{1}, [](auto n, const auto& sub) {
+        return n * sub.len;
+    });
+}
+
+// An operand made of unpack_fp4 values: whether it is one, and the axis of the unpacked tensor
+// that holds the two values of each packed byte, when that axis can be followed through the views.
+struct fp4_operand
+{
+    bool is_fp4 = false;
+    std::optional<std::size_t> packed_axis;
+};
+
+// `x` is the input of a dequantizelinear and `after` the instructions between it and the operand
+fp4_operand get_fp4_operand(instruction_ref x, const std::vector<instruction_ref>& after)
+{
+    auto [root, ops] = get_input_ops_if(x, &is_view_or_convert);
+    if(root->name() != "unpack_fp4")
+        return {};
+    std::transform(after.rbegin(), after.rend(), std::back_inserter(ops), [](instruction_ref ins) {
+        return ins->get_operator();
+    });
+    auto axis = root->get_operator().to_value()["axis"].to<int64_t>();
+    if(axis < 0)
+        axis += root->get_shape().ndim();
+    std::optional<std::size_t> packed = axis;
+    for(const auto& op : ops)
+    {
+        if(not packed.has_value() or contains({"contiguous", "convert"}, op.name()))
+            continue;
+        if(op.name() == "transpose")
+        {
+            auto perm = op.to_value()["permutation"].to_vector<int64_t>();
+            auto it   = std::find(perm.begin(), perm.end(), *packed);
+            packed =
+                it == perm.end() ? std::nullopt : std::optional<std::size_t>(it - perm.begin());
+        }
+        else
+        {
+            packed = std::nullopt;
+        }
+    }
+    return {true, packed};
+}
+
+// The fp4 values x with the same contents but packed along k_axis: moved to the last axis, packed
+// there, unpacked and moved back. mlir tells rocMLIR the axis with stride 1 is the packed one.
+instruction_ref
+pack_fp4_along_k(module& m, instruction_ref pos, instruction_ref x, std::size_t k_axis)
+{
+    const auto& s = x->get_shape();
+    std::vector<int64_t> perm(s.ndim());
+    std::iota(perm.begin(), perm.end(), 0);
+    std::rotate(perm.begin() + k_axis, perm.begin() + k_axis + 1, perm.end());
+    const bool k_moved = k_axis + 1 != s.ndim();
+    if(k_moved)
+        x = m.insert_instruction(pos, make_op("transpose", {{"permutation", perm}}), x);
+    x               = m.insert_instruction(pos, make_op("contiguous"), x);
+    const auto last = s.ndim() - 1;
+    x               = m.insert_instruction(pos, make_op("pack_fp4", {{"axis", last}}), x);
+    x               = m.insert_instruction(pos, make_op("unpack_fp4", {{"axis", last}}), x);
+    if(k_moved)
+        x = m.insert_instruction(
+            pos, make_op("transpose", {{"permutation", invert_permutation(perm)}}), x);
+    return x;
+}
+
+bool is_constant_of(instruction_ref ins, float v)
+{
+    auto l = ins->eval();
+    if(l.empty())
+        return false;
+    bool result = false;
+    l.visit([&](auto t) {
+        result = std::all_of(t.begin(), t.end(), [&](auto x) { return float_equal(x, v); });
+    });
+    return result;
+}
+
+// ONNX has no E4M3 scale type, so a block scale is fp8e4m3fn `values` dequantized by a per-tensor
+// `global_scale`, and viewed by `ops`. `global_scale` is empty when it can't be factored out.
+struct e4m3_block_scale
+{
+    instruction_ref values;
+    std::vector<operation> ops;
+    std::optional<instruction_ref> global_scale;
+};
+
+std::optional<e4m3_block_scale> get_e4m3_block_scale(instruction_ref scale)
+{
+    auto [root, ops] = get_input_ops_if(scale, &is_view_or_convert);
+    if(root->name() != "dequantizelinear" or
+       root->inputs().front()->get_shape().type() != shape::fp8e4m3fn_type)
+        return std::nullopt;
+    ops.erase(std::remove_if(ops.begin(),
+                             ops.end(),
+                             [](const operation& op) { return op.name() == "convert"; }),
+              ops.end());
+    e4m3_block_scale result{root->inputs().front(), std::move(ops), std::nullopt};
+    if(root->inputs().size() == 3 and not is_constant_of(root->inputs().back(), 0))
+        return result;
+    auto global_scale = get_input_ops_if(root->inputs().at(1), [](instruction_ref ins) {
+                            return contains({"broadcast", "multibroadcast"}, ins->name());
+                        }).first;
+    if(not global_scale->get_shape().dynamic() and global_scale->get_shape().elements() == 1)
+        result.global_scale = global_scale;
+    return result;
+}
+
 /**
  * Handles block quantization for MX types.
  * Matcher checks that dequantizelinear has no zero point and that
@@ -550,6 +723,80 @@ inline auto block_dq(const std::string& scale)
  */
 struct match_find_mx_quantizable_ops
 {
+    std::set<std::size_t> block_sizes;
+    // The scaled GEMM can only read fp4 packed along K, as on gfx1250
+    bool pack_along_k = false;
+    bool fp8_and_e4m3 = false;
+
+    enum class mx_data
+    {
+        fp4,
+        fp8,
+        other
+    };
+
+    static mx_data get_mx_data(instruction_ref dq, const fp4_operand& fp4)
+    {
+        if(fp4.is_fp4)
+            return mx_data::fp4;
+        if(contains({shape::fp8e4m3fn_type, shape::fp8e5m2_type},
+                    dq->inputs().front()->get_shape().type()))
+            return mx_data::fp8;
+        return mx_data::other;
+    }
+
+    // E4M3 scales go only with fp4 data; other scales are passed as float and become E8M0
+    bool is_supported_pair(mx_data a, bool a_e4m3, mx_data b, bool b_e4m3) const
+    {
+        if(not fp8_and_e4m3)
+            return a == mx_data::fp4 and b == mx_data::fp4 and not a_e4m3 and not b_e4m3;
+        if(a == mx_data::other or b == mx_data::other)
+            return false;
+        if((a_e4m3 and a != mx_data::fp4) or (b_e4m3 and b != mx_data::fp4))
+            return false;
+        return a != mx_data::fp4 or b != mx_data::fp4 or a_e4m3 == b_e4m3;
+    }
+
+    static instruction_ref get_gemm_scale(module& m,
+                                          instruction_ref dq,
+                                          instruction_ref scale,
+                                          const std::optional<e4m3_block_scale>& e4m3)
+    {
+        if(not e4m3.has_value())
+            return scale;
+        return insert_ops(m, dq, e4m3->ops, e4m3->values);
+    }
+
+    // The per-tensor scale factors out of the GEMM, so it multiplies the output
+    static instruction_ref apply_global_scale(module& m,
+                                              instruction_ref pos,
+                                              instruction_ref gemm,
+                                              const std::optional<e4m3_block_scale>& e4m3)
+    {
+        if(not e4m3.has_value() or is_constant_of(*e4m3->global_scale, 1))
+            return gemm;
+        auto g = *e4m3->global_scale;
+        if(g->get_shape().type() != gemm->get_shape().type())
+            g = m.insert_instruction(
+                pos, make_op("convert", {{"target_type", gemm->get_shape().type()}}), g);
+        g = m.insert_instruction(
+            pos, make_op("multibroadcast", {{"out_lens", gemm->get_shape().lens()}}), g);
+        return m.insert_instruction(pos, make_op("mul"), gemm, g);
+    }
+
+    // The largest supported block that both scales repeat over
+    std::optional<std::size_t> get_gemm_block_size(std::size_t n1, std::size_t n2) const
+    {
+        if(n1 < 2 or n2 < 2)
+            return std::nullopt;
+        auto it = std::find_if(block_sizes.rbegin(), block_sizes.rend(), [&](auto block_size) {
+            return n1 % block_size == 0 and n2 % block_size == 0;
+        });
+        if(it == block_sizes.rend())
+            return std::nullopt;
+        return *it;
+    }
+
     auto matcher() const
     {
         auto dq1 = match::arg(0)(skip_post_dq_ops(block_dq("scale1").bind("dq1")));
@@ -562,8 +809,9 @@ struct match_find_mx_quantizable_ops
         auto qop    = r.result;
         auto dq1    = r.instructions["dq1"];
         auto dq2    = r.instructions["dq2"];
-        auto scale1 = r.instructions["scale1"];
-        auto scale2 = r.instructions["scale2"];
+        // The scale the dequantizelinear reads, with the broadcasts the matcher skipped
+        auto scale1 = dq1->inputs().at(1);
+        auto scale2 = dq2->inputs().at(1);
 
         // Propagate q1 and q2 through any broadcasts and transposes before qop
         // Construct 4 arguments for block quantized op
@@ -576,15 +824,46 @@ struct match_find_mx_quantizable_ops
             is_fp16_model = true;
         }
         auto qop_between_arg0 = get_between_ins(dq1, qop_args[0]);
+        auto qop_between_arg1 = get_between_ins(dq2, qop_args[1]);
+        // K is the last axis of A and the second to last axis of B
+        auto ndim = qop->get_shape().ndim();
+        auto block_size =
+            get_gemm_block_size(get_scale_block_size(scale1, qop_between_arg0, ndim - 1),
+                                get_scale_block_size(scale2, qop_between_arg1, ndim - 2));
+        if(not block_size.has_value())
+            return;
+        auto e4m3_1 = get_e4m3_block_scale(scale1);
+        auto e4m3_2 = get_e4m3_block_scale(scale2);
+        if((e4m3_1.has_value() and not e4m3_1->global_scale.has_value()) or
+           (e4m3_2.has_value() and not e4m3_2->global_scale.has_value()))
+            return;
+        auto fp4_1 = get_fp4_operand(dq1->inputs().front(), qop_between_arg0);
+        auto fp4_2 = get_fp4_operand(dq2->inputs().front(), qop_between_arg1);
+        if(not is_supported_pair(get_mx_data(dq1, fp4_1),
+                                 e4m3_1.has_value(),
+                                 get_mx_data(dq2, fp4_2),
+                                 e4m3_2.has_value()))
+            return;
+
+        // quant_dot needs both scales of one type, so an e8m0 scale next to a float one is
+        // converted after the checks above, so a gemm that is left alone gets no new instructions
+        if(scale1->get_shape().type() != scale2->get_shape().type())
+        {
+            auto to_float = make_op("convert", {{"target_type", shape::float_type}});
+            if(scale1->get_shape().type() == shape::fp8e8m0fnu_type)
+                scale1 = m.insert_instruction(dq1, to_float, scale1);
+            else if(scale2->get_shape().type() == shape::fp8e8m0fnu_type)
+                scale2 = m.insert_instruction(dq2, to_float, scale2);
+        }
+
         qop_args.at(0) =
             propagate_quantized_ins(m, dq1, dq1->inputs().front(), qop_between_arg0, is_fp16_model);
-        auto qop_between_arg1 = get_between_ins(dq2, qop_args[1]);
         qop_args.at(1) =
             propagate_quantized_ins(m, dq2, dq2->inputs().front(), qop_between_arg1, is_fp16_model);
-        qop_args.push_back(
-            propagate_quantized_ins(m, dq1, scale1, qop_between_arg0, is_fp16_model));
-        qop_args.push_back(
-            propagate_quantized_ins(m, dq2, scale2, qop_between_arg1, is_fp16_model));
+        qop_args.push_back(propagate_quantized_ins(
+            m, dq1, get_gemm_scale(m, dq1, scale1, e4m3_1), qop_between_arg0, is_fp16_model));
+        qop_args.push_back(propagate_quantized_ins(
+            m, dq2, get_gemm_scale(m, dq2, scale2, e4m3_2), qop_between_arg1, is_fp16_model));
 
         if(qop->name() == "convolution")
         {
@@ -593,7 +872,23 @@ struct match_find_mx_quantizable_ops
         }
         else if(qop->name() == "dot")
         {
-            m.replace_instruction(qop, migraphx::make_op("quant_dot"), qop_args);
+            // For constant operands the repack is folded at compile time. An operand is repacked
+            // unless its packed axis is K and K is the axis with stride 1, which is the axis mlir
+            // tells rocMLIR is packed.
+            auto needs_repack = [&](const fp4_operand& fp4, instruction_ref arg, std::size_t k) {
+                return fp4.is_fp4 and (fp4.packed_axis != k or arg->get_shape().strides()[k] != 1);
+            };
+            if(pack_along_k)
+            {
+                if(needs_repack(fp4_1, qop_args[0], ndim - 1))
+                    qop_args[0] = pack_fp4_along_k(m, qop, qop_args[0], ndim - 1);
+                if(needs_repack(fp4_2, qop_args[1], ndim - 2))
+                    qop_args[1] = pack_fp4_along_k(m, qop, qop_args[1], ndim - 2);
+            }
+            auto gemm = m.insert_instruction(qop, migraphx::make_op("quant_dot"), qop_args);
+            gemm      = apply_global_scale(m, qop, gemm, e4m3_1);
+            gemm      = apply_global_scale(m, qop, gemm, e4m3_2);
+            m.replace_instruction(qop, gemm);
         }
     }
 };
@@ -641,46 +936,15 @@ bool precedes(Iterator x, Iterator y, Iterator last)
     return any_of(iterator_for(r), [&](auto it) { return it == y; });
 }
 
-struct match_qlinear_reused
-{
-    auto matcher() const
-    {
-        return match::name("quantizelinear")(
-            match::used_once(), match::arg(0)(match::none_of(match::used_once()).bind("x")));
-    }
-
-    void apply(module& m, const match::matcher_result& r) const
-    {
-        auto ins   = r.result;
-        auto x_ins = r.instructions["x"];
-        assert(ins != x_ins);
-
-        auto dq_inputs = ins->inputs();
-        dq_inputs[0]   = ins;
-        auto outputs   = x_ins->outputs();
-        if(outputs.size() != 2)
-            return;
-        for(auto output : outputs)
-        {
-            if(output->name() == "quantizelinear")
-                continue;
-            if(not output->get_operator().attributes().contains("pointwise"))
-                continue;
-            if(not precedes(ins, output, m.end()))
-                continue;
-            auto dq = m.insert_instruction(std::next(ins), make_op("dequantizelinear"), dq_inputs);
-            instruction::replace_argument(output, x_ins, dq);
-        }
-    }
-};
-
 struct match_concat_qlinear
 {
     auto matcher() const
     {
         auto any_pointwise_input = match::any_of[match::inputs()](match::pointwise());
-        return match::name("quantizelinear")(match::arg(0)(
-            match::name("concat")(match::used_once(), any_pointwise_input).bind("cat")));
+        return match::name("quantizelinear")(
+            match::nargs(3),
+            match::arg(0)(
+                match::name("concat")(match::used_once(), any_pointwise_input).bind("cat")));
     }
     auto get_slices(instruction_ref cat_ins) const
     {
@@ -797,13 +1061,20 @@ bool is_any_input_int4(instruction_ref a)
  *  Doesn't match the pack/unpack and reshapes explicitly, instead skips instructions
  *  that match the name with one input recursively.
  *  Use this after selected quantizations have been made into real quantized instructions.
+ *
+ *  With only_exact, a pair is removed only when a quantizelinear downstream applies the same
+ *  rounding and clipping again, so the removal does not change any value. MXFP4 pairs are
+ *  always removed, as a kept pair would be fused into an fp4 dot that needs MX support.
  */
 struct remove_qdq_pairs
 {
+    bool only_exact = false;
+
     struct qdq_replacement
     {
         instruction_ref input;
         std::vector<operation> ops;
+        bool pack_fp4 = false;
     };
 
     static bool is_pack_unpack_op(instruction_ref ins)
@@ -831,7 +1102,7 @@ struct remove_qdq_pairs
     static std::optional<qdq_replacement> find_replacement(instruction_ref dq_ins,
                                                            instruction_ref q_ins)
     {
-        qdq_replacement replacement{q_ins->inputs().front(), {}};
+        qdq_replacement replacement{q_ins->inputs().front(), {}, false};
         auto input_path = get_input_path(dq_ins->inputs().front());
         auto q_pos      = std::find(input_path.begin(), input_path.end(), q_ins);
         if(q_pos == input_path.end())
@@ -846,6 +1117,7 @@ struct remove_qdq_pairs
             return std::nullopt;
         }
 
+        replacement.pack_fp4 = pack_fp4_path;
         if(not pack_fp4_path)
         {
             std::vector<instruction_ref> replay_instructions;
@@ -872,6 +1144,53 @@ struct remove_qdq_pairs
         return replacement;
     }
 
+    // Every use of dq_ins reaches a quantizelinear like q_ins through ops that only move data.
+    // A per-channel scale or zero point must reach it directly, on the same axis:
+    // is_same_scale_zero compares values only. An instruction without uses is a module output.
+    static bool is_requantized_on_all_uses(instruction_ref dq_ins, instruction_ref q_ins)
+    {
+        const bool per_tensor = std::all_of(dq_ins->inputs().begin() + 1,
+                                            dq_ins->inputs().end(),
+                                            [](auto x) { return x->get_shape().scalar(); });
+        std::unordered_set<instruction_ref> visited;
+        return fix<bool>([&](auto self, instruction_ref ins) -> bool {
+            // A failure anywhere fails the whole walk, so a revisit can pass
+            if(not visited.insert(ins).second)
+                return true;
+            if(ins->outputs().empty())
+                return false;
+            return std::all_of(ins->outputs().begin(), ins->outputs().end(), [&](auto out) {
+                if(out->name() == "quantizelinear")
+                    return out->inputs().front() == ins and
+                           out->get_shape().type() == q_ins->get_shape().type() and
+                           (per_tensor or std::equal(out->inputs().begin() + 1,
+                                                     out->inputs().end(),
+                                                     dq_ins->inputs().begin() + 1,
+                                                     dq_ins->inputs().end(),
+                                                     [](auto a, auto b) {
+                                                         return a->get_shape() == b->get_shape();
+                                                     })) and
+                           is_same_scale_zero(dq_ins, out);
+                return per_tensor and moves_data(out, ins) and self(out);
+            });
+        })(dq_ins);
+    }
+
+    // The data is input 0, or any input of a concat. Other inputs can be indices, a condition or an
+    // output buffer, and a pointwise op (where) selects with any of its inputs.
+    static bool moves_data(instruction_ref ins, instruction_ref input)
+    {
+        const auto& inputs    = ins->inputs();
+        const auto attributes = ins->get_operator().attributes();
+        if(attributes.contains("pointwise"))
+            return false;
+        if(ins->name() != "concat" and
+           (inputs.front() != input or std::count(inputs.begin(), inputs.end(), input) != 1))
+            return false;
+        return attributes.get("moves_data", false) or
+               contains(instruction::get_output_alias(ins, true), input);
+    }
+
     auto matcher() const
     {
         auto q_ins = match::skip(match::make_basic_pred_matcher(&is_skip_op))(
@@ -889,6 +1208,11 @@ struct remove_qdq_pairs
         }
         auto replacement = find_replacement(dq_ins, q_ins);
         if(not replacement.has_value())
+        {
+            return;
+        }
+        if(only_exact and not replacement->pack_fp4 and
+           not is_requantized_on_all_uses(dq_ins, q_ins))
         {
             return;
         }
@@ -954,6 +1278,56 @@ struct match_find_quantizable_pooling
         inputs[1]     = m.insert_instruction(
             q, make_op("multibroadcast", {{"out_lens", new_pool->get_shape().lens()}}), one);
         m.replace_instruction(q, m.insert_instruction(q, q->get_operator(), inputs));
+    }
+};
+
+struct match_qlinear_reused
+{
+    // Any use of ins reaches a dequantizelinear through skip ops
+    static bool feeds_dequantize(instruction_ref ins)
+    {
+        std::unordered_set<instruction_ref> visited;
+        return fix<bool>([&](auto self, instruction_ref i) -> bool {
+            if(not visited.insert(i).second)
+                return false;
+            return std::any_of(i->outputs().begin(), i->outputs().end(), [&](auto out) {
+                return out->name() == "dequantizelinear" or
+                       (remove_qdq_pairs::is_skip_op(out) and self(out));
+            });
+        })(ins);
+    }
+
+    auto matcher() const
+    {
+        return match::name("quantizelinear")(
+            match::used_once(), match::arg(0)(match::none_of(match::used_once()).bind("x")));
+    }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto ins   = r.result;
+        auto x_ins = r.instructions["x"];
+        assert(ins != x_ins);
+        // A pair kept by remove_qdq_pairs rounds only its own uses
+        if(feeds_dequantize(ins))
+            return;
+
+        auto dq_inputs = ins->inputs();
+        dq_inputs[0]   = ins;
+        auto outputs   = x_ins->outputs();
+        if(outputs.size() != 2)
+            return;
+        for(auto output : outputs)
+        {
+            if(output->name() == "quantizelinear")
+                continue;
+            if(not output->get_operator().attributes().contains("pointwise"))
+                continue;
+            if(not precedes(ins, output, m.end()))
+                continue;
+            auto dq = m.insert_instruction(std::next(ins), make_op("dequantizelinear"), dq_inputs);
+            instruction::replace_argument(output, x_ins, dq);
+        }
     }
 };
 
@@ -1039,6 +1413,8 @@ void simplify_qdq::apply(module& m) const
     {
         // first step: add pack/unpack pair between qdq for int4 weights
         add_int4_pack_unpack_pair(m);
+        match::find_matches(m, match_dq_unit_ops{});
+        migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_find_quantizable_ops{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_find_quantizable_add_concat{});
@@ -1047,10 +1423,14 @@ void simplify_qdq::apply(module& m) const
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         if(use_mx_quant)
         {
-            match::find_matches(m, match_find_mx_quantizable_ops{});
+            match::find_matches(m,
+                                match_find_mx_quantizable_ops{.block_sizes  = mx_block_sizes,
+                                                              .pack_along_k = mx_pack_along_k,
+                                                              .fp8_and_e4m3 = mx_fp8_and_e4m3});
             migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         }
-        match::find_matches(m, remove_qdq_pairs{});
+        // A pair before an op that was not quantized rounds and clips that op's input
+        match::find_matches(m, remove_qdq_pairs{.only_exact = true});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});
         match::find_matches(m, match_qlinear_reused{});
         migraphx::run_passes(m, {migraphx::dead_code_elimination{}});

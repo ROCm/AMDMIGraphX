@@ -342,15 +342,20 @@ TEST_CASE(op_sym_slice_rejects_wrong_output_size)
                    .has_value());
 }
 
-TEST_CASE(op_sym_slice_rejects_non_vector_data)
+TEST_CASE(op_sym_slice_multidimensional)
 {
     const auto s = var("S", {1, 16});
-    EXPECT(not symbolic_compute(
-                   migraphx::make_op("slice", {{"axes", {0}}, {"starts", {0}}, {"ends", {1}}}),
-                   shape{shape::int64_type, {2}},
-                   {shape{shape::int64_type, {2, 2}}},
-                   {symbolic_tensor_value{lit(1), s, lit(3), lit(4)}})
-                   .has_value());
+    const shape matrix{shape::int64_type, {2, 2}};
+    const symbolic_tensor_value values{lit(1), s, lit(3), lit(4)};
+    const auto full =
+        migraphx::make_op("slice", {{"axes", {0, 1}}, {"starts", {0, 0}}, {"ends", {2, 2}}});
+    EXPECT(symbolic_compute(full, matrix, {matrix}, {values}) == values);
+
+    const auto row = migraphx::make_op("slice", {{"axes", {0}}, {"starts", {0}}, {"ends", {1}}});
+    EXPECT(not symbolic_compute(row, row.compute_shape({matrix}), {matrix}, {values}).has_value());
+    EXPECT(not symbolic_compute(row, matrix, {matrix}, {values}).has_value());
+    EXPECT(
+        not symbolic_compute(row, shape{shape::int64_type, {2}}, {matrix}, {values}).has_value());
 }
 
 TEST_CASE(op_sym_add)

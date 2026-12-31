@@ -24,9 +24,11 @@
 #include <migraphx/argument.hpp>
 #include <migraphx/literal.hpp>
 #include <migraphx/serialize.hpp>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 #include "test.hpp"
 
 static migraphx::argument as_argument(migraphx::argument a) { return a; }
@@ -279,6 +281,68 @@ TEST_CASE(argument_copy_tuple)
     EXPECT(a1 == a2);
     EXPECT(a1.get_sub_objects()[0].data() != a2.get_sub_objects()[0].data());
     EXPECT(a1.get_sub_objects()[1].data() != a2.get_sub_objects()[1].data());
+}
+
+TEST_CASE(argument_copy_tuple_shares_elements)
+{
+    // Copying a tuple shares its elements, so the buffer function of each element is not copied.
+    struct counted_buffer
+    {
+        std::shared_ptr<std::vector<char>> buffer;
+        std::shared_ptr<std::size_t> copies;
+
+        counted_buffer(std::shared_ptr<std::vector<char>> b, std::shared_ptr<std::size_t> c)
+            : buffer(std::move(b)), copies(std::move(c))
+        {
+        }
+        counted_buffer(const counted_buffer& other) : buffer(other.buffer), copies(other.copies)
+        {
+            ++*copies;
+        }
+        counted_buffer(counted_buffer&&) noexcept            = default;
+        counted_buffer& operator=(const counted_buffer&)     = delete;
+        counted_buffer& operator=(counted_buffer&&) noexcept = delete;
+        ~counted_buffer()                                    = default;
+
+        char* operator()() const { return buffer->data(); }
+    };
+
+    migraphx::shape s{migraphx::shape::int64_type, {3}};
+    auto copies = std::make_shared<std::size_t>(0);
+    migraphx::argument element(
+        s, counted_buffer{std::make_shared<std::vector<char>>(s.bytes()), copies});
+    migraphx::argument a1{{element, element}};
+    const auto copies_before = *copies;
+    auto a2                  = a1; // NOLINT
+    auto a3                  = a2; // NOLINT
+    EXPECT(*copies == copies_before);
+    EXPECT(a3.get_sub_objects()[0].data() == a1.get_sub_objects()[0].data());
+    EXPECT(a3.get_sub_objects()[1].data() == a1.get_sub_objects()[1].data());
+}
+
+TEST_CASE(argument_share_tuple)
+{
+    migraphx::shape s{migraphx::shape::int64_type, {3}};
+    std::vector<char> buffer(s.bytes());
+    migraphx::argument element(s, [=]() mutable { return buffer.data(); });
+    migraphx::argument a1{{element, element}};
+
+    auto a2 = a1.share();
+    EXPECT(a2.get_sub_objects().size() == 2);
+    auto a3 = a2; // NOLINT
+    EXPECT(a3.get_sub_objects()[0].data() == a2.get_sub_objects()[0].data());
+    EXPECT(a3.get_sub_objects()[1].data() == a2.get_sub_objects()[1].data());
+}
+
+TEST_CASE(empty_tuple)
+{
+    migraphx::argument a1{std::vector<migraphx::argument>{}};
+    EXPECT(a1.get_shape().type() == migraphx::shape::tuple_type);
+    EXPECT(a1.empty());
+    EXPECT(a1.get_sub_objects().empty());
+    auto a2 = a1; // NOLINT
+    EXPECT(a2.empty());
+    EXPECT(a2.get_sub_objects().empty());
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

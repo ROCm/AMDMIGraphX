@@ -29,6 +29,7 @@
 #include <migraphx/config.hpp>
 #include <migraphx/make_shared_array.hpp>
 #include <functional>
+#include <memory>
 #include <utility>
 
 // clang-format off
@@ -113,7 +114,10 @@ struct MIGRAPHX_EXPORT argument : raw_data<argument>
     struct data_t
     {
         std::function<char*()> get = nullptr;
-        std::vector<data_t> sub = {};
+        // Tuple elements. Shared because they are never modified after construction, so copying a
+        // tuple argument does not copy every element.
+        std::shared_ptr<const std::vector<data_t>> sub = nullptr;
+        const std::vector<data_t>& subs() const;
         data_t share() const;
         static data_t from_args(const std::vector<argument>& args);
     };

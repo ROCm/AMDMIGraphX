@@ -57,6 +57,20 @@ if(MIGRAPHX_ENABLE_ONNX)
         add_driver_verify_exit_test(${MODE}_pass 0 verify ${VERIFY_CHAIN_MODEL} --ref --${MODE})
         add_driver_verify_exit_test(${MODE}_fail 1 verify ${VERIFY_CHAIN_MODEL} --ref --${MODE} ${VERIFY_FORCE_FAIL})
     endforeach()
+
+    add_test(NAME test_driver_warn_unset_integer
+             COMMAND driver run --ref ${CMAKE_SOURCE_DIR}/test/onnx/shrink_int8_test.onnx)
+    set_tests_properties(test_driver_warn_unset_integer PROPERTIES
+                         PASS_REGULAR_EXPRESSION "without explicit values: x[.]")
+
+    if(MIGRAPHX_ENABLE_GPU)
+        # NonZero has a tuple output parameter on the GPU.
+        set(NONZERO_MODEL ${CMAKE_SOURCE_DIR}/test/onnx/nonzero_dynamic_test.onnx)
+        add_test(NAME test_driver_run_nonzero
+                 COMMAND driver run --gpu ${NONZERO_MODEL} --fill1 data)
+        add_test(NAME test_driver_perf_nonzero
+                 COMMAND driver perf --gpu ${NONZERO_MODEL} --iterations 5 --fill1 data)
+    endif()
 endif()
 
 add_dependencies(tests driver)

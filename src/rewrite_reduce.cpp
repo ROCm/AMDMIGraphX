@@ -813,6 +813,56 @@ struct find_reduce_mean
     }
 };
 
+// In a low precision type, sum(a) - sum(b)^2 loses precision when the two terms are close, so
+// calculate it in float: convert(sum(float(a)) - sum(float(b))^2).
+struct find_low_precision_sum_sub_square
+{
+    static auto sum(const std::string& name)
+    {
+        return match::skip(match::name("convert"))(match::name("reduce_sum").bind(name));
+    }
+
+    static instruction_ref float_sum(module& m, instruction_ref sum)
+    {
+        if(sum->get_shape().type() == shape::float_type)
+            return sum;
+        auto as_float = m.insert_instruction(
+            sum, make_op("convert", {{"target_type", shape::float_type}}), sum->inputs().front());
+        auto sumf = m.insert_instruction(sum, sum->get_operator(), as_float);
+        m.replace_instruction(
+            sum, make_op("convert", {{"target_type", sum->get_shape().type()}}), sumf);
+        return sumf;
+    }
+
+    auto matcher() const
+    {
+        auto sum_b  = match::arg(0)(sum("sum_b"));
+        auto two    = match::arg(1)(match::has_value(2.0f));
+        auto square = match::any_of(match::name("mul")(match::same_inputs(), sum_b),
+                                    match::name("pow")(sum_b, two));
+        return match::name("sub")(match::arg(0)(sum("sum_a")), match::arg(1)(square));
+    }
+
+    void apply(module& m, const match::matcher_result& r) const
+    {
+        auto ins   = r.result;
+        auto type  = ins->get_shape().type();
+        auto sum_a = r.instructions["sum_a"];
+        auto sum_b = r.instructions["sum_b"];
+        // sum_a is replaced in place by float_sum, and skip(convert) can match an integral
+        // reduce_sum
+        if(contains({shape::float_type, shape::double_type}, type) or shape::is_integral(type) or
+           sum_a == sum_b or shape::is_integral(sum_a->get_shape().type()) or
+           shape::is_integral(sum_b->get_shape().type()))
+            return;
+        auto sum_af   = float_sum(m, sum_a);
+        auto sum_bf   = float_sum(m, sum_b);
+        auto sum_b2   = m.insert_instruction(ins, make_op("mul"), sum_bf, sum_bf);
+        auto variance = m.insert_instruction(ins, make_op("sub"), sum_af, sum_b2);
+        m.replace_instruction(ins, make_op("convert", {{"target_type", type}}), variance);
+    }
+};
+
 } // namespace
 
 void rewrite_reduce::apply(module& m) const
@@ -837,6 +887,7 @@ void rewrite_reduce::apply(module& m) const
 
     match::find_matches(m, find_low_precision_reduce{});
     match::find_matches(m, find_reduce_mean{});
+    match::find_matches(m, find_low_precision_sum_sub_square{});
     migraphx::run_passes(m, {simplify_reshapes{}});
 }
 

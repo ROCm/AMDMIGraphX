@@ -189,6 +189,30 @@ TEST_CASE(sym_eval_dimensions_of)
     EXPECT(sym_values(dims) == symbolic_tensor_value{lit(1), s});
 }
 
+TEST_CASE(sym_eval_slice_reverse_singleton_axis)
+{
+    migraphx::program p;
+    auto* mm     = p.get_main_module();
+    const auto s = var("S", {1, 16});
+    auto x       = mm->add_parameter(
+        "x",
+        shape{shape::float_type, {shape::dynamic_dimension{s}, shape::dynamic_dimension{lit(4)}}});
+    auto dims =
+        mm->add_instruction(migraphx::make_op("dimensions_of", {{"start", 0}, {"end", 2}}), x);
+    auto row  = mm->add_instruction(migraphx::make_op("reshape", {{"dims", {1, 2}}}), dims);
+    auto full = mm->add_instruction(
+        migraphx::make_op("slice", {{"axes", {-2}}, {"starts", {-1}}, {"ends", {1}}}), row);
+    auto rev = mm->add_instruction(migraphx::make_op("reverse", {{"axes", {-2}}}), full);
+    EXPECT(sym_values(full) == symbolic_tensor_value{s, lit(4)});
+    EXPECT(sym_values(rev) == symbolic_tensor_value{s, lit(4)});
+
+    auto crop = mm->add_instruction(
+        migraphx::make_op("slice", {{"axes", {1}}, {"starts", {1}}, {"ends", {2}}}), row);
+    auto mixed = mm->add_instruction(migraphx::make_op("reverse", {{"axes", {0, 1}}}), row);
+    EXPECT(crop->sym_eval().empty());
+    EXPECT(mixed->sym_eval().empty());
+}
+
 TEST_CASE(sym_eval_eval_expr_from_shape)
 {
     migraphx::program p;

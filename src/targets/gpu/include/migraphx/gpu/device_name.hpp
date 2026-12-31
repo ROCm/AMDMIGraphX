@@ -26,6 +26,7 @@
 
 #include <migraphx/gpu/config.hpp>
 #include <cstddef>
+#include <set>
 #include <string>
 
 namespace migraphx {
@@ -56,6 +57,11 @@ MIGRAPHX_GPU_EXPORT bool gfx_has_bf16_intrinsics(const context& ctx);
 
 MIGRAPHX_GPU_EXPORT bool gfx_has_mx_intrinsics();
 MIGRAPHX_GPU_EXPORT bool gfx_has_mx_intrinsics(const context& ctx);
+
+MIGRAPHX_GPU_EXPORT bool gfx_needs_k_packed_fp4(const context& ctx);
+MIGRAPHX_GPU_EXPORT std::set<std::size_t> gfx_mx_block_sizes(const context& ctx);
+
+MIGRAPHX_GPU_EXPORT bool gfx_has_mx_fp8_and_e4m3(const context& ctx);
 
 MIGRAPHX_GPU_EXPORT bool gfx_has_fp8fnuz_support();
 

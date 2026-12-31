@@ -3408,4 +3408,139 @@ TEST_CASE(entry_broadcast_merge_reshape_reduce)
     EXPECT(p1.sort() == p2.sort());
 }
 
+TEST_CASE(reduce_unsqueeze_squeeze_pointwise)
+{
+    migraphx::shape s1{migraphx::shape::float_type, {2, 1, 32, 40, 16, 1, 16}};
+    migraphx::shape s2{migraphx::shape::float_type, {2, 32, 1, 1, 1, 1, 1}};
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto x   = mm->add_parameter("x", s1);
+        auto y   = mm->add_parameter("y", s2);
+        auto rsum =
+            mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {3, 4, 5, 6}}}), x);
+        auto unsqueeze = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {7}}}), rsum);
+        auto squeeze =
+            mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {1}}}), unsqueeze);
+        auto add = add_pointwise(p1, "main:pointwise0", {squeeze, y}, single_pointwise("add"));
+        mm->add_return({add});
+    }
+    run_pass(p1);
+
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto x   = mm->add_parameter("x", s1);
+        auto y   = mm->add_parameter("y", s2);
+        auto xu  = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {7}}}), x);
+        auto yu  = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), y);
+        auto rsum =
+            add_reduce(p2,
+                       "main:reduce_sum0_reshape:main:pointwise0",
+                       {xu, yu},
+                       {3, 4, 5, 6, 7},
+                       [&](auto* rm, const auto& inputs, const auto& axes) {
+                           auto rs = rm->add_instruction(
+                               migraphx::make_op("reduce_sum", {{"axes", axes}}), inputs[0]);
+                           return add_pointwise(
+                               p2, rm, "main:pointwise0", {rs, inputs[1]}, single_pointwise("add"));
+                       });
+        auto sq = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {1}}}), rsum);
+        mm->add_return({sq});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
+// The broadcast is on a different axis than the reduce, so the reduced axis
+// takes the place of the broadcast in the common dims
+TEST_CASE(reduce_broadcast_other_axis_squeeze_pointwise)
+{
+    migraphx::shape s1{migraphx::shape::float_type, {2, 8, 1}};
+    migraphx::shape s2{migraphx::shape::float_type, {2, 8}};
+    migraphx::program p1;
+    {
+        auto* mm   = p1.get_main_module();
+        auto x     = mm->add_parameter("x", s1);
+        auto y     = mm->add_parameter("y", s2);
+        auto rsum  = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), x);
+        auto rsumb = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {2, 1, 8}}}), rsum);
+        auto squeeze = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {1}}}), rsumb);
+        auto add     = add_pointwise(p1, "main:pointwise0", {squeeze, y}, single_pointwise("add"));
+        mm->add_return({add});
+    }
+    run_pass(p1);
+
+    migraphx::program p2;
+    {
+        auto* mm  = p2.get_main_module();
+        auto x    = mm->add_parameter("x", s1);
+        auto y    = mm->add_parameter("y", s2);
+        auto xu   = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), x);
+        auto yu   = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1, 3}}}), y);
+        auto rsum = add_reduce(
+            p2,
+            "main:reduce_sum0_reshape:main:pointwise0",
+            {xu, yu},
+            {1, 2},
+            [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto rs  = rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}),
+                                               inputs[0]);
+                auto rsb = rm->add_instruction(
+                    migraphx::make_op("multibroadcast", {{"out_lens", {2, 1, 8, 1}}}), rs);
+                return add_pointwise(
+                    p2, rm, "main:pointwise0", {rsb, inputs[1]}, single_pointwise("add"));
+            });
+        auto sq = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {1, 3}}}), rsum);
+        mm->add_return({sq});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
+// The unit axis that loses its broadcast to the reduced axis is reduced as
+// well, so it still needs a place in the common dims
+TEST_CASE(reduce_unit_axis_broadcast_other_axis_squeeze_pointwise)
+{
+    migraphx::shape s1{migraphx::shape::float_type, {2, 8, 1}};
+    migraphx::shape s2{migraphx::shape::float_type, {2, 8}};
+    migraphx::program p1;
+    {
+        auto* mm   = p1.get_main_module();
+        auto x     = mm->add_parameter("x", s1);
+        auto y     = mm->add_parameter("y", s2);
+        auto rsum  = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1, 2}}}), x);
+        auto rsumb = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", {2, 1, 8}}}), rsum);
+        auto squeeze = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {1}}}), rsumb);
+        auto add     = add_pointwise(p1, "main:pointwise0", {squeeze, y}, single_pointwise("add"));
+        mm->add_return({add});
+    }
+    run_pass(p1);
+
+    migraphx::program p2;
+    {
+        auto* mm  = p2.get_main_module();
+        auto x    = mm->add_parameter("x", s1);
+        auto y    = mm->add_parameter("y", s2);
+        auto xu   = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1}}}), x);
+        auto yu   = mm->add_instruction(migraphx::make_op("unsqueeze", {{"axes", {1, 3}}}), y);
+        auto rsum = add_reduce(
+            p2,
+            "main:reduce_sum0_reshape:main:pointwise0",
+            {xu, yu},
+            {1, 2, 3},
+            [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto rs  = rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}),
+                                               inputs[0]);
+                auto rsb = rm->add_instruction(
+                    migraphx::make_op("multibroadcast", {{"out_lens", {2, 1, 8, 1}}}), rs);
+                return add_pointwise(
+                    p2, rm, "main:pointwise0", {rsb, inputs[1]}, single_pointwise("add"));
+            });
+        auto sq = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {1, 3}}}), rsum);
+        mm->add_return({sq});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

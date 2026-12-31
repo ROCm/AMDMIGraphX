@@ -21,6 +21,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  */
+#include <migraphx/float_equal.hpp>
 #include <migraphx/instruction.hpp>
 #include <migraphx/literal.hpp>
 #include <migraphx/make_op.hpp>
@@ -29,6 +30,8 @@
 #include <migraphx/verify.hpp>
 
 #include <test.hpp>
+
+#include <cmath>
 
 TEST_CASE(convert_downcast_overflow_test)
 {
@@ -192,4 +195,72 @@ TEST_CASE(convert_nan_convert_updown_test)
     result.visit([&](auto output) { results_vector.assign(output.begin(), output.end()); });
     EXPECT(std::all_of(
         results_vector.begin(), results_vector.end(), [](const auto& x) { return std::isnan(x); }));
+}
+
+TEST_CASE(convert_e8m0_to_float_test)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::fp8e8m0fnu_type, {6}};
+    std::vector<uint8_t> data = {127, 126, 128, 254, 0, 255};
+    auto l                    = mm->add_literal(migraphx::literal::from_raw_buffer(s, data.data()));
+    mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), l);
+    p.compile(migraphx::make_target("ref"));
+    auto result = p.eval({}).back();
+    std::vector<float> results_vector;
+    result.visit([&](auto output) { results_vector.assign(output.begin(), output.end()); });
+    std::vector<float> gold = {1.0f, 0.5f, 2.0f, std::ldexp(1.0f, 127), std::ldexp(1.0f, -127)};
+    EXPECT(std::equal(gold.begin(), gold.end(), results_vector.begin(), [](float x, float y) {
+        return migraphx::float_equal(x, y);
+    }));
+    EXPECT(std::isnan(results_vector.back()));
+}
+
+// Rounds half up, clamps to [2^-127, 2^127], and turns Inf and NaN into NaN
+TEST_CASE(convert_float_to_e8m0_test)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::float_type, {9}};
+    std::vector<float> data = {1.0f,
+                               1.4f,
+                               1.5f,
+                               3.0f,
+                               0.0f,
+                               -2.0f,
+                               std::numeric_limits<float>::max(),
+                               std::numeric_limits<float>::infinity(),
+                               std::numeric_limits<float>::quiet_NaN()};
+    auto l                  = mm->add_literal(migraphx::literal{s, data});
+    mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::fp8e8m0fnu_type}}), l);
+    p.compile(migraphx::make_target("ref"));
+    auto result = p.eval({}).back();
+    EXPECT(result.get_shape().type() == migraphx::shape::fp8e8m0fnu_type);
+    auto output = result.get<migraphx::fp8::fp8e8m0fnu>();
+    std::vector<uint8_t> results_vector;
+    std::transform(output.begin(),
+                   output.end(),
+                   std::back_inserter(results_vector),
+                   [](migraphx::fp8::fp8e8m0fnu x) { return x.data; });
+    std::vector<uint8_t> gold = {127, 127, 128, 129, 0, 0, 254, 255, 255};
+    EXPECT(results_vector == gold);
+}
+
+TEST_CASE(convert_e8m0_transposed_test)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    migraphx::shape s{migraphx::shape::fp8e8m0fnu_type, {2, 2}, {1, 2}};
+    std::vector<uint8_t> data = {127, 128, 129, 130};
+    auto l                    = mm->add_literal(migraphx::literal::from_raw_buffer(s, data.data()));
+    mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), l);
+    p.compile(migraphx::make_target("ref"));
+    auto result = p.eval({}).back();
+    std::vector<float> results_vector;
+    result.visit([&](auto output) { results_vector.assign(output.begin(), output.end()); });
+    std::vector<float> gold = {1.0f, 4.0f, 2.0f, 8.0f};
+    EXPECT(migraphx::verify::verify_rms_range(results_vector, gold));
 }

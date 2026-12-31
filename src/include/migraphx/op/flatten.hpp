@@ -51,7 +51,7 @@ struct flatten
         value normalize;
         normalize["axis"] =
             value::array{normalize_attribute::include_min, normalize_attribute::include_max};
-        return {{"normalize_axes", normalize}};
+        return {{"normalize_axes", normalize}, {"moves_data", true}};
     }
 
     std::string name() const { return "flatten"; }

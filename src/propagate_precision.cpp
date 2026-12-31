@@ -45,7 +45,7 @@ namespace {
 #endif
 
 // Precision must not be propagated across a type-category boundary.
-// fp8 is a quantization type, so it forms its own category.
+// fp8 and the e8m0 block scale type are quantization types, so they form their own category.
 // Crossing that boundary would undo the quantization.
 enum class type_category
 {
@@ -57,7 +57,7 @@ enum class type_category
 type_category get_type_category(shape::type_t t)
 {
     static const std::set<shape::type_t> fp8 = fp8_types{}.get();
-    if(contains(fp8, t))
+    if(contains(fp8, t) or t == shape::fp8e8m0fnu_type)
         return type_category::fp8;
     if(shape::is_integral(t))
         return type_category::integral;

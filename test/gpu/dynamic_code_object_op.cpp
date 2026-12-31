@@ -32,6 +32,7 @@
 #include <migraphx/make_op.hpp>
 #include <migraphx/module.hpp>
 #include <migraphx/register_target.hpp>
+#include <numeric>
 #include <test.hpp>
 #include <pointwise.hpp>
 
@@ -177,6 +178,99 @@ TEST_CASE(dynamic_code_object_zero_output)
     auto empty_result = p.eval(params).back();
     EXPECT(empty_result.get_shape() == migraphx::shape{migraphx::shape::float_type, {0, 1, 1, 1}});
     EXPECT(empty_result.get_shape().elements() == 0);
+}
+
+// A gather of rows of a data input with a dynamic number of rows has a static output shape
+TEST_CASE(dynamic_input_static_output_lowering)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto data =
+        mm->add_parameter("data", migraphx::shape{migraphx::shape::float_type, {{1, 6}, {4, 4}}});
+    auto indices = mm->add_parameter("indices", migraphx::shape{migraphx::shape::int32_type, {2}});
+    auto gather =
+        mm->add_instruction(migraphx::make_op("gather", {{"axis", int64_t{0}}}), data, indices);
+    mm->add_return({gather});
+    EXPECT(not gather->get_shape().any_of_dynamic());
+
+    run_lowering(p);
+    EXPECT(migraphx::any_of(migraphx::iterator_for(*p.get_main_module()),
+                            [](auto ins) { return ins->name() == "gpu::dynamic_code_object_op"; }));
+}
+
+// The data has a different number of rows in each run, so each run needs a different kernel
+TEST_CASE(dynamic_input_static_output_compile)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto data =
+        mm->add_parameter("data", migraphx::shape{migraphx::shape::float_type, {{1, 6}, {4, 4}}});
+    auto indices = mm->add_parameter("indices", migraphx::shape{migraphx::shape::int32_type, {2}});
+    mm->add_return(
+        {mm->add_instruction(migraphx::make_op("gather", {{"axis", int64_t{0}}}), data, indices)});
+
+    auto target = migraphx::make_target("gpu");
+    migraphx::compile_options options;
+    options.backend_options["disable_range_based_splitting"] = true;
+    p.compile(target, options);
+    EXPECT(migraphx::any_of(migraphx::iterator_for(*p.get_main_module()),
+                            [](auto ins) { return ins->name() == "gpu::dynamic_code_object_op"; }));
+
+    for(std::size_t rows : {2, 5, 3})
+    {
+        std::vector<float> data_values(rows * 4);
+        std::iota(data_values.begin(), data_values.end(), 0.0f);
+        std::vector<int32_t> index_values = {1, 0};
+        migraphx::parameter_map params;
+        params["data"]    = target.copy_to(migraphx::argument{
+            migraphx::shape{migraphx::shape::float_type, {rows, 4}}, data_values.data()});
+        params["indices"] = target.copy_to(
+            migraphx::argument{{migraphx::shape::int32_type, {2}}, index_values.data()});
+        for(const auto& [name, s] : p.get_parameter_shapes())
+            if(params.count(name) == 0)
+                params[name] =
+                    target.allocate(s.dynamic() ? migraphx::shape{s.type(), s.max_lens()} : s);
+
+        auto result = target.copy_from(p.eval(params).back());
+        EXPECT(result.get_shape() == migraphx::shape{migraphx::shape::float_type, {2, 4}});
+        EXPECT(result.to_vector<float>() == std::vector<float>{4, 5, 6, 7, 0, 1, 2, 3});
+    }
+}
+
+// A shape that was seen before runs without being compiled again, whichever shape ran in between
+TEST_CASE(dynamic_input_static_output_alternating_shapes)
+{
+    migraphx::program p;
+    auto* mm = p.get_main_module();
+    auto data =
+        mm->add_parameter("data", migraphx::shape{migraphx::shape::float_type, {{1, 6}, {4, 4}}});
+    auto indices = mm->add_parameter("indices", migraphx::shape{migraphx::shape::int32_type, {2}});
+    mm->add_return(
+        {mm->add_instruction(migraphx::make_op("gather", {{"axis", int64_t{0}}}), data, indices)});
+
+    auto target = migraphx::make_target("gpu");
+    migraphx::compile_options options;
+    options.backend_options["disable_range_based_splitting"] = true;
+    p.compile(target, options);
+
+    for(std::size_t rows : {2, 4, 2, 4, 3, 2})
+    {
+        std::vector<float> data_values(rows * 4);
+        std::iota(data_values.begin(), data_values.end(), 0.0f);
+        std::vector<int32_t> index_values = {1, 0};
+        migraphx::parameter_map params;
+        params["data"]    = target.copy_to(migraphx::argument{
+            migraphx::shape{migraphx::shape::float_type, {rows, 4}}, data_values.data()});
+        params["indices"] = target.copy_to(
+            migraphx::argument{{migraphx::shape::int32_type, {2}}, index_values.data()});
+        for(const auto& [name, s] : p.get_parameter_shapes())
+            if(params.count(name) == 0)
+                params[name] =
+                    target.allocate(s.dynamic() ? migraphx::shape{s.type(), s.max_lens()} : s);
+
+        auto result = target.copy_from(p.eval(params).back());
+        EXPECT(result.to_vector<float>() == std::vector<float>{4, 5, 6, 7, 0, 1, 2, 3});
+    }
 }
 
 TEST_CASE(static_zero_outputs_skip_precompile)

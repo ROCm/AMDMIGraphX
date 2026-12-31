@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -94,19 +94,28 @@ static void apply_dequantizelinear(module& m, instruction_ref ins)
 {
     assert(ins->name() == "dequantizelinear");
     auto x_scale = ins->inputs()[1];
-    auto x       = m.insert_instruction(
-        ins, make_op("convert", {{"target_type", x_scale->get_shape().type()}}), ins->inputs()[0]);
+    // e8m0 only holds powers of two, so it is computed in float
+    auto type = x_scale->get_shape().type() == shape::fp8e8m0fnu_type ? shape::float_type
+                                                                      : x_scale->get_shape().type();
+    auto x =
+        m.insert_instruction(ins, make_op("convert", {{"target_type", type}}), ins->inputs()[0]);
 
     if(ins->inputs().size() == 3)
     {
-        auto x_zero_point =
-            m.insert_instruction(ins,
-                                 make_op("convert", {{"target_type", x_scale->get_shape().type()}}),
-                                 ins->inputs()[2]);
+        auto x_zero_point = m.insert_instruction(
+            ins, make_op("convert", {{"target_type", type}}), ins->inputs()[2]);
         x = m.insert_instruction(ins, make_op("sub"), x, x_zero_point);
     }
 
-    m.replace_instruction(ins, make_op("mul"), x, x_scale);
+    if(x_scale->get_shape().type() != type)
+        x_scale = m.insert_instruction(ins, make_op("convert", {{"target_type", type}}), x_scale);
+    if(ins->get_shape().type() == type)
+    {
+        m.replace_instruction(ins, make_op("mul"), x, x_scale);
+        return;
+    }
+    auto mul = m.insert_instruction(ins, make_op("mul"), x, x_scale);
+    m.replace_instruction(ins, make_op("convert", {{"target_type", ins->get_shape().type()}}), mul);
 }
 
 void rewrite_quantization::apply(module& m) const

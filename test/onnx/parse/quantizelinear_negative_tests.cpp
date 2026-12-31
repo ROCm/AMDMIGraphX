@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -38,6 +38,12 @@ TEST_CASE(quantizelinear_scales_and_zp_shape_mismatch_test)
 {
     EXPECT(
         test::throws([&] { read_onnx("quantizelinear_scales_and_zp_shape_mismatch_test.onnx"); }));
+}
+
+// Opsets 19 to 22 require x and y_scale to have the same type
+TEST_CASE(quantizelinear_x_and_scale_type_mismatch_test)
+{
+    EXPECT(test::throws([&] { read_onnx("quantizelinear_x_and_scale_type_mismatch_test.onnx"); }));
 }
 
 TEST_CASE(quantizelinear_output_dtype_and_zp_type_mismatch_test)

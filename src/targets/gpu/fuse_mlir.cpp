@@ -1285,7 +1285,7 @@ struct find_mlir_standalone_op : match::supports_dynamic_shapes
     void apply(module_pass_manager& mpm, const match::matcher_result& r) const
     {
         auto gemm_based_op = r.result;
-        // enable only for fp32/fp16/i8/fp8 types
+        // enable only for fp32/fp16/i8/fp8 types, and e8m0 block scales of a scaled quant_dot
         if(std::any_of(gemm_based_op->inputs().begin(), gemm_based_op->inputs().end(), [&](auto i) {
                return not contains({shape::type_t::float_type,
                                     shape::type_t::half_type,
@@ -1294,7 +1294,8 @@ struct find_mlir_standalone_op : match::supports_dynamic_shapes
                                     shape::type_t::fp8e4m3fnuz_type,
                                     shape::type_t::fp8e5m2fnuz_type,
                                     shape::type_t::fp8e4m3fn_type,
-                                    shape::type_t::fp8e5m2_type},
+                                    shape::type_t::fp8e5m2_type,
+                                    shape::type_t::fp8e8m0fnu_type},
                                    i->get_shape().type());
            }))
             return;

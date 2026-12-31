@@ -1373,6 +1373,24 @@ TEST_CASE(shape_computable)
     EXPECT(not s2.computable());
 }
 
+TEST_CASE(shape_fp8e8m0fnu)
+{
+    migraphx::shape s{migraphx::shape::fp8e8m0fnu_type, {2, 3}};
+    EXPECT(s.computable());
+    EXPECT(s.type_size() == 1);
+    EXPECT(s.bytes() == 6);
+    EXPECT(s.type_string() == "fp8e8m0fnu_type");
+    EXPECT(migraphx::shape::cpp_type(migraphx::shape::fp8e8m0fnu_type) ==
+           "migraphx::fp8::fp8e8m0fnu");
+    EXPECT(migraphx::shape::parse_type("fp8e8m0fnu_type") == migraphx::shape::fp8e8m0fnu_type);
+    EXPECT(migraphx::contains(migraphx::shape::types(), migraphx::shape::fp8e8m0fnu_type));
+    bool visited = false;
+    s.visit_type([&](auto as) {
+        visited = std::is_same<typename decltype(as)::type, migraphx::fp8::fp8e8m0fnu>{};
+    });
+    EXPECT(visited);
+}
+
 TEST_CASE(shape_is_compatible_diff_strides)
 {
     migraphx::shape actual{migraphx::shape::float_type, {1, 1, 8}, {8, 8, 1}};

@@ -5572,6 +5572,297 @@ TEST_CASE(split_sym_dim_dyn_concat_count_root)
     }
 }
 
+TEST_CASE(split_sym_dim_uses_concat_total)
+{
+    // Five inputs with two buckets each exceed the clone limit. The dot only needs the total
+    // length.
+    migraphx::program expected;
+    auto& m = *expected.get_main_module();
+    std::vector<se> lengths;
+    std::vector<migraphx::instruction_ref> inputs;
+    for(auto i : migraphx::range(5))
+    {
+        auto name = "c" + std::to_string(i);
+        auto n    = var(name, {0, 2}, {1, 2});
+        lengths.push_back(n);
+        inputs.push_back(m.add_parameter(
+            name, migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(2)}}}));
+    }
+    auto counts = m.add_instruction(
+        migraphx::make_op("eval_expr_from_shape", {{"expressions", migraphx::to_value(lengths)}}),
+        inputs);
+    inputs.insert(inputs.begin(), counts);
+    auto concat   = m.add_instruction(migraphx::make_op("dyn_concat", {{"axis", 0}}), inputs);
+    auto buffer   = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), concat);
+    auto total    = m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), concat);
+    auto zero     = m.add_literal(migraphx::literal{{migraphx::shape::int64_type, {1}}, {0}});
+    auto sum      = std::accumulate(lengths.begin(), lengths.end(), lit(0), std::plus<se>{});
+    auto selected = m.add_instruction(
+        migraphx::make_op("dyn_slice",
+                          {{"axes", {0}},
+                           {"starts", {0}},
+                           {"ends", migraphx::value::array{migraphx::to_value(sum)}}}),
+        buffer,
+        zero,
+        total);
+    migraphx::shape ws{migraphx::shape::float_type, {2, 2}};
+    auto p       = expected;
+    auto* main   = p.get_main_module();
+    auto data    = std::prev(main->end());
+    auto weights = main->add_parameter("w", ws);
+    main->add_return({main->add_instruction(migraphx::make_op("dot"), data, weights)});
+    run_pass(p);
+
+    std::vector<clone_spec> clones = {{0, 1}, {2, 10}};
+    auto modules = add_clones(expected, 0, clones, [&](auto& sm, const auto& clone) {
+        auto n = var("split_sym_dim_total", {clone.min, clone.max});
+        auto x =
+            sm.add_parameter("#split_sym_dim_input_0_0",
+                             migraphx::shape{migraphx::shape::float_type, {dd{n}, dd{lit(2)}}});
+        auto w      = sm.add_parameter("w", ws);
+        auto padded = sm.add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), x);
+        sm.add_return({sm.add_instruction(migraphx::make_op("dot"), padded, w)});
+    });
+    auto w       = m.add_parameter("w", ws);
+    auto select  = m.add_instruction(
+        migraphx::make_op("select_module",
+                          {{"output_dyn_shapes",
+                            migraphx::to_value(migraphx::shape{
+                                std::vector<migraphx::shape>{selected->get_shape()}})}}),
+        {selected, w},
+        modules);
+    m.add_return({m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select)});
+    EXPECT(matches_expected(p, expected));
+}
+
+// The branches of an if: each applies `op` to x of the main module and returns it
+template <class F>
+migraphx::program make_if_over_x(const se& n, F branch)
+{
+    migraphx::program p;
+    auto& m        = *p.get_main_module();
+    auto cond      = m.add_parameter("cond", migraphx::shape{migraphx::shape::bool_type, {1}});
+    auto x         = m.add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}}});
+    auto* then_mod = branch(p, "then", "relu", x);
+    auto* else_mod = branch(p, "else", "neg", x);
+    auto result    = m.add_instruction(migraphx::make_op("if"), {cond}, {then_mod, else_mod});
+    m.add_return({m.add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), result)});
+    return p;
+}
+
+TEST_CASE(split_sym_dim_specializes_if_branches)
+{
+    // The branches read x of the main module; its symbol is the root of their blocks
+    auto n = var("n", {1, 8}, {2});
+    auto p = make_if_over_x(n, [](auto& prog, const auto& name, const auto& op, auto x) {
+        auto* sm = prog.create_module(name);
+        sm->add_return({sm->add_instruction(migraphx::make_op(op), x)});
+        return sm;
+    });
+    run_pass(p);
+
+    auto expected = make_if_over_x(n, [&](auto& prog, const auto& name, const auto& op, auto x) {
+        std::vector<clone_spec> clones = {{1, 1}, {2, 2}, {3, 8}};
+        std::vector<migraphx::module_ref> modules;
+        std::transform(
+            clones.begin(), clones.end(), std::back_inserter(modules), [&](const auto& clone) {
+                auto* sm = prog.create_module(std::string{name} + ":split_sym_dim_0_" +
+                                              std::to_string(modules.size()));
+                auto clone_x =
+                    clone.min == clone.max
+                        ? sm->add_parameter(
+                              "x", migraphx::shape{migraphx::shape::float_type, {clone.min}})
+                        : sm->add_parameter(
+                              "x",
+                              migraphx::shape{migraphx::shape::float_type,
+                                              {dd{var("n", {clone.min, clone.max})}}});
+                auto padded =
+                    sm->add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), clone_x);
+                sm->add_return({sm->add_instruction(migraphx::make_op(op), padded)});
+                return sm;
+            });
+        auto* sm    = prog.create_module(name);
+        auto select = sm->add_instruction(
+            migraphx::make_op("select_module",
+                              {{"output_dyn_shapes",
+                                migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{
+                                    migraphx::shape{migraphx::shape::float_type, {dd{n}}}}})}}),
+            {x},
+            modules);
+        sm->add_return(
+            {sm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select)});
+        return sm;
+    });
+    EXPECT(matches_expected(p, expected));
+}
+
+TEST_CASE(split_sym_dim_captures_only_the_sum)
+{
+    auto sum = var("a", {0, 2}) + var("b", {0, 2});
+    auto p   = make_if_over_x(sum, [](auto& prog, const auto& name, const auto& op, auto x) {
+        auto* sm = prog.create_module(name);
+        sm->add_return({sm->add_instruction(migraphx::make_op(op), x)});
+        return sm;
+    });
+    run_pass(p);
+    auto expected = make_if_over_x(sum, [](auto& prog, const auto& name, const auto& op, auto x) {
+        auto* branch = prog.create_module(name);
+        std::vector<migraphx::module_ref> modules;
+        for(const auto& clone : std::vector<clone_spec>{{0, 1}, {2, 4}})
+        {
+            auto* sm = prog.create_module(std::string{name} + ":split_sym_dim_0_" +
+                                          std::to_string(modules.size()));
+            auto n   = var("split_sym_dim_total", {clone.min, clone.max});
+            auto input =
+                sm->add_parameter("x", migraphx::shape{migraphx::shape::float_type, {dd{n}}});
+            auto padded =
+                sm->add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), input);
+            sm->add_return({sm->add_instruction(migraphx::make_op(op), padded)});
+            modules.push_back(sm);
+        }
+        auto select = branch->add_instruction(
+            migraphx::make_op("select_module",
+                              {{"output_dyn_shapes",
+                                migraphx::to_value(migraphx::shape{
+                                    std::vector<migraphx::shape>{x->get_shape()}})}}),
+            {x},
+            modules);
+        branch->add_return(
+            {branch->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), select)});
+        return branch;
+    });
+    EXPECT(matches_expected(p, expected));
+}
+
+TEST_CASE(split_sym_dim_keeps_captured_sum_with_its_terms)
+{
+    auto a = var("a", {1, 2});
+    auto b = var("b", {1, 2});
+    migraphx::program p;
+    auto* m        = p.get_main_module();
+    auto cond      = m->add_parameter("cond", {migraphx::shape::bool_type, {1}});
+    auto x         = m->add_parameter("x", {migraphx::shape::float_type, {dd{a}, dd{a + b}}});
+    auto y         = m->add_parameter("y", {migraphx::shape::float_type, {dd{a + b}, dd{b}}});
+    auto* then_mod = p.create_module("then");
+    then_mod->add_return({then_mod->add_instruction(migraphx::make_op("dot"), x, y)});
+    auto* else_mod = p.create_module("else");
+    auto neg       = else_mod->add_instruction(migraphx::make_op("neg"), x);
+    else_mod->add_return({else_mod->add_instruction(migraphx::make_op("dot"), neg, y)});
+    auto result = m->add_instruction(migraphx::make_op("if"), {cond}, {then_mod, else_mod});
+    m->add_return(
+        {m->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), result)});
+
+    run_pass(p);
+
+    std::size_t dots = 0;
+    for(auto* mod : p.get_modules())
+    {
+        for(const auto& ins : *mod)
+        {
+            if(ins.name() != "dot")
+                continue;
+            const auto& lhs = ins.inputs().front()->get_shape().lens();
+            const auto& rhs = ins.inputs().back()->get_shape().lens();
+            EXPECT(lhs[1] == lhs[0] + rhs[1]);
+            ++dots;
+        }
+    }
+    EXPECT(dots == 8);
+}
+
+TEST_CASE(split_sym_dim_checks_all_captures)
+{
+    auto n = var("n", {1, 8}, {2});
+    auto k = var("k", {1, 3});
+    migraphx::program p;
+    auto* m   = p.get_main_module();
+    auto cond = m->add_parameter("cond", {migraphx::shape::bool_type, {1}});
+    auto x    = m->add_parameter("x", {migraphx::shape::float_type, {dd{n}}});
+    auto y    = m->add_parameter("y", {migraphx::shape::float_type, {dd{n}, dd{lit(2) * k}}});
+
+    // Neither branch can resolve k, regardless of which input supplies n first.
+    auto* then_mod = p.create_module("then");
+    auto rx        = then_mod->add_instruction(migraphx::make_op("relu"), x);
+    auto ny        = then_mod->add_instruction(migraphx::make_op("neg"), y);
+    then_mod->add_return({rx, ny});
+    auto* else_mod = p.create_module("else");
+    auto ey        = else_mod->add_instruction(migraphx::make_op("neg"), y);
+    auto ex        = else_mod->add_instruction(migraphx::make_op("relu"), x);
+    else_mod->add_return({ex, ey});
+    auto result = m->add_instruction(migraphx::make_op("if"), {cond}, {then_mod, else_mod});
+    m->add_return(
+        {m->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), result),
+         m->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 1}}), result)});
+
+    auto expected = p;
+    run_pass(p);
+    EXPECT(matches_expected(p, expected));
+}
+
+TEST_CASE(split_sym_dim_if_parameter_shadows_capture)
+{
+    // The branch reads x from the parent and takes its weights through a local parameter named x.
+    const migraphx::shape data_shape{migraphx::shape::float_type,
+                                     {dd{var("n", {1, 2})}, dd{lit(4)}}};
+    const migraphx::shape weights_shape{migraphx::shape::float_type, {4, 4}};
+    const migraphx::shape cond_shape{migraphx::shape::bool_type, {1}};
+    migraphx::program p;
+    {
+        auto* m        = p.get_main_module();
+        auto cond      = m->add_parameter("cond", cond_shape);
+        auto x         = m->add_parameter("x", data_shape);
+        auto weights   = m->add_parameter("weights", weights_shape);
+        auto* then_mod = p.create_module("then");
+        auto w         = then_mod->add_parameter("x", weights_shape);
+        then_mod->add_return({then_mod->add_instruction(migraphx::make_op("dot"), x, w)});
+        auto* else_mod = p.create_module("else");
+        else_mod->add_return({x});
+        auto result =
+            m->add_instruction(migraphx::make_op("if"), {cond, weights}, {then_mod, else_mod});
+        m->add_return(
+            {m->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), result)});
+    }
+    run_pass(p);
+
+    migraphx::program expected;
+    {
+        auto* m        = expected.get_main_module();
+        auto cond      = m->add_parameter("cond", cond_shape);
+        auto x         = m->add_parameter("x", data_shape);
+        auto weights   = m->add_parameter("weights", weights_shape);
+        auto* then_mod = expected.create_module("then");
+        auto w         = then_mod->add_parameter("x", weights_shape);
+        std::vector<migraphx::module_ref> clones;
+        for(std::size_t n : {1, 2})
+        {
+            auto* sm    = expected.create_module("then:split_sym_dim_0_" + std::to_string(n - 1));
+            auto data   = sm->add_parameter("#split_sym_dim_input_0_0",
+                                            {migraphx::shape::float_type, {n, 4}});
+            auto weight = sm->add_parameter("x", weights_shape);
+            auto padded =
+                sm->add_instruction(migraphx::make_op("fixed_pad", {{"value", 0.0f}}), data);
+            sm->add_return({sm->add_instruction(migraphx::make_op("dot"), padded, weight)});
+            clones.push_back(sm);
+        }
+        auto select = then_mod->add_instruction(
+            migraphx::make_op(
+                "select_module",
+                {{"output_dyn_shapes",
+                  migraphx::to_value(migraphx::shape{std::vector<migraphx::shape>{data_shape}})}}),
+            {x, w},
+            clones);
+        then_mod->add_return({then_mod->add_instruction(
+            migraphx::make_op("get_tuple_elem", {{"index", 0}}), select)});
+        auto* else_mod = expected.create_module("else");
+        else_mod->add_return({x});
+        auto result =
+            m->add_instruction(migraphx::make_op("if"), {cond, weights}, {then_mod, else_mod});
+        m->add_return(
+            {m->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), result)});
+    }
+    EXPECT(matches_expected(p, expected));
+}
+
 TEST_CASE(split_sym_dim_keeps_unsupported_dependency_outside_clone)
 {
     auto n = var("n", {1, 8}, {2});

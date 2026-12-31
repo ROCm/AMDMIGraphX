@@ -159,6 +159,7 @@ struct freezer_context
     // Non-owning view of the tables the caller keeps alive for this freeze.
     const std::unordered_map<sym::expr, std::size_t>* values   = nullptr;
     const std::vector<instruction_ref>* runtime_extent_sources = nullptr;
+    const std::unordered_map<sym::expr, sym::expr>* root_substitutions = nullptr;
 };
 
 // Re-emits the operation in static form for the given fixed symbol values.

@@ -383,29 +383,28 @@ struct dependency_cache
     const std::set<std::size_t>& at(instruction_ref source) const { return values.at(source); }
 };
 
-bool is_data_dependent_output_slice(instruction_ref slice)
+std::string slice_producer(instruction_ref slice)
 {
     const auto& inputs = slice->inputs();
     if(inputs.empty())
-        return false;
+        return {};
     auto buffer = inputs.front();
     if(buffer->name() != "get_tuple_elem" or buffer->inputs().size() != 1)
-        return false;
-    return contains({"nonzero", "nonmaxsuppression", "topk", "dyn_concat"},
-                    buffer->inputs().front()->name());
+        return {};
+    return buffer->inputs().front()->name();
 }
 
 struct root_source_info
 {
+    std::vector<instruction_ref> inputs;
     symbol_source_map symbols;
     std::vector<instruction_ref> ordered;
 
-    // The roots that data-dependent slices introduce, and those slices.
+    // Runtime lengths from data-dependent slices and captured sums.
     std::unordered_set<sym::expr> data_roots;
     std::unordered_set<instruction_ref> data_sources;
 
-    // Register the variable dimensions of the source that no earlier source provides.
-    std::vector<sym::expr> add(instruction_ref source)
+    std::vector<sym::expr> add(instruction_ref source, bool use_sum)
     {
         std::vector<sym::expr> roots;
         const auto& s = source->get_shape();
@@ -413,11 +412,20 @@ struct root_source_info
             return roots;
         for(const auto& d : s.dyn_dims())
         {
-            if(not d.is_symbolic() or d.sym_expr.name() != "variable")
+            if(not d.is_symbolic())
+                continue;
+            // A concat or capture supplies the total even when the summands are out of scope.
+            bool total = use_sum and d.sym_expr.name() == "+" and is_variable_axis(d) and
+                         sym::find_variables(d.sym_expr).size() > 1;
+            if(d.sym_expr.name() != "variable" and not total)
                 continue;
             auto root = sym::as_symbol(d.sym_expr);
             if(symbols.emplace(root, source).second)
+            {
                 roots.push_back(root);
+                if(total)
+                    data_roots.insert(root);
+            }
         }
         if(not roots.empty())
             ordered.push_back(source);
@@ -428,13 +436,23 @@ struct root_source_info
 root_source_info find_root_sources(const module& m)
 {
     root_source_info result;
-    for(const auto& name : m.get_parameter_names())
-        result.add(m.get_parameter(name));
+    result.inputs = m.get_parameters();
+    // A capture still needs validation when another input provides the same root.
+    std::unordered_set<instruction_ref> captured;
+    for(auto ins : iterator_for(m))
+        for(auto input : ins->inputs())
+            if(not m.has_instruction(input) and captured.insert(input).second)
+                result.inputs.push_back(input);
+    for(auto input : result.inputs)
+        result.add(input, contains(captured, input));
     for(auto ins : iterator_for(m))
     {
-        if(ins->name() != "dyn_slice" or not is_data_dependent_output_slice(ins))
+        if(ins->name() != "dyn_slice")
             continue;
-        auto roots = result.add(ins);
+        auto producer = slice_producer(ins);
+        if(not contains({"nonzero", "nonmaxsuppression", "topk", "dyn_concat"}, producer))
+            continue;
+        auto roots = result.add(ins, producer == "dyn_concat");
         if(roots.empty())
             continue;
         result.data_sources.insert(ins);
@@ -654,6 +672,20 @@ bool has_bounded_interval(const sym::expr& expression)
            sym::to<int64_t>(interval.max) != std::numeric_limits<int64_t>::max();
 }
 
+bool roots_fit_clone_limit(const std::vector<const root_spec*>& roots, std::size_t max_clones)
+{
+    std::size_t clone_count = 1;
+    for(const auto* root : roots)
+    {
+        if(root->specializations.size() > std::numeric_limits<std::size_t>::max() / clone_count)
+            return false;
+        clone_count *= root->specializations.size();
+        if(max_clones != 0 and clone_count > max_clones)
+            return false;
+    }
+    return true;
+}
+
 struct root_collection
 {
     std::optional<std::unordered_map<sym::expr, root_spec>> specs =
@@ -662,8 +694,6 @@ struct root_collection
     void append_direct(const shape::dynamic_dimension& dimension)
     {
         if(not specs.has_value() or not dimension.is_symbolic())
-            return;
-        if(dimension.sym_expr.name() != "variable")
             return;
         if(not has_bounded_interval(dimension.sym_expr))
         {
@@ -674,7 +704,9 @@ struct root_collection
         auto root        = sym::as_symbol(dimension.sym_expr);
         auto name        = root.to_string();
         auto interval    = dimension.get_interval();
-        auto optimal_set = dimension.get_optimals();
+        // Avoid enumerating the Cartesian product of the summands' optimals.
+        auto optimal_set =
+            root.name() == "variable" ? dimension.get_optimals() : std::set<std::size_t>{};
         if(any_of(optimal_set, [&](auto x) { return x < interval.min or x > interval.max; }))
         {
             specs.reset();
@@ -712,7 +744,57 @@ struct root_collection
                        root_spec{root, std::move(name), interval, {}, std::move(specializations)});
     }
 
+    // Returns false when a dimension cannot be collected
+    bool append_all(const std::vector<shape::dynamic_dimension>& dimensions)
+    {
+        for(const auto& dimension : dimensions)
+            if(dimension.is_symbolic() and dimension.sym_expr.name() == "variable")
+                append_direct(dimension);
+        return valid();
+    }
+
     bool valid() const { return specs.has_value(); }
+
+    bool can_specialize_terms(const sym::expr& sum, std::size_t max_clones) const
+    {
+        assert(valid());
+        std::vector<const root_spec*> terms;
+        for(const auto& variable : sym::find_variables(sum))
+        {
+            auto it = specs->find(variable);
+            if(it == specs->end())
+                return false;
+            terms.push_back(&it->second);
+        }
+        return roots_fit_clone_limit(terms, max_clones);
+    }
+
+    bool append_data_roots(root_source_info& sources, std::size_t max_clones)
+    {
+        // Keep a sum and its terms in the same specialization when they fit the clone limit.
+        for(const auto& [root, source] : sources.symbols)
+        {
+            if(root.name() == "+" and can_specialize_terms(root, max_clones))
+            {
+                sources.data_roots.erase(root);
+                sources.data_sources.erase(source);
+            }
+        }
+        for(const auto& root : sources.data_roots)
+        {
+            auto source            = sources.symbols.at(root);
+            const auto& dimensions = source->get_shape().dyn_dims();
+            auto found = std::find_if(dimensions.begin(), dimensions.end(), [&](const auto& d) {
+                return d.is_symbolic() and sym::as_symbol(d.sym_expr) == root;
+            });
+            if(found == dimensions.end())
+                return false;
+            append_direct(*found);
+            if(not valid())
+                return false;
+        }
+        return true;
+    }
 
     bool contains_roots_for(const shape::dynamic_dimension& dimension) const
     {
@@ -720,6 +802,9 @@ struct root_collection
             return true;
         if(not specs.has_value() or not has_bounded_interval(dimension.sym_expr))
             return false;
+        if(dimension.sym_expr.name() == "+" and
+           contains(*specs, sym::as_symbol(dimension.sym_expr)))
+            return true;
         auto variables = sym::find_variables(dimension.sym_expr);
         return not variables.empty() and
                all_of(variables, [&](const auto& variable) { return contains(*specs, variable); });
@@ -728,48 +813,32 @@ struct root_collection
 
 // Collect the independent symbols that enter through module parameters or data-dependent slices.
 // Each symbol's min, optimals, and max partition its runtime interval into specialization buckets.
-std::optional<std::vector<root_spec>> collect_roots(const module& m,
-                                                    const symbol_source_map& root_sources)
+std::optional<std::vector<root_spec>> collect_roots(root_source_info& sources,
+                                                    std::size_t max_clones)
 {
     root_collection collected;
-    auto parameters = m.get_parameters();
-    for(auto parameter : parameters)
+    for(auto input : sources.inputs)
     {
-        const auto& s = parameter->get_shape();
+        const auto& s = input->get_shape();
         if(s.dynamic() and not s.symbolic())
             return std::nullopt;
         if(not s.symbolic())
             continue;
-        for(const auto& dimension : s.dyn_dims())
-            collected.append_direct(dimension);
-        if(not collected.valid())
+        if(not collected.append_all(s.dyn_dims()))
             return std::nullopt;
     }
-    for(const auto& [root, source] : root_sources)
-    {
-        if(source->name() == "@param")
-            continue;
-        const auto& dimensions = source->get_shape().dyn_dims();
-        auto found =
-            std::find_if(dimensions.begin(), dimensions.end(), [&, &root = root](const auto& d) {
-                return d.is_symbolic() and d.sym_expr.name() == "variable" and
-                       sym::as_symbol(d.sym_expr) == root;
-            });
-        if(found == dimensions.end())
-            return std::nullopt;
-        collected.append_direct(*found);
-        if(not collected.valid())
-            return std::nullopt;
-    }
+    if(not collected.append_data_roots(sources, max_clones))
+        return std::nullopt;
     auto& root_specs = *collected.specs;
     if(root_specs.empty())
         return std::nullopt;
-    if(not all_of(parameters, [&](auto parameter) {
-           const auto& s = parameter->get_shape();
-           return not s.symbolic() or all_of(s.dyn_dims(), [&](const auto& dimension) {
-               return collected.contains_roots_for(dimension);
-           });
-       }))
+    auto gives_roots = [&](instruction_ref ins) {
+        const auto& s = ins->get_shape();
+        return not s.symbolic() or all_of(s.dyn_dims(), [&](const auto& dimension) {
+            return collected.contains_roots_for(dimension);
+        });
+    };
+    if(not all_of(sources.inputs, gives_roots))
         return std::nullopt;
 
     std::vector<root_spec> roots;
@@ -780,18 +849,16 @@ std::optional<std::vector<root_spec>> collect_roots(const module& m,
                    [](auto& entry) { return std::move(entry.second); });
     std::sort(
         roots.begin(), roots.end(), [](const auto& x, const auto& y) { return x.name < y.name; });
-    std::unordered_set<std::string> symbol_names;
-    std::transform(roots.begin(),
-                   roots.end(),
-                   std::inserter(symbol_names, symbol_names.end()),
-                   [](const auto& root) { return root.name; });
+    sym::symbol_name_registry symbol_names;
+    for(const auto& root : roots)
+        if(root.root.name() == "variable")
+            symbol_names.resolve(root.name);
 
     for(auto& root : roots)
     {
-        std::string target_name = "split_sym_dim_" + root.name + "_target";
-        while(contains(symbol_names, target_name))
-            target_name += "_";
-        symbol_names.insert(target_name);
+        if(root.root.name() != "variable")
+            root.name = symbol_names.allocate("split_sym_dim_total");
+        auto target_name = symbol_names.allocate("split_sym_dim_" + root.name + "_target");
         std::set<sym::scalar> targets;
         std::transform(
             root.specializations.begin(),
@@ -825,51 +892,43 @@ shape substitute_shape(const shape& s,
     return {s.type(), dimensions, strides};
 }
 
-void append_shape_roots(std::unordered_set<sym::expr>& result, const shape& s)
+template <class Roots>
+std::unordered_set<sym::expr> find_extent_roots(const sym::expr& extent, const Roots& roots)
+{
+    if(extent.name() == "+")
+    {
+        auto sum = sym::as_symbol(extent);
+        if(contains(roots, sum))
+            return {sum};
+    }
+    return sym::find_variables(extent);
+}
+
+void append_shape_roots(std::unordered_set<sym::expr>& result,
+                        const shape& s,
+                        const std::unordered_set<sym::expr>& data_roots)
 {
     if(not s.symbolic())
         return;
     for(const auto& d : s.dyn_dims())
-    {
-        auto variables = sym::find_variables(d.sym_expr);
-        result.insert(variables.begin(), variables.end());
-    }
+        result.merge(find_extent_roots(d.sym_expr, data_roots));
     for(const auto& stride : s.dyn_strides())
-    {
-        auto variables = sym::find_variables(stride);
-        result.insert(variables.begin(), variables.end());
-    }
+        result.merge(find_extent_roots(stride, data_roots));
 }
 
-bool roots_fit_clone_limit(const std::vector<const root_spec*>& roots, std::size_t max_clones)
-{
-    std::size_t clone_count = 1;
-    for(const auto* root : roots)
-    {
-        if(root->specializations.size() > std::numeric_limits<std::size_t>::max() / clone_count)
-            return false;
-        clone_count *= root->specializations.size();
-        if(max_clones != 0 and clone_count > max_clones)
-            return false;
-    }
-    return true;
-}
-
-std::optional<std::vector<const root_spec*>> find_instruction_roots(
-    const symbolic_op_info& info, const std::vector<root_spec>& roots, std::size_t max_clones)
+std::optional<std::vector<const root_spec*>>
+find_instruction_roots(const symbolic_op_info& info,
+                       const std::vector<root_spec>& roots,
+                       const std::unordered_set<sym::expr>& data_roots,
+                       std::size_t max_clones)
 {
     std::unordered_set<sym::expr> required;
-    append_shape_roots(required, info.get_output_shape());
+    append_shape_roots(required, info.get_output_shape(), data_roots);
     for(const auto& input : info.get_input_shapes())
-        append_shape_roots(required, input);
+        append_shape_roots(required, input, data_roots);
     for(const auto& operand : info.operands)
-    {
         for(const auto& mask : operand.masks)
-        {
-            auto variables = sym::find_variables(mask.extent);
-            required.insert(variables.begin(), variables.end());
-        }
-    }
+            required.merge(find_extent_roots(mask.extent, data_roots));
 
     std::vector<const root_spec*> result;
     for(const auto& root : roots)
@@ -1771,7 +1830,7 @@ struct block_dependency_graph
             if(not plan.info.starts_specialization_block())
                 return;
             auto clone_limit    = plan.info.allow_block_merge ? max_clones : 0;
-            auto required_roots = find_instruction_roots(plan.info, roots, clone_limit);
+            auto required_roots = find_instruction_roots(plan.info, roots, data_roots, clone_limit);
             if(required_roots.has_value())
                 add({{&plan}, std::move(*required_roots), {}, {}});
         });
@@ -1798,7 +1857,7 @@ struct block_dependency_graph
                contains(absorbed_candidates, plan.info.ins))
                 return;
             auto clone_limit    = plan.info.allow_block_merge ? max_clones : 0;
-            auto required_roots = find_instruction_roots(plan.info, roots, clone_limit);
+            auto required_roots = find_instruction_roots(plan.info, roots, data_roots, clone_limit);
             if(required_roots.has_value())
                 add({{&plan}, std::move(*required_roots), {}, {}});
         });
@@ -2111,7 +2170,7 @@ struct runtime_cache
                              instruction_ref input,
                              const axis_mask& mask,
                              const std::vector<instruction_ref>& sources,
-                             const std::unordered_map<sym::expr, sym::expr>& fixed_substitutions)
+                             const std::unordered_map<sym::expr, sym::expr>& root_substitutions)
     {
         const auto& s = input->get_shape();
         assert(not s.dynamic());
@@ -2125,7 +2184,7 @@ struct runtime_cache
                               get_or_add_index_literal(m, lens[mask.axis]));
         auto extent =
             m.add_instruction(make_op("multibroadcast", {{"out_lens", lens}}),
-                              get_or_add_extent(m, mask.extent.subs(fixed_substitutions), sources));
+                              get_or_add_extent(m, mask.extent.subs(root_substitutions), sources));
         auto valid = m.add_instruction(make_op("convert", {{"target_type", shape::bool_type}}),
                                        m.add_instruction(make_op("less"), index, extent));
         auto fill  = m.add_instruction(make_op("multibroadcast", {{"out_lens", lens}}),
@@ -2255,7 +2314,7 @@ struct clone_context
     cloned_values* values                                               = nullptr;
     const std::unordered_map<sym::expr, std::size_t>* freeze            = nullptr;
     const std::vector<instruction_ref>* runtime_extent_sources          = nullptr;
-    const std::unordered_map<sym::expr, sym::expr>* fixed_substitutions = nullptr;
+    const std::unordered_map<sym::expr, sym::expr>* root_substitutions  = nullptr;
     runtime_cache cache;
     std::unordered_map<instruction_ref, std::vector<instruction_ref>> reusable_pads;
     std::vector<emitted_padding_variant> padding_variants;
@@ -2358,7 +2417,7 @@ struct clone_context
                 arg,
                 [&](instruction_ref masked, const auto& mask) {
                     return cache.add_mask(
-                        *clone_module, masked, mask, *runtime_extent_sources, *fixed_substitutions);
+                        *clone_module, masked, mask, *runtime_extent_sources, *root_substitutions);
                 });
     }
 
@@ -2389,7 +2448,8 @@ struct clone_context
                             source,
                             args,
                             freezer_context{.values                 = freeze,
-                                            .runtime_extent_sources = runtime_extent_sources});
+                                            .runtime_extent_sources = runtime_extent_sources,
+                                            .root_substitutions     = root_substitutions});
         else
         {
             clone = clone_module->add_instruction(
@@ -2560,7 +2620,7 @@ struct block_frame
                 continue;
             for(const auto& expression : plan->info.runtime_extent_expressions)
             {
-                auto variables = sym::find_variables(expression);
+                auto variables = find_extent_roots(expression, root_sources);
                 std::copy_if(
                     variables.begin(),
                     variables.end(),
@@ -2593,8 +2653,12 @@ struct block_frame
             {
                 auto parameter_name =
                     source->get_operator().to_value().at("parameter").to<std::string>();
-                params.emplace(std::move(parameter_name), input_index);
-                continue;
+                // A captured parameter can have the same name as a local parameter.
+                if(m.has_instruction(source) or used_names.insert(parameter_name).second)
+                {
+                    params.emplace(std::move(parameter_name), input_index);
+                    continue;
+                }
             }
             if(source->name() == "@literal")
             {
@@ -2742,13 +2806,13 @@ struct block_frame
     // extents. Inputs are padded or masked as planned, and operators such as dyn_slice and symbolic
     // broadcast are rewritten to static forms. No dynamic operation may remain in the emitted
     // clone body.
-    clone_build
-    build_clone(const std::string& name,
-                const block_dependency_graph& graph,
-                const symbolic_op_plans& plans,
-                const std::unordered_map<sym::expr, std::size_t>& freeze,
-                const std::unordered_map<sym::expr, shape::dynamic_dimension::interval>& subranges,
-                const std::unordered_map<sym::expr, sym::expr>& fixed_substitutions) const
+    clone_build build_clone(
+        const std::string& name,
+        const block_dependency_graph& graph,
+        const symbolic_op_plans& plans,
+        const std::unordered_map<sym::expr, std::size_t>& freeze,
+        const std::unordered_map<const root_spec*, shape::dynamic_dimension::interval>& subranges,
+        const std::unordered_map<sym::expr, sym::expr>& root_substitutions) const
     {
         module clone_module{name};
         std::unordered_map<sym::expr, sym::expr> subrange_symbols;
@@ -2758,14 +2822,14 @@ struct block_frame
                        [](const auto& item) {
                            const auto& [root, interval] = item;
                            return std::make_pair(
-                               root, sym::var(root.to_string(), {interval.min, interval.max}));
+                               root->root, sym::var(root->name, {interval.min, interval.max}));
                        });
         std::unordered_map<sym::expr, sym::expr> frozen_symbols;
         transform_if(
             freeze.begin(),
             freeze.end(),
             std::inserter(frozen_symbols, frozen_symbols.end()),
-            [&](const auto& item) { return not contains(subranges, item.first); },
+            [&](const auto& item) { return not contains(subrange_symbols, item.first); },
             [](const auto& item) { return std::make_pair(item.first, sym::lit(item.second)); });
         cloned_values values;
         for(const auto& [parameter_name, input_index] : params)
@@ -2785,7 +2849,7 @@ struct block_frame
         std::unordered_map<sym::expr, std::size_t> fixed_runtime_values;
         for(const auto& [root, interval] : subranges)
             if(interval.min == interval.max)
-                fixed_runtime_values.emplace(root, interval.min);
+                fixed_runtime_values.emplace(root->root, interval.min);
 
         std::vector<instruction_ref> runtime_extent_inputs;
         std::transform(
@@ -2799,7 +2863,7 @@ struct block_frame
                               .values                 = &values,
                               .freeze                 = &freeze,
                               .runtime_extent_sources = &runtime_extent_inputs,
-                              .fixed_substitutions    = &fixed_substitutions};
+                              .root_substitutions     = &root_substitutions};
         for(auto source : body)
             context.emit(source);
         match::find_matches(clone_module, deduplicate_eval_expr_from_shape{});
@@ -2934,13 +2998,14 @@ void specialize_blocks(module_pass_manager& mpm,
         replacements.current_block = block_number;
         frame->resolve_inputs(replacements, output_values);
 
-        std::unordered_map<sym::expr, sym::expr> fixed_substitutions;
-        transform_if(
-            block.roots.begin(),
-            block.roots.end(),
-            std::inserter(fixed_substitutions, fixed_substitutions.end()),
-            [](const auto* root) { return root->interval.min == root->interval.max; },
-            [](const auto* root) { return std::make_pair(root->root, root->target_symbol); });
+        std::unordered_map<sym::expr, sym::expr> root_substitutions;
+        for(const auto* root : block.roots)
+        {
+            if(root->interval.min == root->interval.max)
+                root_substitutions.emplace(root->root, root->target_symbol);
+            else if(root->root.name() != "variable")
+                root_substitutions.emplace(root->root, sym::var(root->name));
+        }
         std::vector<std::size_t> specialization_lens;
         std::transform(block.roots.rbegin(),
                        block.roots.rend(),
@@ -2957,7 +3022,7 @@ void specialize_blocks(module_pass_manager& mpm,
             auto specialization_indices = specialization_shape.multi(clone_index);
             std::reverse(specialization_indices.begin(), specialization_indices.end());
             std::unordered_map<sym::expr, std::size_t> freeze;
-            std::unordered_map<sym::expr, shape::dynamic_dimension::interval> subranges;
+            std::unordered_map<const root_spec*, shape::dynamic_dimension::interval> subranges;
             for(auto&& [root, specialization_index] :
                 views::zip(block.roots, specialization_indices))
             {
@@ -2967,12 +3032,12 @@ void specialize_blocks(module_pass_manager& mpm,
                 const auto& [target, runtime_range] = *specialization;
                 freeze[root->root]                  = target;
                 freeze[root->target_symbol]         = target;
-                subranges[root->root]               = runtime_range;
+                subranges[root]                     = runtime_range;
             }
             auto name = m.name() + ":split_sym_dim_" + std::to_string(block_number) + "_" +
                         std::to_string(clone_index);
             auto built =
-                frame->build_clone(name, graph, plans, freeze, subranges, fixed_substitutions);
+                frame->build_clone(name, graph, plans, freeze, subranges, root_substitutions);
             clones.push_back(std::move(built.clone));
             clone_outputs.push_back(std::move(built.output_case));
         }
@@ -3009,7 +3074,7 @@ void split_sym_dim::apply(module_pass_manager& mpm) const
     root_info          = find_root_sources(m);
     auto& root_sources = root_info.symbols;
 
-    auto roots = collect_roots(m, root_sources);
+    auto roots = collect_roots(root_info, max_clones);
     if(not roots.has_value())
         return;
 

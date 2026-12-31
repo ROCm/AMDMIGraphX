@@ -81,6 +81,7 @@ int main(int argc, const char* argv[])
          "test_select_module_index",
          "test_split_single_dyn_dim",
          "test_split_sym_dim_bounded_prefix_dyn_slice",
+         "test_split_sym_dim_if_branches",
          "test_split_sym_dim_loop_outer_view",
          "test_split_sym_dim_loop_reads_outer_value",
          "test_split_sym_dim_data_dependent_concat",

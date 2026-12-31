@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -212,7 +212,7 @@ instruction_ref add_pooling_op(const op_desc& opd, onnx_parser::node_info info, 
         // calculate expected output shape
         orig_padding.insert(orig_padding.begin() + kdims, 2, 0);
         orig_padding.insert(orig_padding.begin(), 2, 0);
-        op::pad pad{orig_padding, 0.0f};
+        op::pad pad{{orig_padding.begin(), orig_padding.end()}, 0.0f};
         shape padded_shape = pad.compute_shape({l0->get_shape()});
 
         // make an op just to get its output shape

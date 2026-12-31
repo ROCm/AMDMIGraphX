@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -62,7 +62,7 @@ static void update_op(const instruction_ref& input, const instruction_ref& ins, 
     std::copy(pads_l.begin(), pads_l.end(), padding.begin() + 2);
     std::copy(pads_r.begin(), pads_r.end(), padding.begin() + kdims + 2 + 2);
 
-    auto pad_op = m.insert_instruction(ins, op::pad{padding}, input);
+    auto pad_op = m.insert_instruction(ins, op::pad{{padding.begin(), padding.end()}}, input);
 
     auto new_inputs    = ins->inputs();
     new_inputs.front() = pad_op;
@@ -97,7 +97,8 @@ static void update_pooling(const instruction_ref& input, const instruction_ref& 
         // maxpool uses lowest value for padding
         pad_val = std::numeric_limits<float>::lowest();
     }
-    auto pad_op   = m.insert_instruction(ins, op::pad{padding, pad_val}, input);
+    auto pad_op =
+        m.insert_instruction(ins, op::pad{{padding.begin(), padding.end()}, pad_val}, input);
 
     auto new_inputs    = ins->inputs();
     new_inputs.front() = pad_op;

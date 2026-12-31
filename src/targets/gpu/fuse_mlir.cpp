@@ -22,6 +22,7 @@
  * THE SOFTWARE.
  */
 #include <migraphx/gpu/fuse_mlir.hpp>
+#include <migraphx/gpu/device_name.hpp>
 #include <migraphx/gpu/mlir.hpp>
 #include <migraphx/builtin.hpp>
 #include <migraphx/instruction.hpp>
@@ -385,6 +386,8 @@ enum class mlir_mode
 {
     all,
     fast,
+    // fast, but with every fp8 GEMM: without hipBLASLt only MLIR can run them
+    fast_all_fp8,
     int8,
     none
 };
@@ -398,8 +401,8 @@ auto is_mlir_dot(mlir_mode mode)
             return false;
         if(ins->get_shape().dynamic())
             return true;
-        // fp8 GEMMs always go to MLIR instead of hipBLASLt
-        if(contains(fp8_types{}.get(), ins->inputs().front()->get_shape().type()))
+        if(mode == mlir_mode::fast_all_fp8 and
+           contains(fp8_types{}.get(), ins->inputs().front()->get_shape().type()))
             return true;
         // MX types quantization has 4 inputs
         // having all MX GEMM go to MLIR
@@ -407,7 +410,7 @@ auto is_mlir_dot(mlir_mode mode)
         {
             return true;
         }
-        if(mode != mlir_mode::fast)
+        if(mode != mlir_mode::fast and mode != mlir_mode::fast_all_fp8)
             return true;
         auto a = ins->inputs().front()->get_shape();
         auto b = ins->inputs().back()->get_shape();
@@ -1871,6 +1874,9 @@ void fuse_mlir::apply(module_pass_manager& mpm) const
         return std::max(m1, m2);
     };
 
+    const mlir_mode fast_dot =
+        ctx != nullptr and hipblaslt_supported(*ctx) ? mlir_mode::fast : mlir_mode::fast_all_fp8;
+
     match::find_matches(mpm, find_channel_slice_convolution{});
     mpm.run_pass(dead_code_elimination{});
 
@@ -1880,14 +1886,14 @@ void fuse_mlir::apply(module_pass_manager& mpm) const
     match::find_matches(mpm, find_mlir_attention_op{});
     mpm.run_pass(dead_code_elimination{});
 
-    match::find_matches(
-        mpm, find_mlir_dot_widening_reduce{.dot_mode = get_mode("fused_dot", mlir_mode::fast)});
+    match::find_matches(mpm,
+                        find_mlir_dot_widening_reduce{.dot_mode = get_mode("fused_dot", fast_dot)});
     mpm.run_pass(dead_code_elimination{});
 
     match::find_matches(
         mpm,
         find_mlir_fused_ops{.conv_mode = get_mode("fused_convolution", mlir_mode::fast),
-                            .dot_mode  = get_mode("fused_dot", mlir_mode::fast)});
+                            .dot_mode  = get_mode("fused_dot", fast_dot)});
 
     // gfx12 lacks an accurate half version of MIOpen convolution_backwards path, so
     // always route it through rocMLIR regardless of MIOpen availability or user
@@ -1904,7 +1910,7 @@ void fuse_mlir::apply(module_pass_manager& mpm) const
         find_mlir_standalone_conv_op{.mode    = get_mode("convolution", mlir_mode::fast),
                                      .counter = &counter},
         find_mlir_standalone_conv_backwards_op{.mode = conv_backwards_mode, .counter = &counter},
-        find_mlir_standalone_dot_op{.mode = get_mode("dot", mlir_mode::fast), .counter = &counter});
+        find_mlir_standalone_dot_op{.mode = get_mode("dot", fast_dot), .counter = &counter});
 
     mpm.run_pass(dead_code_elimination{});
 
@@ -1923,7 +1929,7 @@ void fuse_mlir::apply(module_pass_manager& mpm) const
         match::find_matches(
             mpm,
             find_mlir_split_reduce{.conv_mode = get_mode("fused_convolution", mlir_mode::fast),
-                                   .dot_mode  = get_mode("fused_dot", mlir_mode::fast)});
+                                   .dot_mode  = get_mode("fused_dot", fast_dot)});
     }
 
     match::find_matches(mpm, find_pointwise_mlir{});

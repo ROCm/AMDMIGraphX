@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -61,9 +61,14 @@ void quantize_8bits_pass::apply(module& m) const // NOLINT
         assert(op_val.contains("ins_index"));
 
         auto param_index = op_val.at("ins_index").to<std::size_t>();
-        auto param       = quant_params[param_index];
+        auto input       = ins->inputs().front();
+        if(contains(skip_params, param_index))
+        {
+            m.replace_instruction(ins, input);
+            continue;
+        }
 
-        auto input = ins->inputs().front();
+        auto param = quant_params[param_index];
         auto s     = input->get_shape();
         if(contains(quantizable_types, s.type()) and s.type() != precision)
         {

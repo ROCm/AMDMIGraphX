@@ -26,6 +26,7 @@
 
 #include <migraphx/kernels/algorithm.hpp>
 #include <migraphx/kernels/array.hpp>
+#include <migraphx/kernels/bit.hpp>
 #include <migraphx/kernels/index.hpp>
 #include <migraphx/kernels/math.hpp>
 #include <migraphx/kernels/ops.hpp>
@@ -210,53 +211,148 @@ __device__ inline auto load_box(Box sorted_boxes, index_int i)
                       sorted_boxes[make_array(0, i, 3)]);
 }
 
-// Build a row mask for the first NumBoxes sorted boxes. Each uint32_t word
-// represents one 32-box column block.
-// `sorted_boxes`: per-block 3D view, dims([1, >=NumBoxes, 4])
-// `mask`:         uint32 mask tensor, dims([NumBoxes * ceil_div(NumBoxes, 32)])
-template <index_int NumBoxes, class SortedBoxes, class Mask>
-__device__ void nms_make_iou_mask(const index idx,
-                                  const SortedBoxes sorted_boxes,
-                                  Mask mask,
-                                  const float iou_threshold)
+// Several threads can set bits of one word in shared memory at the same time, so the words are
+// read and updated atomically.
+__device__ inline uint32_t nms_load_bits(const uint32_t& word)
 {
-    static_assert(NumBoxes > 1);
+    return __scoped_atomic_load_n(&word, __ATOMIC_RELAXED, __MEMORY_SCOPE_WRKGRP);
+}
+
+__device__ inline void nms_set_bits(uint32_t& word, uint32_t bits)
+{
+    __scoped_atomic_fetch_or(&word, bits, __ATOMIC_RELAXED, __MEMORY_SCOPE_WRKGRP);
+}
+
+// Index of the sorted box at or after `start` that is not removed and comes after `n` such
+// boxes, or NumBoxes when there is no such box. The unused bits of the last word have to be set.
+template <index_int NumBoxes, class Removed>
+__device__ inline index_int nms_find_kept(const Removed& removed, index_int start, index_int n)
+{
     constexpr index_int col_blocks = nms_mask_col_blocks(NumBoxes);
-    constexpr index_int mask_words = NumBoxes * col_blocks;
-    idx.local_stride(mask_words, [&](auto word_idx) {
-        const index_int i         = word_idx / col_blocks;
-        const index_int col_block = word_idx % col_blocks;
-        const index_int col_start = col_block * nms_mask_bits;
-        const index_int col_end   = min(col_start + nms_mask_bits, NumBoxes);
-        const index_int start     = max(i + 1, col_start);
-        uint32_t word             = 0;
-        if(start < col_end)
+    MIGRAPHX_ASSERT(start < NumBoxes);
+    index_int col_block = start / nms_mask_bits;
+    // Skip the boxes before `start` in its word
+    uint32_t kept = ~nms_load_bits(removed[col_block]) & (~uint32_t{0} << (start % nms_mask_bits));
+    while(popcount(kept) <= n)
+    {
+        n -= popcount(kept);
+        ++col_block;
+        if(col_block == col_blocks)
+            return NumBoxes;
+        kept = ~nms_load_bits(removed[col_block]);
+    }
+    // Clearing the lowest set bit skips a box
+    for(; n > 0; --n)
+        kept &= kept - 1;
+    return col_block * nms_mask_bits + countr_zero(kept);
+}
+
+// Number of boxes that the greedy filter resolves at a time
+constexpr index_int nms_tile_size = nms_mask_bits;
+
+// The next boxes that are not removed. They are kept in shared memory.
+template <class T>
+struct nms_tile
+{
+    // Position of the box in the sorted boxes, or the number of boxes when there is no box
+    uninitialized_buffer<index_int, nms_tile_size> indices;
+    uninitialized_buffer<array<T, 4>, nms_tile_size> boxes;
+    // Bit k is set when box k of the tile comes after the box and overlaps it
+    uninitialized_buffer<uint32_t, nms_tile_size> overlaps;
+};
+
+// Fill the tile with the first boxes from `start` on that are not removed.
+template <index_int NumBoxes, class SortedBoxes, class Removed, class Tile>
+__device__ void nms_fill_tile(const index idx,
+                              const SortedBoxes sorted_boxes,
+                              const Removed& removed,
+                              Tile& tile,
+                              const index_int start)
+{
+    idx.local_stride(nms_tile_size, [&](auto k) {
+        const index_int i = nms_find_kept<NumBoxes>(removed, start, k);
+        if(i < NumBoxes)
+            tile.boxes[k] = load_box(sorted_boxes, i);
+        tile.indices[k]  = i;
+        tile.overlaps[k] = 0;
+    });
+}
+
+// Set the overlaps between the boxes of the tile.
+template <index_int NumBoxes, class Tile>
+__device__ void nms_find_tile_overlaps(const index idx, Tile& tile, const float iou_threshold)
+{
+    idx.local_stride(nms_tile_size * nms_tile_size, [&](auto pair) {
+        const index_int k     = pair / nms_tile_size;
+        const index_int later = pair % nms_tile_size;
+        if(later <= k or tile.indices[later] == NumBoxes)
+            return;
+        if(nms_iou_over_threshold(tile.boxes[k], tile.boxes[later], iou_threshold))
+            nms_set_bits(tile.overlaps[k], uint32_t{1} << later);
+    });
+}
+
+// Remove the boxes from `start` on that overlap one of the selected boxes of the tile. A box
+// that is removed already is skipped. With more threads than boxes, the selected boxes are split
+// into groups, so that several threads compare one box.
+template <index_int NumBoxes, class SortedBoxes, class Removed, class Tile>
+__device__ void nms_remove_overlaps(const index idx,
+                                    const SortedBoxes sorted_boxes,
+                                    Removed& removed,
+                                    const Tile& tile,
+                                    const uint32_t selected,
+                                    const index_int start,
+                                    const float iou_threshold)
+{
+    const index_int num_boxes = NumBoxes - start;
+    const index_int nlocal    = idx.nlocal();
+    // The number of groups is a power of two, and this is its exponent
+    index_int groups_log2 = 0;
+    while((nms_tile_size >> groups_log2) > 1 and (num_boxes << (groups_log2 + 1)) <= nlocal)
+        ++groups_log2;
+    const index_int group_size = nms_tile_size >> groups_log2;
+    const uint32_t group_bits  = ~uint32_t{0} >> (nms_mask_bits - group_size);
+    idx.local_stride(num_boxes << groups_log2, [&](auto item) {
+        const index_int j     = start + (item >> groups_log2);
+        const index_int group = item & ((index_int{1} << groups_log2) - 1);
+        const uint32_t bit    = uint32_t{1} << (j % nms_mask_bits);
+        auto& word            = removed[j / nms_mask_bits];
+        if((nms_load_bits(word) & bit) != 0)
+            return;
+        const auto box = load_box(sorted_boxes, j);
+        // Clearing the lowest set bit goes to the next selected box
+        for(uint32_t rest = selected & (group_bits << (group * group_size)); rest != 0;
+            rest &= rest - 1)
         {
-            const auto box_i = load_box(sorted_boxes, i);
-            for(index_int j = start; j < col_end; ++j)
+            if(nms_iou_over_threshold(tile.boxes[countr_zero(rest)], box, iou_threshold))
             {
-                if(nms_iou_over_threshold(box_i, load_box(sorted_boxes, j), iou_threshold))
-                    word |= uint32_t{1} << (j - col_start);
+                nms_set_bits(word, bit);
+                break;
             }
         }
-        mask[word_idx] = word;
     });
 }
 
 // Greedy filter that writes selections into a per-batch per-class region of
-// output, reading scores and original-box indices from the sorted_* views.
+// output, reading scores, boxes and original-box indices from the sorted_* views.
+// `sorted_boxes`: per-block 3D view, dims([1, >=NumBoxes, 4])
+// The boxes are resolved a tile at a time. The overlaps between the boxes of the tile give the
+// selected boxes of the tile, and then the boxes after the tile are compared with them. So a box
+// after the tile is only compared with selected boxes, and the threads synchronize three times
+// per tile.
 template <index_int NumBoxes,
           index_int NumClasses,
           class SortedScores,
+          class SortedBoxes,
           class SortedIndices,
-          class Mask,
           class Output,
           class Counts>
 __device__ void nms_filter_per_block(const index idx,
                                      const SortedScores sorted_scores,
+                                     const SortedBoxes sorted_boxes,
                                      const SortedIndices sorted_indices,
-                                     const Mask mask,
                                      const int max_output,
+                                     const float iou_threshold,
                                      const float score_thr,
                                      Output block_output,
                                      Counts bc_counts)
@@ -267,41 +363,59 @@ __device__ void nms_filter_per_block(const index idx,
     const int class_idx            = block_id % NumClasses;
     constexpr index_int col_blocks = nms_mask_col_blocks(NumBoxes);
     __shared__ uninitialized_buffer<uint32_t, col_blocks> removed;
+    __shared__ nms_tile<typename SortedBoxes::type> tile;
     // Match the ref op: only filter by score when score_threshold > 0.
     const bool do_score_filter = score_thr > 0.f;
     idx.local_stride(col_blocks, [&](auto col_block) {
         const index_int col_start = col_block * nms_mask_bits;
-        const index_int col_end   = min(col_start + nms_mask_bits, NumBoxes);
         uint32_t word             = 0;
-        for(index_int i = col_start; i < col_end; ++i)
+        for(index_int bit = 0; bit < nms_mask_bits; ++bit)
         {
-            if(do_score_filter and sorted_scores[i] < score_thr)
-                word |= uint32_t{1} << (i - col_start);
+            const index_int i = col_start + bit;
+            if(i >= NumBoxes or (do_score_filter and sorted_scores[i] < score_thr))
+                word |= uint32_t{1} << bit;
         }
         removed[col_block] = word;
     });
-    __syncthreads();
-    // sequential per-block greedy filter to match greedy NMS algorithm
-    auto num_selected = block_sync_copy_index_if_n(
-        NumBoxes,
-        max_output,
-        [&](auto i) {
-            return (removed[i / nms_mask_bits] & (uint32_t{1} << (i % nms_mask_bits))) == 0;
-        },
-        [&](auto i, auto output_idx) {
+
+    const index_int max_selected = max_output;
+    index_int num_selected       = 0;
+    index_int start              = 0;
+    while(start < NumBoxes and num_selected < max_selected)
+    {
+        __syncthreads();
+        nms_fill_tile<NumBoxes>(idx, sorted_boxes, removed, tile, start);
+        __syncthreads();
+        nms_find_tile_overlaps<NumBoxes>(idx, tile, iou_threshold);
+        __syncthreads();
+        // sequential greedy filter in the tile, which every thread does to get the same result
+        uint32_t selected   = 0;
+        uint32_t overlapped = 0;
+        for(index_int k = 0; k < nms_tile_size; ++k)
+        {
+            const index_int i = tile.indices[k];
+            if(i == NumBoxes or num_selected == max_selected)
+                break;
+            const uint32_t bit = uint32_t{1} << k;
+            if((overlapped & bit) != 0)
+                continue;
             if(idx.local == 0)
             {
                 // copy over box on thread 0
                 array<typename Output::type, 3> tmp = {batch_idx, class_idx, sorted_indices[i]};
-                auto output_iter = block_output.begin_at(array<index_int, 3>{0, output_idx, 0});
+                auto output_iter = block_output.begin_at(array<index_int, 3>{0, num_selected, 0});
                 copy(tmp.begin(), tmp.end(), output_iter);
             }
-            const index_int start_block = i / nms_mask_bits;
-            idx.local_stride(col_blocks - start_block, [&](auto block_offset) {
-                const auto col_block = start_block + block_offset;
-                removed[col_block] |= mask[i * col_blocks + col_block];
-            });
-        });
+            selected |= bit;
+            overlapped |= tile.overlaps[k];
+            ++num_selected;
+        }
+        // Without a last box in the tile there are no boxes left
+        start = min(tile.indices[nms_tile_size - 1] + 1, NumBoxes);
+        if(start < NumBoxes and num_selected < max_selected)
+            nms_remove_overlaps<NumBoxes>(
+                idx, sorted_boxes, removed, tile, selected, start, iou_threshold);
+    }
 
     if(idx.local == 0)
         bc_counts[block_id] = num_selected;
@@ -310,8 +424,8 @@ __device__ void nms_filter_per_block(const index idx,
 // TODO: Merge the nonmaxsuppression_sort and nonmaxsuppression_filter kernels by relaxing
 // the AlignedNumBoxes restriction for the sort.
 // Per-block filter driver: one block per (batch_idx, class_idx). Slices the
-// global sorted_* arrays and passes the views to the IoU-mask and greedy
-// filter helpers. Box coordinates are assumed to already be in corner form.
+// global sorted_* arrays and passes the views to the greedy filter helper.
+// Box coordinates are assumed to already be in corner form.
 template <index_int NumBatches,
           index_int NumClasses,
           index_int NumBoxes,
@@ -322,7 +436,6 @@ template <index_int NumBatches,
           class MaxOut,
           class IouThr,
           class ScoreThr,
-          class Mask,
           class Output,
           class Counts>
 __device__ void nonmaxsuppression_filter(const SortedScores sorted_scores,
@@ -331,7 +444,6 @@ __device__ void nonmaxsuppression_filter(const SortedScores sorted_scores,
                                          const MaxOut max_out_p,
                                          const IouThr iou_thr_p,
                                          const ScoreThr score_thr_p,
-                                         Mask mask,
                                          Output output,
                                          Counts bc_counts)
 {
@@ -345,18 +457,16 @@ __device__ void nonmaxsuppression_filter(const SortedScores sorted_scores,
     const float iou_thr_val              = iou_thr_p[0];
     const float score_thr_val            = score_thr_p[0];
 
-    slice_schedule<per_block>(idx, slice_axes<1>())(sorted_scores, sorted_indices, mask)(
-        [&](auto my_sorted_scores, auto my_sorted_indices, auto my_mask) {
+    slice_schedule<per_block>(idx, slice_axes<1>())(sorted_scores, sorted_indices)(
+        [&](auto my_sorted_scores, auto my_sorted_indices) {
             slice_schedule<per_block>(idx, slice_axes<1, 2>())(sorted_boxes, output)(
                 [&](auto my_sorted_boxes, auto my_output) {
-                    nms_make_iou_mask<NumBoxes>(idx, my_sorted_boxes, my_mask, iou_thr_val);
-
-                    __syncthreads();
                     nms_filter_per_block<NumBoxes, NumClasses>(idx,
                                                                my_sorted_scores,
+                                                               my_sorted_boxes,
                                                                my_sorted_indices,
-                                                               my_mask,
                                                                max_output_boxes_per_class,
+                                                               iou_thr_val,
                                                                score_thr_val,
                                                                my_output,
                                                                bc_counts);

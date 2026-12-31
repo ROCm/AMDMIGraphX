@@ -62,3 +62,5 @@ template struct test_conv_3x3_pad1_small_spatial<8, 8>;
 // 12x12: typical bottleneck spatial in the topaz model; mixes interior and
 // border tiles within the same workgroup.
 template struct test_conv_3x3_pad1_small_spatial<12, 12>;
+// 128 input channels: selected by the gfx1100 heuristic.
+template struct test_conv_3x3_pad1_small_spatial<12, 12, 64, 128>;

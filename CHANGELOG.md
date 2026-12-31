@@ -52,6 +52,7 @@ Full documentation for MIGraphX is available at
 * Fixed parsing ONNX `LayerNormalization` with a dynamic input and a 1-D scale or bias, which failed with "lens() called on a dynamic shape" (#5572).
 * Fixed fp16 attention blocks that `fuse_attention` leaves unfused, such as a decode step with a kv cache built by `Concat`, giving `NaN`: q.k^T was written as fp16 before the scale and could overflow. When MLIR takes the `dot`, the convert to float that a promoted softmax starts with is now fused into it, so it writes the float result (#5583).
 * Fixed ONNX `ConvTranspose` with a nonzero `output_padding` and a nonzero end pad writing zeros, or only the bias, to the `output_padding` positions instead of their computed values (#5638).
+* Fixed `quantize_int8` and `quantize_fp8` (`--int8` and `--fp8`) aborting when cross-compiling with `--gpu-arch`. Calibration runs the program, which a cross-compile target cannot do, so it now runs on the ref target.
 
 ### Optimized
 

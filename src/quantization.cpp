@@ -39,6 +39,9 @@
 #include <migraphx/op/capture.hpp>
 #include <migraphx/ranges.hpp>
 #include <migraphx/target.hpp>
+#include <migraphx/context.hpp>
+#include <migraphx/register_target.hpp>
+#include <migraphx/logger.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/pass_manager.hpp>
 #include <migraphx/normalize_ops.hpp>
@@ -90,6 +93,12 @@ static void quantize_8bits(program& prog,
                            const std::vector<parameter_map>& calibration,
                            const std::unordered_set<std::string>& ins_names)
 {
+    // Calibration evaluates the program, which a cross-compile target cannot do, so use ref instead
+    const bool calibrate_on_ref     = is_cross_compiling(t.get_context());
+    const target calibration_target = calibrate_on_ref ? make_target("ref") : t;
+    if(calibrate_on_ref)
+        log::warn() << "Cross-compiling, so calibration runs on the CPU, which can be slow";
+
     // Run optimize_module() before converting to int8/fp8 to const eval and fold in FP32 to
     // avoid loss of precision.
     run_passes(prog, {normalize_ops{}, optimize_module{}}, quant_tracer());
@@ -106,7 +115,7 @@ static void quantize_8bits(program& prog,
         // scale and shift is need for only int8 type, and we do not
         // consider shift, so set shift to 0
         std::vector<float> vec_val;
-        argument arg = t.copy_from(args.front());
+        argument arg = calibration_target.copy_from(args.front());
         arg.visit([&](auto output) { vec_val.assign(output.begin(), output.end()); });
         auto max_val                = *std::max_element(vec_val.begin(), vec_val.end());
         auto min_val                = *std::min_element(vec_val.begin(), vec_val.end());
@@ -133,7 +142,7 @@ static void quantize_8bits(program& prog,
 
     // use the calibration data to compute the quantization scale
     auto capture_prog = prog;
-    capture_prog.compile(t);
+    capture_prog.compile(calibration_target);
 
     // use all calibration data to run the program to calculate the
     // quantization scale and shift
@@ -145,11 +154,11 @@ static void quantize_8bits(program& prog,
             if(arg.count(x.first) > 0)
             {
                 assert(x.second == arg.at(x.first).get_shape());
-                m[x.first] = t.copy_to(arg.at(x.first));
+                m[x.first] = calibration_target.copy_to(arg.at(x.first));
             }
             else
             {
-                m[x.first] = t.allocate(x.second);
+                m[x.first] = calibration_target.allocate(x.second);
             }
         }
         capture_prog.eval(m);

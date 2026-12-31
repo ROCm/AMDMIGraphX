@@ -1780,6 +1780,7 @@ TEST_CASE(simplify_concat_multi_use_move)
         m1.add_return({cat, neg});
     }
     run_pass(m1);
+    EXPECT(m1.validate() == m1.end());
 
     migraphx::module m2;
     {
@@ -1794,6 +1795,65 @@ TEST_CASE(simplify_concat_multi_use_move)
     }
     EXPECT(m1.sort() == m2.sort());
 }
+
+// The other output of the multi-use input ra feeds the concat through tanh, so it cannot be
+// moved after the concat to read a slice of the fused result. Skip the group.
+TEST_CASE(simplify_concat_multi_use_output_feeds_concat)
+{
+    auto s = migraphx::shape{migraphx::shape::float_type, {2, 3}};
+    migraphx::module m1;
+    {
+        auto a   = m1.add_parameter("a", s);
+        auto b   = m1.add_parameter("b", s);
+        auto ra  = m1.add_instruction(migraphx::make_op("relu"), a);
+        auto rb  = m1.add_instruction(migraphx::make_op("relu"), b);
+        auto neg = m1.add_instruction(migraphx::make_op("neg"), ra);
+        auto t   = m1.add_instruction(migraphx::make_op("tanh"), neg);
+        auto cat = m1.add_instruction(migraphx::make_op("concat", {{"axis", 0}}), ra, rb, t);
+        m1.add_return({cat});
+    }
+    migraphx::module m2 = m1;
+    run_pass(m1);
+    // Checked before sorting, which would repair a broken instruction order
+    EXPECT(m1.validate() == m1.end());
+    EXPECT(m1.sort() == m2.sort());
+}
+
+// Moving the captured value's users would move the if and its tuple element
+// after the concat that consumes them. The capture can also be indirect.
+template <bool Indirect>
+static void simplify_concat_multi_use_capture()
+{
+    auto s = migraphx::shape{migraphx::shape::float_type, {2, 3}};
+    migraphx::program p1;
+    {
+        auto* mm      = p1.get_main_module();
+        auto cond     = mm->add_parameter("cond", {migraphx::shape::bool_type, {1}});
+        auto a        = mm->add_parameter("a", s);
+        auto b        = mm->add_parameter("b", s);
+        auto ra       = mm->add_instruction(migraphx::make_op("relu"), a);
+        auto rb       = mm->add_instruction(migraphx::make_op("relu"), b);
+        auto captured = Indirect ? mm->add_instruction(migraphx::make_op("neg"), ra) : ra;
+
+        auto* then_mod = p1.create_module("then");
+        auto t         = then_mod->add_instruction(migraphx::make_op("tanh"), captured);
+        then_mod->add_return({t});
+        auto* else_mod = p1.create_module("else");
+        else_mod->add_return({b});
+
+        auto branch = mm->add_instruction(migraphx::make_op("if"), {cond}, {then_mod, else_mod});
+        auto y   = mm->add_instruction(migraphx::make_op("get_tuple_elem", {{"index", 0}}), branch);
+        auto cat = mm->add_instruction(migraphx::make_op("concat", {{"axis", 0}}), ra, rb, y);
+        mm->add_return({cat});
+    }
+    migraphx::program p2 = p1;
+    migraphx::run_passes(p1, {migraphx::simplify_algebra{}, migraphx::dead_code_elimination{}});
+    EXPECT(p1.validate() == p1.get_main_module()->end());
+    EXPECT(p1 == p2);
+}
+
+TEST_CASE_REGISTER(simplify_concat_multi_use_capture<false>);
+TEST_CASE_REGISTER(simplify_concat_multi_use_capture<true>);
 
 // Cascading DenseNet pattern: x -> a -> cat1 -> b -> cat2 -> c -> cat3.
 // Each concat reuses earlier results. Verify no invalid module is produced.

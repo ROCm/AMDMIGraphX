@@ -342,8 +342,8 @@ struct parse_resize : op_parser<parse_resize>
                                                    resize_args& resize,
                                                    instruction_ref args_0)
     {
-        // If scales/sizes are constant and input is static, emit 1-input resize with attributes
-        if(resize.is_constant_scale_input() and not args_0->get_shape().dynamic())
+        // If scales/sizes are constant, emit 1-input resize with attributes
+        if(resize.is_constant_scale_input())
         {
             // Use sizes attribute when the ONNX input was int64 sizes to preserve
             // exact output dimensions.  Using scales would lose precision for
@@ -378,8 +378,8 @@ struct parse_resize : op_parser<parse_resize>
                                               resize_args& resize,
                                               instruction_ref& args_0)
     {
-        // If scales/sizes are constant and input is static, emit 1-input resize with attributes
-        if(resize.is_constant_scale_input() and not args_0->get_shape().dynamic())
+        // If scales/sizes are constant, emit 1-input resize with attributes
+        if(resize.is_constant_scale_input())
         {
             if(resize.is_sizes_input)
             {
@@ -412,7 +412,7 @@ struct parse_resize : op_parser<parse_resize>
                                              instruction_ref& args_0)
     {
         // Emit resize operation with cubic mode - the JIT kernel handles the interpolation
-        if(resize.is_constant_scale_input() and not args_0->get_shape().dynamic())
+        if(resize.is_constant_scale_input())
         {
             if(resize.is_sizes_input)
             {

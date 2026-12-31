@@ -97,6 +97,7 @@
 #include <migraphx/gpu/lower_reshape.hpp>
 #include <migraphx/gpu/lowering.hpp>
 #include <migraphx/gpu/schedule_model.hpp>
+#include <migraphx/gpu/standardize_outputs.hpp>
 #include <migraphx/gpu/sync_device.hpp>
 #include <migraphx/gpu/target.hpp>
 #include <migraphx/gpu/write_literals.hpp>
@@ -471,7 +472,7 @@ struct pipeline_factory
         std::size_t max_memory =
             get_context()->is_cross_compile() ? std::numeric_limits<std::size_t>::max() : 0;
         return {
-            auto_contiguous{.standardize_outputs = backend_opts.standardize_outputs},
+            auto_contiguous{},
             dead_code_elimination{},
             lowering{get_context(), options.offload_copy},
             eliminate_device_copy{},
@@ -487,6 +488,7 @@ struct pipeline_factory
             compile_miopen{get_generic_context()},
             dead_code_elimination{},
 #endif
+            enable_pass(backend_opts.standardize_outputs, standardize_outputs{}),
             fuse_ops{get_context(), options.fast_math},
             dead_code_elimination{},
             enable_pass(backend_opts.eliminate_concat_past_present, fuse_concat_past_present{}),

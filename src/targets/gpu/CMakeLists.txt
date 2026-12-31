@@ -324,6 +324,7 @@ add_library(migraphx_gpu
     schedule_model.cpp
     sqlite_binary_cache.cpp
     sqlite_problem_cache.cpp
+    standardize_outputs.cpp
     sync_device.cpp
     target.cpp
     time_op.cpp

@@ -44,6 +44,28 @@ This workflow runs the `MiGraphX performance benchmarks` and generates reports b
     For more details, please refer to the [benchmark.yaml](https://github.com/ROCm/AMDMIGraphX/blob/develop/.github/workflows/benchmark.yaml) file in the repository.
 
 ---
+## `bump-rocmlirtriton.yaml`
+
+<p>
+Keeps rocmlirTriton in `requirements.txt` on the newest release of <a href="https://github.com/ROCm/rocmlirTriton/releases">ROCm/rocmlirTriton</a>: when there is a newer one, it opens a pull request that moves the pin to it.
+</p>
+
+- ## Trigger
+    - `repository_dispatch` of type `rocmlirtriton-release`: sent by the `notify-migraphx` job of rocmlirTriton's [Source Archive](https://github.com/ROCm/rocmlirTriton/blob/develop/.github/workflows/source-archive.yml) workflow after it publishes a release from `develop`, so the PR opens right away. The event's payload is not used.
+
+    - Schedule: every hour at 23 minutes past, for releases whose event was not sent or was lost.
+
+    - Manually through the "Run workflow" button in the Actions tab.
+
+- ## Jobs
+     - `bump`: reads the rocmlirTriton commit pinned on `develop` (the `source-<commit>` release archive in `requirements.txt`). It then looks for the newest published `source-<commit>` release whose `rocmlirTriton.tar.xz` has finished uploading, whose commit is on rocmlirTriton's `develop` and is ahead of the pinned one. It never moves the pin back, and it leaves alone a pin that has diverged from rocmlirTriton's `develop`. The PR (branch `rocmlirtriton-bump`, labels `dependencies` and `rocMLIR`) is opened with the `gh-app-migraphx-bot-pr-write` GitHub App token, so `ci.yaml` and the other pull request workflows run on it; a PR opened with `GITHUB_TOKEN` would not start them. CODEOWNERS are requested as reviewers.
+         - If the PR is already open and a newer release comes out, the workflow moves the PR to it. It does not touch the PR when nothing changed, so CI is not re-run every hour, and it never overwrites commits that people pushed to the PR branch (merges from `develop` don't count).
+         - If `develop` already has the newest release, for example after someone bumped it by hand, the workflow closes its open PR with a comment and deletes the branch.
+         - Closing the PR without merging it turns that release down: the workflow does not open another PR until a newer release comes out.
+
+    For more details, please refer to the [bump-rocmlirtriton.yaml](https://github.com/ROCm/AMDMIGraphX/blob/develop/.github/workflows/bump-rocmlirtriton.yaml) file in the repository.
+
+---
 
 ## `ci.yaml`
 

@@ -1061,6 +1061,40 @@ static se round_trip(const se& e)
     return migraphx::from_value<se>(v);
 }
 
+TEST_CASE(sym_trunc)
+{
+    using migraphx::sym::scalar;
+    using migraphx::sym::trunc;
+    const auto n = var("n", {-7, 7});
+    const auto e = trunc(n / 2.0);
+    EXPECT(e.eval({{n, -7}}) == scalar{-3});
+    EXPECT(e.eval({{n, 7}}) == scalar{3});
+    EXPECT(e.eval_interval_default() == interval{-3, 3});
+    EXPECT((e / 2).eval({{n, 7}}) == scalar{1});
+    EXPECT(round_trip(e) == e);
+    EXPECT(parse("trunc(n / 2.5)") == trunc(var("n") / 2.5));
+    EXPECT(trunc(e) == e);
+    EXPECT((trunc(lit(3.0)) / 2).eval({}) == scalar{1});
+}
+
+TEST_CASE(sym_trunc_integral)
+{
+    using migraphx::sym::trunc;
+    const auto n = var("n", {1, 16});
+    const auto x = n / 2.0;
+    const auto c = less_than(lit(1.0), x);
+    EXPECT(trunc(c) == c);
+    EXPECT(trunc(equal_to(x, lit(2.0))) == equal_to(x, lit(2.0)));
+    EXPECT(trunc(floor(x)) == floor(x));
+    EXPECT(trunc(ceil(x)) == ceil(x));
+    const auto e = max(abs(n - 2), min(n / 2 + n % 3, 2 * n));
+    EXPECT(trunc(e) == e);
+    EXPECT(not is_integral(x));
+    EXPECT(not is_integral(n % 2.5));
+    EXPECT(not is_integral(floor(x) / 2));
+    EXPECT(not is_integral(sqrt(n)));
+}
+
 TEST_CASE(serialize_empty)
 {
     se e;
@@ -1640,6 +1674,47 @@ TEST_CASE(serialize_comparison_survives_round_trip)
     auto h2   = round_trip(h);
     auto out2 = round_trip(out);
     EXPECT(strict_less(out2, h2) == std::optional<bool>{true});
+}
+
+TEST_CASE(compare_known_order)
+{
+    auto n = var("n", {1, 16});
+    EXPECT(migraphx::sym::less_than(n, lit(20)) == lit(1));
+    EXPECT(migraphx::sym::less_than(lit(20), n) == lit(0));
+    EXPECT(migraphx::sym::less_than(n, n) == lit(0));
+    EXPECT(migraphx::sym::equal_to(n, n) == lit(1));
+    EXPECT(migraphx::sym::equal_to(n, lit(20)) == lit(0));
+}
+
+TEST_CASE(compare_symbols)
+{
+    auto n    = var("n", {1, 16});
+    auto less = migraphx::sym::less_than(n, lit(8));
+    auto eq   = migraphx::sym::equal_to(n, lit(8));
+    auto at   = [&](const se& e, int64_t v) {
+        return migraphx::sym::to<int64_t>(e.eval({{n, migraphx::sym::scalar{v}}}));
+    };
+    EXPECT(at(less, 7) == 1);
+    EXPECT(at(less, 8) == 0);
+    EXPECT(at(eq, 8) == 1);
+    EXPECT(at(eq, 9) == 0);
+    for(const auto& e : {less, eq})
+    {
+        auto bounds = e.eval_interval();
+        EXPECT(migraphx::sym::to<int64_t>(bounds.min) == 0);
+        EXPECT(migraphx::sym::to<int64_t>(bounds.max) == 1);
+    }
+    // A known operand folds the comparison
+    EXPECT(less.subs({{n, lit(3)}}) == lit(1));
+    EXPECT(eq.subs({{n, lit(3)}}) == lit(0));
+}
+
+TEST_CASE(serialize_compare)
+{
+    auto n = var("n");
+    auto e = migraphx::sym::less_than(n, lit(4)) + migraphx::sym::equal_to(n, lit(2));
+    EXPECT(round_trip(e) == e);
+    EXPECT(parse(e.to_string()) == e);
 }
 
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

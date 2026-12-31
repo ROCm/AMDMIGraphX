@@ -28,6 +28,7 @@
 #include "test.hpp"
 #include <array>
 #include <limits>
+#include <unordered_map>
 #include <utility>
 
 using migraphx::shape;
@@ -172,9 +173,13 @@ TEST_CASE(op_sym_convert_float_whole_numbers)
                             {shape{shape::float_type, {1}}},
                             {symbolic_tensor_value{migraphx::sym::min(lit(5.0), s)}}) ==
            symbolic_tensor_value{migraphx::sym::min(lit(5), s)});
-    // A fraction would be truncated at run time
-    EXPECT(not symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::int64_type}}),
-                                shape{shape::int64_type, {1}},
+    EXPECT(symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::int64_type}}),
+                            shape{shape::int64_type, {2}},
+                            {shape{shape::float_type, {2}}},
+                            {symbolic_tensor_value{lit(0.5), lit(-1.75)}}) ==
+           symbolic_tensor_value{lit(0), lit(-1)});
+    EXPECT(not symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::bool_type}}),
+                                shape{shape::bool_type, {1}},
                                 {shape{shape::float_type, {1}}},
                                 {symbolic_tensor_value{lit(0.5)}})
                    .has_value());
@@ -496,6 +501,127 @@ TEST_CASE(op_sym_equal)
     EXPECT(result == symbolic_tensor_value{lit(1), lit(0)});
 }
 
+TEST_CASE(op_sym_compare)
+{
+    const auto s = var("S", {1, 16});
+    const auto t = var("T", {1, 16});
+    auto compare = [](const std::string& name,
+                      shape::type_t type,
+                      const symbolic_tensor_value& x,
+                      const symbolic_tensor_value& y) {
+        return symbolic_compute(migraphx::make_op(name),
+                                shape{type, {2}},
+                                {shape{type, {2}}, shape{type, {2}}},
+                                {x, y});
+    };
+    // A known order gives a literal, and the others a comparison of the symbols
+    EXPECT(compare("greater", shape::int64_type, {s, s}, {lit(0), t}) ==
+           symbolic_tensor_value{lit(1), migraphx::sym::less_than(t, s)});
+    EXPECT(compare("less", shape::float_type, {s, lit(2.0)}, {lit(20.0), t}) ==
+           symbolic_tensor_value{lit(1), migraphx::sym::less_than(lit(2.0), t)});
+}
+
+TEST_CASE(op_sym_not)
+{
+    const auto s = var("S", {1, 16});
+    const auto c = migraphx::sym::less_than(s, lit(8));
+    EXPECT(symbolic_compute(migraphx::make_op("not"),
+                            shape{shape::bool_type, {2}},
+                            {shape{shape::bool_type, {2}}},
+                            {symbolic_tensor_value{c, lit(1)}}) ==
+           symbolic_tensor_value{1 - c, lit(0)});
+    // A value other than 0 or 1
+    EXPECT(not symbolic_compute(migraphx::make_op("not"),
+                                shape{shape::bool_type, {1}},
+                                {shape{shape::bool_type, {1}}},
+                                {symbolic_tensor_value{s}})
+                   .has_value());
+}
+
+TEST_CASE(op_sym_bool_of_unconstrained_symbol)
+{
+    // A symbol without a constraint has no interval of its own: its comparison is still 0 or 1,
+    // and the symbol itself is not
+    const auto u = var("U");
+    const auto c = migraphx::sym::less_than(u, lit(8));
+    EXPECT(symbolic_compute(migraphx::make_op("not"),
+                            shape{shape::bool_type, {1}},
+                            {shape{shape::bool_type, {1}}},
+                            {symbolic_tensor_value{c}}) == symbolic_tensor_value{1 - c});
+    EXPECT(not symbolic_compute(migraphx::make_op("not"),
+                                shape{shape::bool_type, {1}},
+                                {shape{shape::bool_type, {1}}},
+                                {symbolic_tensor_value{u}})
+                   .has_value());
+    EXPECT(symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::bool_type}}),
+                            shape{shape::bool_type, {1}},
+                            {shape{shape::int64_type, {1}}},
+                            {symbolic_tensor_value{c}}) == symbolic_tensor_value{c});
+    EXPECT(not symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::bool_type}}),
+                                shape{shape::bool_type, {1}},
+                                {shape{shape::int64_type, {1}}},
+                                {symbolic_tensor_value{u}})
+                   .has_value());
+}
+
+TEST_CASE(op_sym_convert_comparison_to_bool)
+{
+    const auto s = var("S", {1, 16});
+    const auto c = migraphx::sym::less_than(s, lit(8));
+    EXPECT(symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::bool_type}}),
+                            shape{shape::bool_type, {1}},
+                            {shape{shape::float_type, {1}}},
+                            {symbolic_tensor_value{c}}) == symbolic_tensor_value{c});
+    EXPECT(not symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::bool_type}}),
+                                shape{shape::bool_type, {1}},
+                                {shape{shape::int64_type, {1}}},
+                                {symbolic_tensor_value{s}})
+                   .has_value());
+}
+
+TEST_CASE(op_sym_convert_truncates_result)
+{
+    const auto s = var("S", {1, 8});
+    const auto t = var("T", {1, 8});
+    const auto result =
+        symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::int64_type}}),
+                         shape{shape::int64_type, {2}},
+                         {shape{shape::double_type, {2}}},
+                         {symbolic_tensor_value{s / 2.0 + t / 2.0, (s / 2.0) * 2.0}});
+    EXPECT(result.has_value());
+    if(not result.has_value())
+        return;
+    const std::unordered_map<migraphx::sym::expr, migraphx::sym::scalar> vars = {{s, 3}, {t, 3}};
+    EXPECT(result->at(0).eval(vars) == migraphx::sym::scalar{3});
+    EXPECT(result->at(1).eval(vars) == migraphx::sym::scalar{3});
+}
+
+TEST_CASE(op_sym_convert_comparison_keeps_operand_literals)
+{
+    const auto s = var("S", {1, 8});
+    // S / 2.0 > 1.0 holds at S = 3, and S / 2 > 1 does not
+    const auto c = migraphx::sym::less_than(lit(1.0), s / lit(2.0));
+    const std::unordered_map<migraphx::sym::expr, migraphx::sym::scalar> three = {{s, 3}};
+    const auto as_bool =
+        symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::bool_type}}),
+                         shape{shape::bool_type, {1}},
+                         {shape{shape::float_type, {1}}},
+                         {symbolic_tensor_value{c}});
+    EXPECT(as_bool.has_value());
+    if(not as_bool.has_value())
+        return;
+    EXPECT(migraphx::sym::to<int64_t>(as_bool->front().eval(three)) == 1);
+    const auto as_int =
+        symbolic_compute(migraphx::make_op("convert", {{"target_type", shape::int64_type}}),
+                         shape{shape::int64_type, {1}},
+                         {shape{shape::float_type, {1}}},
+                         {symbolic_tensor_value{c * lit(2.0)}});
+    EXPECT(as_int.has_value());
+    if(not as_int.has_value())
+        return;
+    EXPECT(migraphx::sym::to<int64_t>(as_int->front().eval(three)) == 2);
+}
+
 TEST_CASE(op_sym_equal_disjoint_compound_range)
 {
     const auto s = var("S", {1, 64});
@@ -593,15 +719,15 @@ TEST_CASE(op_sym_convert_rejects_unsupported_cases)
                    .has_value());
 }
 
-TEST_CASE(op_sym_equal_rejects_indeterminate_comparison)
+TEST_CASE(op_sym_equal_indeterminate_comparison)
 {
     const auto s = var("S", {1, 16});
     const auto t = var("T", {1, 16});
-    EXPECT(not symbolic_compute(migraphx::make_op("equal"),
-                                shape{shape::int64_type, {1}},
-                                {shape{shape::int64_type, {1}}, shape{shape::int64_type, {1}}},
-                                {symbolic_tensor_value{s}, symbolic_tensor_value{t}})
-                   .has_value());
+    EXPECT(symbolic_compute(migraphx::make_op("equal"),
+                            shape{shape::int64_type, {1}},
+                            {shape{shape::int64_type, {1}}, shape{shape::int64_type, {1}}},
+                            {symbolic_tensor_value{s}, symbolic_tensor_value{t}}) ==
+           symbolic_tensor_value{migraphx::sym::equal_to(s, t)});
 }
 
 TEST_CASE(op_sym_where_rejects_symbolic_condition)

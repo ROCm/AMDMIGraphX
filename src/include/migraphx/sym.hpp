@@ -162,10 +162,20 @@ struct MIGRAPHX_EXPORT interval
     MIGRAPHX_EXPORT friend interval abs(interval x);
     MIGRAPHX_EXPORT friend interval floor(interval x);
     MIGRAPHX_EXPORT friend interval ceil(interval x);
+    MIGRAPHX_EXPORT friend interval trunc(interval x);
     MIGRAPHX_EXPORT friend interval pow(interval x, interval y);
     MIGRAPHX_EXPORT friend interval min(interval x, interval y);
     MIGRAPHX_EXPORT friend interval max(interval x, interval y);
     MIGRAPHX_EXPORT friend std::ostream& operator<<(std::ostream& os, const interval& i);
+};
+
+enum class integral_rule
+{
+    never,
+    always,
+    propagate,
+    integer_args,
+    rounded
 };
 
 struct op_def
@@ -174,6 +184,7 @@ struct op_def
     std::function<scalar(const std::vector<scalar>&)> eval;
     std::function<interval(const std::vector<interval>&)> eval_interval;
     bool associative = false;
+    integral_rule integral = integral_rule::never;
 };
 
 MIGRAPHX_EXPORT expr lit(scalar v);
@@ -280,6 +291,8 @@ MIGRAPHX_EXPORT std::unordered_set<expr> find_variables(const expr& e);
 // Whether dividend is evenly divisible by divisor (integral operands only).
 MIGRAPHX_EXPORT bool is_divisible(const expr& dividend, const expr& divisor);
 
+MIGRAPHX_EXPORT bool is_integral(const expr& e);
+
 MIGRAPHX_EXPORT expr arg(expr x);
 
 template <class T, MIGRAPHX_REQUIRES(std::is_arithmetic<T>{})>
@@ -298,22 +311,26 @@ expr call_op(std::string name,
              Eval eval,
              EvalInterval eval_interval,
              std::vector<expr> args,
-             bool is_associative = false)
+             bool is_associative    = false,
+             integral_rule integral = integral_rule::never)
 {
     static const op_def op{
-        std::move(name), std::move(eval), std::move(eval_interval), is_associative};
+        std::move(name), std::move(eval), std::move(eval_interval), is_associative, integral};
     return call_op(&op, std::move(args));
 }
 
 template <class Eval, class EvalInterval>
-auto call(std::string name, Eval eval, EvalInterval eval_interval)
+auto call(std::string name,
+          Eval eval,
+          EvalInterval eval_interval,
+          integral_rule integral = integral_rule::never)
 {
     return [=](auto... es) {
         auto eval1 = unpack_container<sizeof...(es)>(
             [=](auto... xs) { return scalar_invoke_common(eval, xs...); });
         auto eval_interval1 =
             unpack_container<sizeof...(es)>([=](auto... xs) { return eval_interval(xs...); });
-        return call_op(name, eval1, eval_interval1, {arg(std::move(es))...});
+        return call_op(name, eval1, eval_interval1, {arg(std::move(es))...}, false, integral);
     };
 }
 
@@ -336,6 +353,7 @@ MIGRAPHX_EXPORT expr sqrt(expr e);
 MIGRAPHX_EXPORT expr abs(expr e);
 MIGRAPHX_EXPORT expr floor(expr e);
 MIGRAPHX_EXPORT expr ceil(expr e);
+MIGRAPHX_EXPORT expr trunc(expr e);
 MIGRAPHX_EXPORT expr pow(expr x, expr y);
 MIGRAPHX_EXPORT expr min(expr x, expr y);
 MIGRAPHX_EXPORT expr max(expr x, expr y);
@@ -366,6 +384,11 @@ std::optional<std::vector<T>> fixed_values(const Range& expressions)
 // `min`/`max` that collapse to one operand when `strict_less` proves the ordering.
 MIGRAPHX_EXPORT expr resolve_min(const expr& a, const expr& b);
 MIGRAPHX_EXPORT expr resolve_max(const expr& a, const expr& b);
+// 1 when a < b (or a == b) and 0 otherwise. The result is a literal when `strict_less` (or
+// `provable_equal`) decides it, so an expression remains only for a comparison of symbols whose
+// outcome depends on their values.
+MIGRAPHX_EXPORT expr less_than(expr a, expr b);
+MIGRAPHX_EXPORT expr equal_to(expr a, expr b);
 // Pattern matching rewrite DSL
 MIGRAPHX_EXPORT expr pvar(int id);
 

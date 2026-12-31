@@ -494,7 +494,7 @@ TEST_CASE(test_lower_lrn_to_pooling_fp16)
         auto input1 = m1.add_parameter("x", input_shape);
         auto lrn1   = m1.add_instruction(
             migraphx::make_op("lrn",
-                                {{"alpha", 0.0001f}, {"beta", 0.75f}, {"bias", 1.0f}, {"size", 4}}),
+                              {{"alpha", 0.0001f}, {"beta", 0.75f}, {"bias", 1.0f}, {"size", 4}}),
             input1);
         m1.add_return({lrn1});
     }

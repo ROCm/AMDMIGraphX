@@ -37,7 +37,8 @@ struct find_redundant_copy : match::supports_dynamic_shapes
 {
     auto matcher() const
     {
-        return match::name("hip::copy_from_gpu")(match::arg(0)(match::name("hip::copy_to_gpu")));
+        return match::name("hip::copy_from_gpu",
+                           "hip::load_scalar")(match::arg(0)(match::name("hip::copy_to_gpu")));
     }
 
     static bool is_returned(const module& m, instruction_ref copy)

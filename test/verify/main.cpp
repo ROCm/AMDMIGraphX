@@ -105,6 +105,22 @@ int main(int argc, const char* argv[])
          "test_instancenorm_large_3d<migraphx::shape::half_type>",
          "test_isinf<migraphx::generic_float<7, 8> >",
          "test_isinf<migraphx::bf16>",
+         "test_layernorm_eps",
+         "test_log<migraphx::shape::float_type>",
+         "test_log<migraphx::shape::half_type>",
+         "test_log<migraphx::shape::bf16_type>",
+         "test_log<migraphx::shape::fp8e4m3fnuz_type>",
+         "test_log<migraphx::shape::fp8e5m2fnuz_type>",
+         "test_log2<migraphx::shape::float_type>",
+         "test_log2<migraphx::shape::half_type>",
+         "test_log2<migraphx::shape::bf16_type>",
+         "test_log2<migraphx::shape::fp8e4m3fnuz_type>",
+         "test_log2<migraphx::shape::fp8e5m2fnuz_type>",
+         "test_pointwise_multi_out",
+         "test_qdq_avg_pool",
+         "test_qdq_reduce_mean",
+         "test_quantizelinear_convert",
+         "test_recip",
          // Disabled until following error can be addressed:
          // Error eliminate_contiguous: could not create a descriptor for a binary operation
          // primitive

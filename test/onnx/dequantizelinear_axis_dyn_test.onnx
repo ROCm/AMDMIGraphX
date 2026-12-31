@@ -1,0 +1,17 @@
+dequantizelinear_axis_dyn_test:“
+*
+0
+1out"DequantizeLinear*
+axis dequantizelinear_axis_dyn_testZ
+0
+
+batch
+Z
+1
+
+
+b
+out
+
+batch
+B

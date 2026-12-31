@@ -23,6 +23,7 @@
  */
 
 #include <migraphx/onnx/op_parser.hpp>
+#include <numeric>
 #include <migraphx/onnx/padding.hpp>
 #include <migraphx/onnx/conv.hpp>
 #include <migraphx/ranges.hpp>
@@ -186,11 +187,27 @@ struct parse_qlinearconv : op_parser<parse_qlinearconv>
                                      const onnx_parser::node_info& info) const
     {
         auto conv_sh   = conv_instr->get_shape();
-        auto conv_lens = conv_sh.lens();
         auto conv_type = conv_sh.type();
 
-        auto broadcast_bias = info.add_instruction(
-            migraphx::make_op("broadcast", {{"axis", 1}, {"out_lens", conv_lens}}), bias_arg);
+        instruction_ref broadcast_bias;
+        if(conv_sh.dynamic())
+        {
+            // No lengths to broadcast to, so line the bias up with axis 1 and broadcast against
+            // the convolution output
+            std::vector<int64_t> unsqueeze_axes(conv_sh.ndim());
+            std::iota(unsqueeze_axes.begin(), unsqueeze_axes.end(), 0);
+            unsqueeze_axes.erase(unsqueeze_axes.begin() + 1);
+            auto unsqueezed = info.add_instruction(
+                migraphx::make_op("unsqueeze", {{"axes", unsqueeze_axes}}), bias_arg);
+            broadcast_bias =
+                info.add_instruction(migraphx::make_op("multibroadcast"), unsqueezed, conv_instr);
+        }
+        else
+        {
+            broadcast_bias = info.add_instruction(
+                migraphx::make_op("broadcast", {{"axis", 1}, {"out_lens", conv_sh.lens()}}),
+                bias_arg);
+        }
         auto f_bias =
             info.add_instruction(make_op("convert", {{"target_type", conv_type}}), broadcast_bias);
 

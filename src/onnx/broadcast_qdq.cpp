@@ -23,6 +23,8 @@
  */
 
 #include <migraphx/onnx/broadcast_qdq.hpp>
+#include <migraphx/tune_axis.hpp>
+#include <numeric>
 
 namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
@@ -38,25 +40,36 @@ instruction_ref bcast_qdq_instr(const std::string& op_name,
                                 const onnx_parser::node_info& info,
                                 int axis)
 {
-    auto in_lens = x_in->get_shape().lens();
+    // A dynamic x has no lengths to put in out_lens, so broadcast against x itself
+    const bool x_dynamic = x_in->get_shape().dynamic();
+    auto bcast           = [&](instruction_ref ins) {
+        const bool per_axis = ins->get_shape().ndim() == 1 and ins->get_shape().elements() > 1;
+        if(x_dynamic)
+        {
+            if(per_axis)
+            {
+                const auto rank = x_in->get_shape().ndim();
+                const auto ax   = tune_axis(rank, axis, op_name);
+                std::vector<int64_t> unsqueeze_axes(rank);
+                std::iota(unsqueeze_axes.begin(), unsqueeze_axes.end(), 0);
+                unsqueeze_axes.erase(unsqueeze_axes.begin() + ax);
+                ins = info.add_instruction(
+                    migraphx::make_op("unsqueeze", {{"axes", unsqueeze_axes}}), ins);
+            }
+            return info.add_instruction(migraphx::make_op("multibroadcast"), ins, x_in);
+        }
+        auto in_lens = x_in->get_shape().lens();
+        if(per_axis)
+            return info.add_instruction(
+                migraphx::make_op("broadcast", {{"axis", axis}, {"out_lens", in_lens}}), ins);
+        return info.add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", in_lens}}),
+                                    ins);
+    };
 
     // prep 1: broadcast scale. it can come as a scalar or a N-D tensor.
-    instruction_ref bcast_scale;
-    if(arg_fscale->get_shape().ndim() == 1 and arg_fscale->get_shape().elements() > 1)
-        bcast_scale = info.add_instruction(
-            migraphx::make_op("broadcast", {{"axis", axis}, {"out_lens", in_lens}}), arg_fscale);
-    else
-        bcast_scale = info.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_lens", in_lens}}), arg_fscale);
-
     // prep 2: broadcast zero point. it can come as a scalar or a N-D tensor.
-    instruction_ref bcast_zero_pt;
-    if(arg_z_pt->get_shape().ndim() == 1 and arg_z_pt->get_shape().elements() > 1)
-        bcast_zero_pt = info.add_instruction(
-            migraphx::make_op("broadcast", {{"axis", axis}, {"out_lens", in_lens}}), arg_z_pt);
-    else
-        bcast_zero_pt = info.add_instruction(
-            migraphx::make_op("multibroadcast", {{"out_lens", in_lens}}), arg_z_pt);
+    instruction_ref bcast_scale   = bcast(arg_fscale);
+    instruction_ref bcast_zero_pt = bcast(arg_z_pt);
 
     // op_name is either quantizelinear or dequantizelinear:
     return info.add_instruction(migraphx::make_op(op_name), x_in, bcast_scale, bcast_zero_pt);

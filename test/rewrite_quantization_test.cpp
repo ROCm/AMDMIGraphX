@@ -36,6 +36,8 @@
 #include <migraphx/serialize.hpp>
 #include <migraphx/pass_manager.hpp>
 
+#include <algorithm>
+
 MIGRAPHX_DECLARE_ENV_VAR(MIGRAPHX_ENABLE_CK_WORKAROUNDS);
 
 static bool is_quantizelinear(migraphx::instruction& ins) { return ins.name() == "quantizelinear"; }
@@ -96,6 +98,21 @@ TEST_CASE(quantizelinear)
         EXPECT(none_of(*p2.get_main_module(), &is_clip_scalar));
     else
         EXPECT(any_of(*p2.get_main_module(), &is_clip_scalar));
+}
+
+TEST_CASE(quantizelinear_dynamic)
+{
+    migraphx::module m;
+    migraphx::shape s{migraphx::shape::float_type, {{1, 4}, {3, 3}}};
+    auto x     = m.add_parameter("x", s);
+    auto scale = m.add_parameter("scale", s);
+    m.add_instruction(migraphx::make_op("quantizelinear"), x, scale);
+    run_pass(m);
+
+    EXPECT(none_of(m, &is_quantizelinear));
+    EXPECT(std::all_of(m.begin(), m.end(), [](const auto& ins) {
+        return ins.name() != "@literal" or ins.get_shape().elements() == 1;
+    }));
 }
 
 TEST_CASE(dequantizelinear)

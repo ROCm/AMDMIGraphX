@@ -46,6 +46,7 @@ TEST_CASE(matmul_dyn_vv_test)
     add_vv_dot(*mm, {l0, l1});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes   = false;
     options.default_dyn_dim_value = dd;
     auto prog                     = read_onnx("matmul_dyn_vv_test.onnx", options);
 

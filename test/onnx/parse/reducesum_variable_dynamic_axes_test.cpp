@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -49,6 +49,7 @@ TEST_CASE(reducesum_variable_dynamic_axes_test)
     mm->add_return({where});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes        = false;
     options.map_dyn_input_dims["axes"] = axes->get_shape().dyn_dims();
     auto prog = read_onnx("reducesum_variable_dynamic_axes_test.onnx", options);
     EXPECT(p == prog);

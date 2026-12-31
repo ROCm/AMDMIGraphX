@@ -38,6 +38,7 @@ TEST_CASE(conv_dynamic_bias_test)
     mm->add_return({x5});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes   = false;
     options.default_dyn_dim_value = {1, 6};
     auto prog                     = read_onnx("conv_dynamic_bias_test.onnx", options);
     EXPECT(p == prog);

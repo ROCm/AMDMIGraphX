@@ -93,6 +93,7 @@ TEST_CASE(topk_var_k_symbolic_test)
 TEST_CASE(topk_var_k_range_dynamic_error_test)
 {
     migraphx::onnx_options options;
+    options.use_symbolic_shapes        = false;
     options.map_dyn_input_dims["data"] = {{1, 4}, {2, 4}};
 
     EXPECT(test::throws([&] { read_onnx("topk_var_k_test.onnx", options); }));

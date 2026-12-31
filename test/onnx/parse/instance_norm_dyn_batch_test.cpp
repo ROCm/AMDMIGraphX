@@ -54,6 +54,7 @@ TEST_CASE(instance_norm_dyn_batch_test)
     mm->add_return({ret});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes   = false;
     options.default_dyn_dim_value = {1, 2, {2}};
     auto prog                     = read_onnx("instance_norm_dyn_batch_test.onnx", options);
 

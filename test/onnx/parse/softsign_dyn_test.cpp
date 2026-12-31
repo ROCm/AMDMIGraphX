@@ -46,6 +46,7 @@ TEST_CASE(softsign_dyn_test)
     mm->add_return({r});
 
     migraphx::onnx_options options;
+    options.use_symbolic_shapes     = false;
     options.map_dyn_input_dims["x"] = {{1, 4}, {5, 5}};
     auto prog                       = read_onnx("softsign_test.onnx", options);
     EXPECT(p == prog);

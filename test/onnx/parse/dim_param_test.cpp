@@ -49,6 +49,7 @@ TEST_CASE(dim_param_dynamic_test)
     mm->add_return({input});
 
     migraphx::onnx_options opt;
+    opt.use_symbolic_shapes = false;
     opt.dim_params = {{"dim0", migraphx::shape::dynamic_dimension{1, 2}},
                       {"dim1", migraphx::shape::dynamic_dimension{2, 4}}};
     auto prog      = read_onnx("dim_param_test.onnx", opt);
@@ -126,7 +127,7 @@ TEST_CASE(dim_param_symbolic_odd_names_test)
                                    migraphx::shape{migraphx::shape::float_type,
                                                    sym_dims({var("batch_size", {1, 4}),
                                                              var("batch_size_2", {1, 4}),
-                                                             var("_2d", {1, 4})})});
+                                                             var("s2d", {1, 4})})});
     mm->add_return({input});
 
     migraphx::onnx_options opt;

@@ -524,9 +524,10 @@ static std::string sanitize_symbol_name(std::string_view external_name)
         return is_identifier_char(c) ? static_cast<char>(c) : '_';
     });
     if(result.empty())
-        return "_";
-    if(not is_identifier_start(static_cast<unsigned char>(result.front())))
-        result.insert(result.begin(), '_');
+        return "s";
+    // A leading '_' marks a rewrite-pattern variable (is_pvar), which is never simplified.
+    if(std::isalpha(static_cast<unsigned char>(result.front())) == 0)
+        result.insert(result.begin(), 's');
     return result;
 }
 

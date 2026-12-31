@@ -94,6 +94,7 @@ inline bool check_parse(const std::string& model,
     std::vector<migraphx::instruction_ref> args;
     args.reserve(params.size());
     migraphx::onnx_options options;
+    options.use_symbolic_shapes = false;
     for(const auto& [name, s] : params)
     {
         args.push_back(mm->add_parameter(name, s));
@@ -126,6 +127,7 @@ optimize_onnx(const std::string& name,
 {
     migraphx::onnx_options options;
     options.skip_unknown_operators = true;
+    options.use_symbolic_shapes    = false;
     options.map_dyn_input_dims     = std::move(map_dyn_input_dims);
     auto prog                      = read_onnx(name, options);
     auto* mm                       = prog.get_main_module();

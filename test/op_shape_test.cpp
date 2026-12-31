@@ -3107,17 +3107,19 @@ TEST_CASE(multibroadcast_2in_range_symbolic_target)
         target);
 }
 
-TEST_CASE(multibroadcast_2in_symbolic_target_mismatch_error)
+TEST_CASE(multibroadcast_different_symbols)
 {
     auto n = var("n", {2, 8});
     auto m = var("m", {2, 8});
-    std::vector<dd> output_dims{dd{n}, dd{lit(4)}};
-    migraphx::shape input{migraphx::shape::float_type, output_dims};
-    migraphx::shape target{migraphx::shape::float_type, {dd{m}, dd{lit(4)}}};
-    throws_shape(
-        migraphx::make_op("multibroadcast", {{"out_dyn_dims", migraphx::to_value(output_dims)}}),
-        input,
-        target);
+    std::vector<dd> output_dims{dd{lit(4)}, dd{n}};
+    migraphx::shape input{migraphx::shape::float_type, {dd{m}}};
+    migraphx::shape target{migraphx::shape::float_type, output_dims};
+    migraphx::shape expected{migraphx::shape::float_type, output_dims, {lit(0), lit(1)}};
+    auto op =
+        migraphx::make_op("multibroadcast", {{"out_dyn_dims", migraphx::to_value(output_dims)}});
+    expect_shape(expected, op, input, target);
+    throws_shape(op, input);
+    throws_shape(op, migraphx::shape{migraphx::shape::float_type, {3}}, target);
 }
 
 TEST_CASE(multibroadcast_2in_static_dyn0)

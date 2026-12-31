@@ -70,15 +70,13 @@ struct multibroadcast
                            to_string(s0.ndim()));
         }
 
-        auto validate = [](const auto& in_dims, const auto& out_dims) {
+        auto equal_or_one = [](const auto& in, const auto& out) { return out == in or in == 1; };
+        auto validate     = [](const auto& in_dims, const auto& out_dims, auto matches) {
             if(in_dims.size() > out_dims.size())
                 MIGRAPHX_THROW("MULTIBROADCAST: input dimensions (" + to_string(in_dims.size()) +
                                ") should be <= output size (" + to_string(out_dims.size()) + ")");
             auto offset = out_dims.size() - in_dims.size();
-            if(not std::equal(in_dims.begin(),
-                              in_dims.end(),
-                              out_dims.begin() + offset,
-                              [](const auto& in, const auto& out) { return out == in or in == 1; }))
+            if(not std::equal(in_dims.begin(), in_dims.end(), out_dims.begin() + offset, matches))
                 MIGRAPHX_THROW("MULTIBROADCAST: input shape {" + to_string_range(in_dims) +
                                "} cannot be broadcasted to {" + to_string_range(out_dims) + "}!");
         };
@@ -105,7 +103,7 @@ struct multibroadcast
             if(symbolic_target)
             {
                 auto s0_sym = s0.to_symbolic();
-                validate(s0_sym.dyn_dims(), output_dyn_dims);
+                validate(s0_sym.dyn_dims(), output_dyn_dims, equal_or_one);
                 return make_bcast_shape(s0_sym, output_dyn_dims);
             }
 
@@ -122,10 +120,10 @@ struct multibroadcast
                                    to_string_range(output_lens) + "}");
                 std::vector<std::size_t> lens(s0.lens().begin() + extra, s0.lens().end());
                 std::vector<std::size_t> strides(s0.strides().begin() + extra, s0.strides().end());
-                validate(lens, output_lens);
+                validate(lens, output_lens, equal_or_one);
                 return make_bcast_shape(shape{t, std::move(lens), std::move(strides)}, output_lens);
             }
-            validate(s0.lens(), output_lens);
+            validate(s0.lens(), output_lens, equal_or_one);
             return make_bcast_shape(s0, output_lens);
         }
         else
@@ -140,8 +138,12 @@ struct multibroadcast
                     });
                 if(symbolic_target and not has_range_input)
                 {
+                    auto matches = [&](const auto& in, const auto& out) {
+                        return equal_or_one(in, out) or (in.sym_expr.name() != "literal" and
+                                                         out.sym_expr.name() != "literal");
+                    };
                     for(const auto& input : inputs)
-                        validate(input.to_symbolic().dyn_dims(), output_dyn_dims);
+                        validate(input.to_symbolic().dyn_dims(), output_dyn_dims, matches);
                     return make_bcast_shape(s0.to_symbolic(), output_dyn_dims);
                 }
                 if(not output_dyn_dims.empty())

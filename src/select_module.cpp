@@ -360,11 +360,13 @@ select_module::runtime_symbol_values(const std::vector<argument>& args) const
         MIGRAPHX_THROW("SELECT_MODULE: runtime input does not match symbolic input shape");
     std::unordered_map<sym::expr, std::size_t> values;
     if(not std::all_of(symbol_bindings.begin(), symbol_bindings.end(), [&](const auto& binding) {
-           auto len               = args[binding.input_index].get_shape().lens().at(binding.axis);
+           auto len = args[binding.input_index].get_shape().lens().at(binding.axis);
+           if(binding.has_derived and binding.symbol.eval_uint(values) != len)
+               return false;
            auto [found, inserted] = values.emplace(binding.symbol, len);
            return inserted or found->second == len;
        }))
-        MIGRAPHX_THROW("SELECT_MODULE: repeated expression has inconsistent runtime dimensions");
+        MIGRAPHX_THROW("SELECT_MODULE: inconsistent runtime dimensions");
     return values;
 }
 

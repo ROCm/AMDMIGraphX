@@ -337,7 +337,9 @@ static shape make_bcast_shape_impl(shape::type_t type,
     std::vector<Stride> bcast_strides(bcast_dims.size(), zero);
     for(std::size_t i = 0; i < input_dims.size(); ++i)
     {
-        if(bcast_dims[i + offset] == input_dims[i])
+        // Different symbols can name the same length. Only an expanded unit axis gets a zero
+        // stride.
+        if(bcast_dims[i + offset] == input_dims[i] or input_dims[i] != 1)
             bcast_strides[i + offset] = input_strides[i];
     }
     return {type, bcast_dims, bcast_strides};

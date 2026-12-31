@@ -26,6 +26,7 @@
 #include <migraphx/algorithm.hpp>
 #include <migraphx/file_buffer.hpp>
 #include <migraphx/json.hpp>
+#include <migraphx/trt_json.hpp>
 #include <migraphx/msgpack.hpp>
 #include <migraphx/logger.hpp>
 #include <migraphx/external_data.hpp>
@@ -256,6 +257,11 @@ serialize_program(const program& p, const std::string& format, const serialize_c
     else if(format == "json")
     {
         std::string s = to_json_string(v);
+        buffer        = std::vector<char>(s.begin(), s.end());
+    }
+    else if(options.format == "trt.json")
+    {
+        std::string s = to_trt_json_string(p, 4);
         buffer        = std::vector<char>(s.begin(), s.end());
     }
     else

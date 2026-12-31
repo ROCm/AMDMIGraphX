@@ -176,7 +176,12 @@ int main(int argc, const char* argv[])
          "test_dynamic_pointwise<3, 10, 13>",
          "test_dynamic_gemm_pointwise<4, 4>",
          "test_dynamic_gemm_pointwise<3, 24>",
-         "test_dynamic_gemm_pointwise<2, 16>"});
+         "test_dynamic_gemm_pointwise<2, 16>",
+         // The cpu target skips the rounding to fp8 of a value that stays inside a fused kernel
+         "test_fused_concat_fp8_intermediate<migraphx::shape::fp8e4m3fn_type, 3, 100>",
+         "test_fused_concat_fp8_intermediate<migraphx::shape::fp8e4m3fnuz_type, 3, 100>",
+         "test_concat_fp8_block_tile<migraphx::shape::fp8e4m3fn_type, 4, 16, 32>",
+         "test_concat_fp8_block_tile<migraphx::shape::fp8e4m3fnuz_type, 4, 16, 32>"});
     rv.disable_test_for("gpu",
                         {
                             // These passes on MI300 but fails on others, same issue as CPU.

@@ -26,7 +26,9 @@
 #include <migraphx/gpu/compile_hip_code_object.hpp>
 #include <migraphx/gpu/compile_hip.hpp>
 #include <migraphx/gpu/compile_gen.hpp>
+#include <migraphx/gpu/compile_pointwise.hpp>
 #include <migraphx/algorithm.hpp>
+#include <algorithm>
 #include <cassert>
 
 namespace migraphx {
@@ -88,7 +90,7 @@ struct concat_compiler : compiler<concat_compiler>
         auto op_names          = v.at("ops").to_vector<std::string>();
         auto args              = v.at("args");
         vectorize vec{};
-        if(axis != concat_axis)
+        if(axis != concat_axis and v.get("vectorize", true))
             vec = vectorize::elements(ctx, axis, options.virtual_inputs);
         const auto& output = options.virtual_inputs.back();
         options.emplace_param("-Wno-float-equal");
@@ -115,8 +117,12 @@ struct concat_compiler : compiler<concat_compiler>
         std::size_t group        = 1;
         if(concat_axis > 0)
             group = tile::compute_factor(output.lens()[concat_axis - 1], 16);
-        // block_tile stores a group * nops * max_size tile of the output in LDS
-        auto tile_bytes = group * op_names.size() * max_elements_per_op * output.type_size();
+        // block_tile stores a group * nops * max_size tile in LDS. The tile holds the input ops'
+        // results, not the output, so it is sized by their element type (they differ when the
+        // post op converts, e.g. float -> fp8). A concat without input ops stages its inputs
+        // unchanged.
+        auto stage_size = v.get("stage_size", inputs.front().type_size());
+        auto tile_bytes = group * op_names.size() * max_elements_per_op * stage_size;
         std::string algo;
         if(concat_axis == axis and max_elements_per_op < 64 and
            max_elements_per_op == avg_elements_per_op and tile_bytes <= 65536)
@@ -164,6 +170,12 @@ struct concat_compiler : compiler<concat_compiler>
     compiler_replace compile(context& ctx, instruction_ref ins, const operation& op) const
     {
         auto v = op.to_value();
+        // A value of a type that cannot form a vector, such as an fp8 intermediate, inside one of
+        // the fused modules rules out vectorizing the kernel
+        if(not std::all_of(ins->module_inputs().begin(),
+                           ins->module_inputs().end(),
+                           [](const_module_ref mod) { return is_vectorizable_module(mod); }))
+            v["vectorize"] = false;
         if(op.name() == "fused_concat")
         {
             std::unordered_map<std::string, std::string> mod_names_lookup;
@@ -195,7 +207,15 @@ struct concat_compiler : compiler<concat_compiler>
                                const auto& name = mod_names_lookup.at(mod->name());
                                return std::make_pair(name, mod->get_parameter_names().size());
                            });
-            v["args"]        = mod_args;
+            v["args"] = mod_args;
+            // The tile holds what the input ops produce, so it is sized by the widest of their
+            // result types
+            v["stage_size"] = transform_accumulate(
+                ins->module_inputs().begin(),
+                ins->module_inputs().end() - 1,
+                std::size_t{0},
+                [](std::size_t a, std::size_t b) { return std::max(a, b); },
+                [](module_ref mod) { return mod->get_output_shapes().front().type_size(); });
             auto prefix_name = transform_accumulate(ins->module_inputs().begin(),
                                                     ins->module_inputs().end() - 1,
                                                     std::string{},
@@ -207,7 +227,7 @@ struct concat_compiler : compiler<concat_compiler>
                                                         return name + "_";
                                                     });
             v["kernel"]      = prefix_name + "concat_" +
-                          generate_name_from_ops(*(ins->module_inputs().back())) + "_kernel";
+                               generate_name_from_ops(*(ins->module_inputs().back())) + "_kernel";
         }
         else if(op.name() == "concat")
         {

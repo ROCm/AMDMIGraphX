@@ -77,6 +77,27 @@ constexpr index_int pack_end()
     return get_shape_c<input>{}.lens[Axis];
 }
 
+// Element type an input pack produces: the result of its op (g), before the post op is applied.
+// This can differ from the concat output type when the post op converts, e.g. float -> fp8.
+struct get_stage_type
+{
+    template <class G, class X, class... Xs>
+    constexpr auto operator()(G, X, Xs...) const -> type_identity<remove_cv_t<
+        remove_reference_t<decltype(declval<G>()(declval<X>()[0], declval<Xs>()[0]...))>>>
+    {
+        return {};
+    }
+};
+
+template <class InputPack>
+using pack_stage_type = typename decltype(declval<InputPack>()(get_stage_type{}))::type;
+
+// All inputs write into one tile, so it takes the first input's type; the others convert to it
+template <class First, class...>
+struct first_stage_type : type_identity<pack_stage_type<First>>
+{
+};
+
 // Start offset of each input along the concat axis: an exclusive prefix sum of the extents
 template <index_int N>
 constexpr array<index_int, N> concat_offsets(const array<index_int, N>& ends)
@@ -99,12 +120,14 @@ struct layout
         ends.begin(), ends.end(), index_int{0}, [](index_int a, index_int b) { return max(a, b); });
 };
 
-template <class Axis, class NArgs, class MaxSize>
+template <class Axis, class NArgs, class MaxSize, class Stage>
 struct info
 {
     Axis axis;
     NArgs nargs;
     MaxSize max_size;
+    // type_identity of the element type staged between the input ops and the post op
+    Stage stage;
 };
 MIGRAPHX_AUTO_DEDUCE(info);
 
@@ -194,7 +217,9 @@ struct block_tile
     static __device__ auto make(index idx, Info info, Output)
     {
         MIGRAPHX_ASSERT(info.axis == get_shape_c<Output>{}.lens.size() - 1);
-        return algo<typename Output::type, info.nargs, info.max_size>{idx};
+        // The tile holds the input ops' results; the post op runs when it is written out, so the
+        // tile must not be typed as the output (they differ when the post op converts)
+        return algo<typename decltype(info.stage)::type, info.nargs, info.max_size>{idx};
     }
 };
 
@@ -226,11 +251,13 @@ __device__ auto run(InputPacks... input_packs)
     return [=](auto f, auto t, auto... ts) {
         using layout_t = layout<Axis, InputPacks...>;
         auto idx       = make_index();
-        auto algo      = Algo::make(idx,
-                                    info{.axis     = _c<Axis>,
-                                         .nargs    = _c<sizeof...(InputPacks)>,
-                                         .max_size = _c<layout_t::max_size>},
-                                    t);
+        auto algo      = Algo::make(
+            idx,
+            info{.axis     = _c<Axis>,
+                 .nargs    = _c<sizeof...(InputPacks)>,
+                 .max_size = _c<layout_t::max_size>,
+                 .stage    = type_identity<typename first_stage_type<InputPacks...>::type>{}},
+            t);
         sequence_c<sizeof...(InputPacks)>([&](auto... is) {
             (run_pack<Axis>(algo, f, is, _c<layout_t::offsets[is]>, input_packs, t, ts...), ...);
         });

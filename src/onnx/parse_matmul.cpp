@@ -240,30 +240,20 @@ struct parse_matmul : op_parser<parse_matmul>
                 MIGRAPHX_THROW(op_name + ": Bias Args not supported");
             }
 
-            bool has_ba0        = false;
-            bool has_ba1        = false;
             bool has_scale_bias = false;
-
-            int a0_zp_index = 2;
-            int a1_zp_index = 3;
 
             instruction_ref scale_a0;
             instruction_ref scale_a1;
             // Handles case with for when scales are present in operator
             if(is_quant_dot_scaled)
             {
-                a0_zp_index = 4;
-                a1_zp_index = 5;
-                scale_a0    = set_scale_arg(args, a0, 2);
-                scale_a1    = set_scale_arg(args, a1, 3);
+                scale_a0 = set_scale_arg(args, a0, 2);
+                scale_a1 = set_scale_arg(args, a1, 3);
                 if(scale_a0->get_shape().type() != scale_a1->get_shape().type())
                 {
                     MIGRAPHX_THROW(op_name + ": Scales must be the same type");
                 }
             }
-
-            instruction_ref ba0 = set_bias_arg(op_name, args, a0_zp_index, a0, has_ba0);
-            instruction_ref ba1 = set_bias_arg(op_name, args, a1_zp_index, a1, has_ba1);
 
             // handle optional bias arg to the result
             instruction_ref scaled_bias;
@@ -286,28 +276,24 @@ struct parse_matmul : op_parser<parse_matmul>
                 MIGRAPHX_THROW(op_name + ": Unsupported type");
             }
 
-            if((is_quant_dot and ((a0_type == migraphx::shape::uint8_type) or
-                                  (a1_type == migraphx::shape::uint8_type))))
-            {
-                auto unpack2 = [](auto&& v) { return std::make_pair(v[0], v[1]); };
-
-                std::tie(a0, ba0) = unpack2(
-                    op::builder::add("bias_uint8", *info.mod, {a0, ba0}, {{"has_bias", has_ba0}}));
-                std::tie(a1, ba1) = unpack2(
-                    op::builder::add("bias_uint8", *info.mod, {a1, ba1}, {{"has_bias", has_ba1}}));
-            }
-
             // Apply the scale to dequantize input to then perform a simple dot
             // after the zero points are applied otherwise get a int32 output from the quantized
             // equivalent. Ensure these are broadcasted accordingly before we perform a dot
             if(is_quant_dot_scaled)
             {
-                dot_res = handle_scaled_output(
+                bool has_ba0 = false;
+                bool has_ba1 = false;
+                auto ba0     = set_bias_arg(op_name, args, 4, a0, has_ba0);
+                auto ba1     = set_bias_arg(op_name, args, 5, a1, has_ba1);
+                dot_res      = handle_scaled_output(
                     info, a0, a1, scale_a0, scale_a1, ba0, ba1, scaled_bias, has_scale_bias);
             }
             else
             {
-                dot_res = op::builder::add(opd.op_name, *info.mod, {a0, a1, ba0, ba1}).at(0);
+                // The builder takes the zero points of a MatMulInteger
+                args[0] = a0;
+                args[1] = a1;
+                dot_res = op::builder::add(opd.op_name, *info.mod, args).at(0);
             }
         }
 

@@ -34,25 +34,27 @@ TEST_CASE(matmulinteger_one_zero_zp_vec_test)
     auto l0 = mm->add_parameter("1", migraphx::shape{migraphx::shape::int8_type, {4, 3}});
     auto l1 = mm->add_parameter("2", migraphx::shape{migraphx::shape::uint8_type, {3, 2}});
 
-    // Shift uint8 input
-    auto int8_shift2 =
-        mm->add_literal(migraphx::literal{migraphx::shape{migraphx::shape::half_type}, {-128}});
+    // An omitted uint8 zero point is 0, which is -128 once shifted to the int8 range
+    auto zb =
+        mm->add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int32_type}, {-128}});
 
     // Shift uint8 input
-    auto unshifted_input_half = mm->add_instruction(
-        migraphx::make_op("convert", {{"target_type", migraphx::shape::half_type}}), l1);
-
-    auto mbr2 = mm->add_instruction(migraphx::make_op("multibroadcast", {{"out_lens", {3, 2}}}),
-                                    int8_shift2);
-
-    auto input_shifted_half =
-        mm->add_instruction(migraphx::make_op("add"), unshifted_input_half, mbr2);
+    auto wide_input = mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::int32_type}}), l1);
+    auto int8_shift =
+        mm->add_literal(migraphx::literal{migraphx::shape{migraphx::shape::int32_type}, {128}});
+    auto shifted_input =
+        migraphx::add_common_op(*mm, migraphx::make_op("sub"), {wide_input, int8_shift});
 
     l1 = mm->add_instruction(
-        migraphx::make_op("convert", {{"target_type", migraphx::shape::int8_type}}),
-        input_shifted_half);
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::int8_type}}), shifted_input);
 
-    mm->add_instruction(migraphx::make_op("quant_dot"), l0, l1);
+    auto dot    = mm->add_instruction(migraphx::make_op("quant_dot"), l0, l1);
+    auto wide_a = mm->add_instruction(
+        migraphx::make_op("convert", {{"target_type", migraphx::shape::int32_type}}), l0);
+    auto sum_a    = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), wide_a);
+    auto sum_a_zb = migraphx::add_common_op(*mm, migraphx::make_op("mul"), {sum_a, zb});
+    migraphx::add_common_op(*mm, migraphx::make_op("sub"), {dot, sum_a_zb});
 
     auto prog = optimize_onnx("matmulinteger_int8_uint8_one_zp_zero_vec_test.onnx");
 

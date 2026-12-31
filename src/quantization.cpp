@@ -41,6 +41,7 @@
 #include <migraphx/target.hpp>
 #include <migraphx/context.hpp>
 #include <migraphx/register_target.hpp>
+#include <migraphx/logger.hpp>
 #include <migraphx/make_op.hpp>
 #include <migraphx/pass_manager.hpp>
 #include <migraphx/normalize_ops.hpp>
@@ -93,7 +94,10 @@ static void quantize_8bits(program& prog,
                            const std::unordered_set<std::string>& ins_names)
 {
     // Calibration evaluates the program, which a cross-compile target cannot do, so use ref instead
-    const target calibration_target = is_cross_compiling(t.get_context()) ? make_target("ref") : t;
+    const bool calibrate_on_ref     = is_cross_compiling(t.get_context());
+    const target calibration_target = calibrate_on_ref ? make_target("ref") : t;
+    if(calibrate_on_ref)
+        log::warn() << "Cross-compiling, so calibration runs on the CPU, which can be slow";
 
     // Run optimize_module() before converting to int8/fp8 to const eval and fold in FP32 to
     // avoid loss of precision.

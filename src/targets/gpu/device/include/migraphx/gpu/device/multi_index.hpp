@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -117,10 +117,12 @@ inline auto mi_nlocal(const hip_shape<N>& s, index_int local)
 template <index_int N>
 inline auto mi_launch(hipStream_t stream, const hip_shape<N>& global, index_int nlocal = 1024)
 {
-    auto nglobal_multi = mi_nglobal(global, nlocal);
-    auto nglobal       = global.index(nglobal_multi);
-
     return [=](auto f) {
+        // An empty tensor has nothing to run over, and mi_nglobal needs at least one element
+        if(global.elements() == 0)
+            return;
+        auto nglobal_multi = mi_nglobal(global, nlocal);
+        auto nglobal       = global.index(nglobal_multi);
         launch(stream, nglobal, nlocal)([=](auto idx) __device__ {
             auto midx = make_multi_index(global, idx.global, nglobal_multi);
             f(idx, midx.for_stride(global.lens));
@@ -134,11 +136,12 @@ inline auto mi_launch(hipStream_t stream,
                       const hip_shape<N>& local,
                       index_int nlocal = 1024)
 {
-    auto nglobal_multi = mi_nglobal(global, 1);
-    auto nglobal       = global.index(nglobal_multi);
-    auto nlocal_multi  = mi_nlocal(local, nlocal);
-
     return [=](auto f) {
+        if(global.elements() == 0)
+            return;
+        auto nglobal_multi = mi_nglobal(global, 1);
+        auto nglobal       = global.index(nglobal_multi);
+        auto nlocal_multi  = mi_nlocal(local, nlocal);
         launch(stream, nglobal * nlocal, nlocal)([=](auto idx) {
             // TODO: Use fast div for nlocal
             auto midx = make_multi_index(global, idx.global / nlocal, nglobal_multi);

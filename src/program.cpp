@@ -595,7 +595,9 @@ static std::vector<argument> generic_eval(const module* mod,
     {
         assert(mod->name() != "main" or results.find(ins) == results.end());
 #ifndef NDEBUG
-        results.emplace(ins, argument{});
+        // emplace allocates a node even when the key exists, and the monotonic buffer never
+        // reclaims it, so a loop body evaluated many times would run out of the fixed buffer
+        results.try_emplace(ins);
 #endif
         const auto& name = ins->name();
         auto guard       = on_scope_fail([&]() noexcept { log_debug_symbols_on_exception(*ins); });

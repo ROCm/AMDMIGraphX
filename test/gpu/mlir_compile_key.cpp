@@ -133,4 +133,100 @@ TEST_CASE(mlir_compile_key_distinguishes_float16_accumulation)
     EXPECT(migraphx::contains(key_float16, "rock.float16_accumulation = 1 : i64"));
 }
 
+// Only a chain rocMLIR accepts is lowered with convolve, so only its keys change with
+// mlir_fuse_conv_chains, and nothing changes when no clusters are requested.
+TEST_CASE(mlir_keys_distinguish_fuse_conv_chains_for_chains_only)
+{
+    migraphx::module m;
+    auto x0 = m.add_parameter("x0", {migraphx::shape::half_type, {1, 8, 64, 64}});
+    auto x1 = m.add_parameter("x1", {migraphx::shape::half_type, {8, 8, 3, 3}});
+    auto x2 = m.add_parameter("x2", {migraphx::shape::half_type, {8, 8, 3, 3}});
+    auto op = migraphx::make_op("convolution", {{"padding", {1, 1, 1, 1}}});
+    auto c1 = m.add_instruction(op, x0, x1);
+    auto r1 = m.add_instruction(migraphx::make_op("relu"), c1);
+    m.add_return({m.add_instruction(op, r1, x2)});
+    std::vector<migraphx::shape> shapes = {{migraphx::shape::half_type, {1, 8, 64, 64}},
+                                           {migraphx::shape::half_type, {8, 8, 3, 3}},
+                                           {migraphx::shape::half_type, {8, 8, 3, 3}},
+                                           {migraphx::shape::half_type, {1, 8, 64, 64}}};
+
+    migraphx::gpu::context ctx;
+    auto key_default = migraphx::gpu::mlir_compile_key(ctx, m, shapes, migraphx::value{});
+    // Skip when MLIR is not enabled
+    if(key_default.empty())
+        return;
+    EXPECT(not migraphx::contains(key_default, "fuse_conv_chains"));
+
+    ctx.set_mlir_fuse_conv_chains(true);
+    EXPECT(migraphx::gpu::mlir_compile_key(ctx, m, shapes, migraphx::value{}) == key_default);
+
+    ctx.set_mlir_num_ctas(2);
+    ctx.set_mlir_fuse_conv_chains(false);
+    auto key_off = migraphx::gpu::mlir_compile_key(ctx, m, shapes, migraphx::value{});
+    ctx.set_mlir_fuse_conv_chains(true);
+    auto key_on = migraphx::gpu::mlir_compile_key(ctx, m, shapes, migraphx::value{});
+    // Only an accepted chain can be tuned: rocMLIR lowers two convolutions in one module only
+    // with convolve
+    if(migraphx::gpu::mlir_fuses_conv_chain(ctx, m, shapes))
+    {
+        EXPECT(migraphx::contains(key_on, "fuse_conv_chains=1\n"));
+        EXPECT(key_on != key_off);
+        auto problem = migraphx::gpu::get_tuning_config_mlir(ctx, m, shapes, false).problem;
+        EXPECT(migraphx::ends_with(problem.to<std::string>(), " -convolve"));
+    }
+    else
+    {
+        EXPECT(key_on == key_off);
+    }
+}
+
+// A single convolution and a dot are not chains, so the option leaves their keys alone at any
+// cluster size
+TEST_CASE(mlir_keys_ignore_fuse_conv_chains_outside_chains)
+{
+    migraphx::module conv;
+    {
+        auto x0 = conv.add_parameter("x0", {migraphx::shape::half_type, {1, 8, 64, 64}});
+        auto x1 = conv.add_parameter("x1", {migraphx::shape::half_type, {8, 8, 3, 3}});
+        conv.add_return({conv.add_instruction(
+            migraphx::make_op("convolution", {{"padding", {1, 1, 1, 1}}}), x0, x1)});
+    }
+    std::vector<migraphx::shape> conv_shapes = {{migraphx::shape::half_type, {1, 8, 64, 64}},
+                                                {migraphx::shape::half_type, {8, 8, 3, 3}},
+                                                {migraphx::shape::half_type, {1, 8, 64, 64}}};
+    migraphx::module dot;
+    {
+        auto x0 = dot.add_parameter("x0", {migraphx::shape::half_type, {1, 64, 32}});
+        auto x1 = dot.add_parameter("x1", {migraphx::shape::half_type, {1, 32, 48}});
+        dot.add_return({dot.add_instruction(migraphx::make_op("dot"), x0, x1)});
+    }
+    std::vector<migraphx::shape> dot_shapes = {{migraphx::shape::half_type, {1, 64, 32}},
+                                               {migraphx::shape::half_type, {1, 32, 48}},
+                                               {migraphx::shape::half_type, {1, 64, 48}}};
+
+    migraphx::gpu::context ctx;
+    // Skip when MLIR is not enabled
+    if(migraphx::gpu::mlir_compile_key(ctx, conv, conv_shapes, migraphx::value{}).empty())
+        return;
+    for(int num_ctas : {1, 2})
+    {
+        ctx.set_mlir_num_ctas(num_ctas);
+        ctx.set_mlir_fuse_conv_chains(false);
+        auto conv_key = migraphx::gpu::mlir_compile_key(ctx, conv, conv_shapes, migraphx::value{});
+        auto conv_problem =
+            migraphx::gpu::get_tuning_config_mlir(ctx, conv, conv_shapes, false).problem;
+        auto dot_key = migraphx::gpu::mlir_compile_key(ctx, dot, dot_shapes, migraphx::value{});
+        auto dot_problem =
+            migraphx::gpu::get_tuning_config_mlir(ctx, dot, dot_shapes, false).problem;
+        ctx.set_mlir_fuse_conv_chains(true);
+        EXPECT(migraphx::gpu::mlir_compile_key(ctx, conv, conv_shapes, migraphx::value{}) ==
+               conv_key);
+        EXPECT(migraphx::gpu::get_tuning_config_mlir(ctx, conv, conv_shapes, false).problem ==
+               conv_problem);
+        EXPECT(migraphx::gpu::mlir_compile_key(ctx, dot, dot_shapes, migraphx::value{}) == dot_key);
+        EXPECT(migraphx::gpu::get_tuning_config_mlir(ctx, dot, dot_shapes, false).problem ==
+               dot_problem);
+    }
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }

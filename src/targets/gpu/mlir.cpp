@@ -52,12 +52,14 @@
 #include <mutex>
 // Version 7 adds the rock.lds_carveout kernel attribute, which tells rocMLIR the L1/LDS split the
 // kernel is launched with. Version 6 has no such attribute and is still supported.
+// Version 8 adds mlirMIGraphXAdd{HighLevel,Backend}PipelineWithConvolve, which the
+// mlir_fuse_conv_chains option needs; without it the option is ignored.
 //
 // Separately, version 3 of the Rock C API (MLIR_ROCK_C_API_VERSION) lets rocMLIR build the tuning
 // space for the numCTAs and warp-specialization requests and own the carveout. It is used when
 // available; older libraries ignore those two requests and keep the handling above.
 #if !defined(MLIR_MIGRAPHX_DIALECT_API_VERSION) || MLIR_MIGRAPHX_DIALECT_API_VERSION < 6 || \
-    MLIR_MIGRAPHX_DIALECT_API_VERSION > 7
+    MLIR_MIGRAPHX_DIALECT_API_VERSION > 8
 #warning "Incompatible version of rocMLIR library used, disabling"
 // Only undefine when not using cppcheck
 #ifndef CPPCHECK
@@ -918,10 +920,19 @@ struct mlir_program
 #endif
     }
 
-    void run_high_level_pipeline()
+    // Runs the high-level pipeline on `module`. Returns rocMLIR's diagnostics on a rejection,
+    // or an empty string.
+    std::string try_run_high_level_pipeline(MlirModule module,
+                                            [[maybe_unused]] bool convolve_requested)
     {
         mlir_pass_manager pm_front{mlirPassManagerCreate(ctx.get())};
+#if MLIR_MIGRAPHX_DIALECT_API_VERSION >= 8
+        MlirMIGraphXConvolveOptions convolve{};
+        convolve.useConvolve = convolve_requested;
+        mlirMIGraphXAddHighLevelPipelineWithConvolve(pm_front.get(), &convolve);
+#else
         mlirMIGraphXAddHighLevelPipeline(pm_front.get());
+#endif
         // At trace level 3, print the IR after a failing pass for debugging
         if(value_of(MIGRAPHX_TRACE_MLIR{}) >= 3)
         {
@@ -938,15 +949,45 @@ struct mlir_program
         }
         logger.clear();
         if(mlirLogicalResultIsFailure(
-               mlirPassManagerRunOnOp(pm_front.get(), mlirModuleGetOperation(mmodule.get()))))
+               mlirPassManagerRunOnOp(pm_front.get(), mlirModuleGetOperation(module))))
         {
             std::string error = "Invalid MLIR created: " + logger.str();
             if(enabled(MIGRAPHX_TRACE_MLIR{}))
             {
                 std::cout << error << std::endl;
             }
-            MIGRAPHX_THROW(error);
+            return error;
         }
+        return {};
+    }
+
+    // Decides once whether this kernel is lowered as a chain of convolutions. rocMLIR wants
+    // the same convolve options in both pipelines, so it is asked on a copy of the module
+    // and every other kernel, a single convolution included, keeps its usual lowering.
+    bool resolve_convolve()
+    {
+        if(convolve_resolved)
+            return use_convolve;
+        convolve_resolved = true;
+#if MLIR_MIGRAPHX_DIALECT_API_VERSION >= 8
+        if(fuse_conv_chains_opt)
+        {
+            mlir_module copy{
+                mlirModuleFromOperation(mlirOperationClone(mlirModuleGetOperation(mmodule.get())))};
+            use_convolve =
+                try_run_high_level_pipeline(copy.get(), true).empty() and
+                mlirMIGraphXGetConvolveKind(copy.get(), num_ctas_opt) == MlirMIGraphXConvolveChain;
+        }
+#endif
+        return use_convolve;
+    }
+
+    void run_high_level_pipeline()
+    {
+        resolve_convolve();
+        auto error = try_run_high_level_pipeline(mmodule.get(), use_convolve);
+        if(not error.empty())
+            MIGRAPHX_THROW(error);
     }
 
     void run_backend_pipeline(const std::string& solution)
@@ -956,7 +997,16 @@ struct mlir_program
         opts.arch       = target_arch.c_str();
         opts.perfConfig = solution.c_str();
         opts.optLevel   = 3;
+#if MLIR_MIGRAPHX_DIALECT_API_VERSION >= 8
+        MlirMIGraphXConvolveOptions convolve{};
+        convolve.useConvolve = use_convolve;
+        if(not mlirMIGraphXAddBackendPipelineWithConvolve(pm_back.get(), &opts, &convolve))
+            MIGRAPHX_THROW("rocMLIR rejected the options: mlir_fuse_conv_chains=" +
+                           std::to_string(use_convolve) +
+                           ", mlir_num_ctas=" + std::to_string(num_ctas_opt));
+#else
         mlirMIGraphXAddBackendPipeline(pm_back.get(), &opts);
+#endif
         logger.clear();
         const size_t trace = value_of(MIGRAPHX_TRACE_MLIR{});
         static std::mutex mutex;
@@ -1023,6 +1073,8 @@ struct mlir_program
         lds_carveout         = get_lds_carveout(migraphx_ctx);
         num_ctas_opt         = migraphx_ctx.get_mlir_num_ctas();
         warp_specialize_opt  = migraphx_ctx.get_mlir_warp_specialize();
+        // As in fuse_mlir, a chain needs a cluster, so the option means nothing at 1
+        fuse_conv_chains_opt = migraphx_ctx.get_mlir_fuse_conv_chains() and num_ctas_opt != 1;
 #if MLIR_ROCK_C_API_VERSION < 3
         if(num_ctas_opt != 1 or warp_specialize_opt != warp_specialize_mode::off)
         {
@@ -1165,6 +1217,10 @@ struct mlir_program
         // for different carveouts are kept apart. Keys without a carveout are unchanged.
         if(lds_carveout >= 0)
             problem += " -lds_carveout " + std::to_string(lds_carveout);
+        // rocMLIR's key omits the convolve lowering, so keep the tuning of a chain apart.
+        // Kernels that are not lowered as a chain keep their key.
+        if(use_convolve)
+            problem += " -convolve";
         tc.problem = std::move(problem);
         return tc;
     }
@@ -1284,6 +1340,11 @@ struct mlir_program
     int num_ctas_opt = 1;
     // The mlir_warp_specialize backend option
     warp_specialize_mode warp_specialize_opt = warp_specialize_mode::off;
+    // The mlir_fuse_conv_chains backend option, kept only when clusters are requested
+    bool fuse_conv_chains_opt = false;
+    // Whether this kernel is lowered as a chain of convolutions, see resolve_convolve
+    bool use_convolve      = false;
+    bool convolve_resolved = false;
     std::string sym_name;
 };
 
@@ -1577,6 +1638,10 @@ std::string mlir_compile_key(const context& migraphx_ctx,
     // rocMLIR libraries do not see it in the module, but the code object carries it.
     if(mp.lds_carveout >= 0)
         ss << "lds_carveout=" << mp.lds_carveout << "\n";
+    // A chain picks the convolve pipelines but leaves the parsed module unchanged, so record
+    // it. Only for a chain, so the keys of every other kernel are unchanged.
+    if(mp.resolve_convolve())
+        ss << "fuse_conv_chains=1\n";
     ss << "solution=" << solution << "\n";
     // The shapes are listed even though the parsed module already reflects them, because they
     // also become fields of the code object that the caller inserts.
@@ -1665,6 +1730,29 @@ bool mlir_lds_usage_fits_arch(int64_t gemm_o,
         gemm_o, arch.c_str(), prog.make_type(elem_type), MlirModule{});
 }
 
+bool mlir_supports_conv_chains()
+{
+#if MLIR_MIGRAPHX_DIALECT_API_VERSION >= 8 && MLIR_ROCK_C_API_VERSION >= 3
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool mlir_fuses_conv_chain(const context& migraphx_ctx, module m, const std::vector<shape>& inputs)
+{
+    // Parsed with the shapes the kernel is compiled with, so the answer is for its real layouts
+    auto shapes = adjust_param_shapes(m, inputs);
+    prepare(m);
+    mlir_program mp;
+    mp.set_gpu_properties(migraphx_ctx);
+    mp.fuse_conv_chains_opt = true;
+    mp.parse(m, shapes);
+    // A chain rocMLIR cannot keep on chip is a pipeline rejection, reported under
+    // MIGRAPHX_TRACE_MLIR; any other failure is an error
+    return mp.resolve_convolve();
+}
+
 void dump_mlir_to_mxr(module m,
                       const std::vector<instruction_ref>& inputs,
                       const fs::path& location)
@@ -1732,6 +1820,10 @@ bool mlir_lds_usage_fits_arch(int64_t, const std::string&, shape::type_t, const 
 {
     return false;
 }
+
+bool mlir_supports_conv_chains() { return false; }
+
+bool mlir_fuses_conv_chain(const context&, module, const std::vector<shape>&) { return false; }
 
 // Conservative "MLIR unavailable" default: the module cannot be MLIR-fused, so callers
 // take their non-MLIR path. Present so libmigraphx_gpu.so has no dangling MLIR symbols

@@ -2913,6 +2913,59 @@ TEST_CASE(conv_add_dot)
     EXPECT(p1.sort() == p2.sort());
 }
 
+// Conv chains are conv -> conv only: turning them on must leave the CEG conv -> dot fusion alone
+TEST_CASE(conv_add_dot_with_conv_chains)
+{
+    if(migraphx::enabled(MIGRAPHX_DISABLE_MLIR_GEG_FUSION{}) or
+       not migraphx::enabled(MIGRAPHX_ENABLE_MLIR_CEG_FUSION{}))
+        return;
+    migraphx::shape is{migraphx::shape::half_type, {1, 13, 65536, 128}};
+    migraphx::shape ys{migraphx::shape::half_type, {1, 512, 65536, 128}};
+    migraphx::shape ws{migraphx::shape::half_type, {512, 13, 1, 1}};
+    migraphx::shape zs{migraphx::shape::half_type, {1, 512, 128, 256}};
+    migraphx::program p1;
+    {
+        auto* mm  = p1.get_main_module();
+        auto x    = mm->add_parameter("x", is);
+        auto y    = mm->add_parameter("y", ys);
+        auto w    = mm->add_parameter("w", ws);
+        auto z    = mm->add_parameter("z", zs);
+        auto conv = mm->add_instruction(migraphx::make_op("convolution"), x, w);
+        auto add  = add_pointwise(p1, "main:pointwise0", {conv, y}, single_pointwise("add"));
+        auto dot  = mm->add_instruction(migraphx::make_op("dot"), add, z);
+
+        mm->add_return({dot});
+    }
+    migraphx::gpu::context ctx;
+    ctx.set_mlir_fuse_conv_chains(true);
+    ctx.set_mlir_num_ctas(2);
+    migraphx::run_passes(p1,
+                         {migraphx::gpu::fuse_mlir{.ctx = &ctx, .enable_extra = true},
+                          migraphx::dead_code_elimination{}});
+    migraphx::program p2;
+    {
+        auto* mm = p2.get_main_module();
+        auto x   = mm->add_parameter("x", is);
+        auto y   = mm->add_parameter("y", ys);
+        auto w   = mm->add_parameter("w", ws);
+        auto z   = mm->add_parameter("z", zs);
+        auto fused =
+            add_mlir(p2,
+                     "mlir_main:pointwise0_mlir_dot1_geg",
+                     {x, w, y, z},
+                     {"x0", "x1", "x2", "x3"},
+                     [=](auto* pm, const auto& inputs) {
+                         auto c = pm->add_instruction(
+                             migraphx::make_op("convolution"), inputs[0], inputs[1]);
+                         auto add = pm->add_instruction(migraphx::make_op("add"), c, inputs[2]);
+                         auto dot = pm->add_instruction(migraphx::make_op("dot"), add, inputs[3]);
+                         return std::make_tuple(dot->get_operator(), dot);
+                     });
+        mm->add_return({fused});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
 TEST_CASE(dot_multi_user_add)
 // G ->optional R -> E fusion
 // G has two users, one external to fusion

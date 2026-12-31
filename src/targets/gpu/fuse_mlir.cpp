@@ -1056,6 +1056,9 @@ struct find_mlir_dot_widening_reduce
 struct find_mlir_fused_geg_ops
 {
     bool ceg_mode = false;
+    // Fuse conv -> pointwise -> conv into one kernel, if rocMLIR can keep the chain on chip.
+    bool fuse_conv_chains = false;
+    const context* ctx    = nullptr;
     std::string gfx_name;
 
     // check if individual GEMM meets architecture and mode requirements
@@ -1192,7 +1195,12 @@ struct find_mlir_fused_geg_ops
         // check if both gemms exist and are supported on this architecture
         if(first_gemm == first_submod->end() or second_gemm == second_submod->end())
             return;
-        if(not is_gemm_supported(first_gemm) or not is_gemm_supported(second_gemm, true))
+        // conv chains are conv -> conv only, and rocMLIR judges them as a whole below; any other
+        // pair, including a conv with a dot (CEG), keeps the existing type, mode and tile checks
+        const bool conv_chain = fuse_conv_chains and first_gemm->name() == "convolution" and
+                                second_gemm->name() == "convolution";
+        if(not conv_chain and
+           (not is_gemm_supported(first_gemm) or not is_gemm_supported(second_gemm, true)))
             return;
 
         if(not single_chain_input_to_second_gemm(first_gemm_ins, second_gemm_ins->inputs()))
@@ -1200,9 +1208,12 @@ struct find_mlir_fused_geg_ops
 
         // check heuristic to determine if fusion should proceed
         const auto& second_gemm_inputs = second_gemm->inputs();
-        if(not check_heuristic(first_gemm, second_gemm_inputs))
+        if(second_gemm_inputs.empty())
             return;
-        if(not mlir_lds_usage_fits_arch(second_gemm_inputs.back()->get_shape().lens().back(),
+        if(not conv_chain and not check_heuristic(first_gemm, second_gemm_inputs))
+            return;
+        if(not conv_chain and
+           not mlir_lds_usage_fits_arch(second_gemm_inputs.back()->get_shape().lens().back(),
                                         gfx_name,
                                         second_gemm->get_shape().type()))
             return;
@@ -1210,6 +1221,34 @@ struct find_mlir_fused_geg_ops
         // the first mlir_op must have a single user in the parent module
         if(first_gemm_ins->outputs().size() > 1)
             return;
+
+        if(conv_chain)
+        {
+            module candidate;
+            std::unordered_map<instruction_ref, instruction_ref> candidate_ins;
+            fuse_input_ops(&candidate, first_gemm_ins->inputs(), &candidate_ins);
+            candidate_ins[first_gemm_ins] =
+                candidate.fuse(*first_submod, first_gemm_ins->inputs(), &candidate_ins).front();
+            fuse_input_ops(&candidate, second_gemm_ins->inputs(), &candidate_ins);
+            candidate.add_return(
+                candidate.fuse(*second_submod, second_gemm_ins->inputs(), &candidate_ins));
+            // Ask with the shapes the kernel is compiled with: inputs keep their strides unless
+            // mlir_contiguous below copies them, and the output comes last
+            std::vector<shape> input_shapes;
+            auto candidate_inputs = find_inputs(candidate_ins, modules_in_scope(mpm), &candidate);
+            std::transform(candidate_inputs.begin(),
+                           candidate_inputs.end(),
+                           std::back_inserter(input_shapes),
+                           [](instruction_ref input) {
+                               const auto& s = input->get_shape();
+                               return s.packed() or s.broadcasted() ? s : s.as_standard();
+                           });
+            input_shapes.push_back(candidate.get_output_shapes().size() == 1
+                                       ? candidate.get_output_shapes().front()
+                                       : shape{candidate.get_output_shapes()});
+            if(ctx == nullptr or not mlir_fuses_conv_chain(*ctx, candidate, input_shapes))
+                return;
+        }
 
         std::unordered_map<instruction_ref, instruction_ref> map_ins;
         std::string module_name = first_submod->name() + "_" + second_submod->name() + "_geg";
@@ -1913,8 +1952,12 @@ void fuse_mlir::apply(module_pass_manager& mpm) const
     {
         match::find_matches(
             mpm,
-            find_mlir_fused_geg_ops{.ceg_mode = enabled(MIGRAPHX_ENABLE_MLIR_CEG_FUSION{}),
-                                    .gfx_name = device_name});
+            find_mlir_fused_geg_ops{.ceg_mode         = enabled(MIGRAPHX_ENABLE_MLIR_CEG_FUSION{}),
+                                    .fuse_conv_chains = ctx != nullptr and
+                                                        ctx->get_mlir_fuse_conv_chains() and
+                                                        ctx->get_mlir_num_ctas() != 1,
+                                    .ctx              = ctx,
+                                    .gfx_name         = device_name});
         mpm.run_pass(dead_code_elimination{});
     }
 

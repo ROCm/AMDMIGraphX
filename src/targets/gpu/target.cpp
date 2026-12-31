@@ -32,6 +32,7 @@
 #include <migraphx/eliminate_contiguous.hpp>
 #include <migraphx/eliminate_identity.hpp>
 #include <migraphx/eliminate_pad.hpp>
+#include <migraphx/fold_symbolic_zeros.hpp>
 #include <migraphx/fp8_ocp_to_fnuz.hpp>
 #include <migraphx/fp8_types.hpp>
 #include <migraphx/fuse_attention.hpp>
@@ -325,6 +326,8 @@ struct pipeline_factory
         return {
             dead_code_elimination{},
             simplify_symbolic_dimensions{},
+            dead_code_elimination{},
+            fold_symbolic_zeros{},
             dead_code_elimination{},
             split_sym_dim{},
             enable_pass(not backend_opts.disable_range_based_splitting and

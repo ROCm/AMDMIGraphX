@@ -75,6 +75,11 @@ static void lower_lrn_to_pooling(module& m, instruction_ref ins)
         return;
     }
 
+    // Squaring x overflows fp16 above 255, so compute types narrower than fp32 in fp32
+    if(xshape.type_size() < sizeof(float))
+        x = m.insert_instruction(ins, make_op("convert", {{"target_type", shape::float_type}}), x);
+    auto type = x->get_shape().type();
+
     auto x2 = m.insert_instruction(ins, make_op("mul"), x, x);
 
     std::vector<int64_t> perm = {0, 2, 3, 1};
@@ -116,9 +121,9 @@ static void lower_lrn_to_pooling(module& m, instruction_ref ins)
     if(final_lens != lens)
         return;
 
-    auto k_lit = m.add_literal(k);
-    auto a_lit = m.add_literal(alpha);
-    auto b_lit = m.add_literal(beta);
+    auto k_lit = m.add_literal(literal{shape{type}, {k}});
+    auto a_lit = m.add_literal(literal{shape{type}, {alpha}});
+    auto b_lit = m.add_literal(literal{shape{type}, {beta}});
 
     auto k_mb = m.insert_instruction(ins, make_op("multibroadcast", {{"out_lens", lens}}), k_lit);
     auto a_mb = m.insert_instruction(ins, make_op("multibroadcast", {{"out_lens", lens}}), a_lit);
@@ -128,6 +133,8 @@ static void lower_lrn_to_pooling(module& m, instruction_ref ins)
     auto den       = m.insert_instruction(ins, make_op("add"), k_mb, alpha_avg);
     auto denpow    = m.insert_instruction(ins, make_op("pow"), den, b_mb);
     auto y         = m.insert_instruction(ins, make_op("div"), x, denpow);
+    if(type != xshape.type())
+        y = m.insert_instruction(ins, make_op("convert", {{"target_type", xshape.type()}}), y);
 
     m.replace_instruction(ins, y);
 }

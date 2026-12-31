@@ -485,6 +485,267 @@ TEST_CASE(split_pointwise)
     EXPECT(p1 == p2);
 }
 
+template <migraphx::shape::type_t DType, bool Atomic>
+static void split_pointwise_widen()
+{
+    // Both stages read the narrow input, but the reductions and add stay in fp32.
+    migraphx::shape s{DType, {2, 3, 327680}};
+    auto convert = migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}});
+    migraphx::program p1;
+    {
+        auto* mm   = p1.get_main_module();
+        auto x     = mm->add_parameter("x", s);
+        auto xf    = mm->add_instruction(convert, x);
+        auto rsum  = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {2}}}), xf);
+        auto rsumb = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), rsum);
+        auto add = mm->add_instruction(migraphx::make_op("add"), xf, rsumb);
+        mm->add_return({add});
+    }
+    run_pass(p1, {.prefer_partial_reduce = not Atomic});
+    migraphx::program p2;
+    {
+        auto* mm      = p2.get_main_module();
+        auto x        = mm->add_parameter("x", s);
+        auto wide_sum = [&](auto* rm, const auto& inputs, const auto& axes) {
+            auto xf = add_pointwise(
+                p2,
+                rm,
+                "main:pointwise0:main:pointwise1-deleted",
+                inputs,
+                [&](auto* pm, const auto& args) { return pm->add_instruction(convert, args[0]); });
+            return rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), xf);
+        };
+        const std::string name = "main:pointwise0:main:reduce_sum0:main:pointwise1";
+        migraphx::instruction_ref rsum;
+        if constexpr(Atomic)
+        {
+            rsum = add_reduce(p2, name + "_split", {x}, {2}, "assign_add", wide_sum);
+        }
+        else
+        {
+            auto xr =
+                mm->add_instruction(migraphx::make_op("reshape", {{"dims", {2, 3, 64, 5120}}}), x);
+            auto partial = add_reduce(p2, name + "_split", {xr}, {3}, wide_sum);
+            auto sq = mm->add_instruction(migraphx::make_op("squeeze", {{"axes", {3}}}), partial);
+            rsum    = add_reduce(p2, name + "_final", {sq}, {2}, single_reduce("reduce_sum"));
+        }
+        auto rsumb = mm->add_instruction(
+            migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}}), rsum);
+        auto add =
+            add_pointwise(p2, "main:pointwise0", {x, rsumb}, [&](auto* pm, const auto& inputs) {
+                auto xf = pm->add_instruction(convert, inputs[0]);
+                return pm->add_instruction(migraphx::make_op("add"), xf, inputs[1]);
+            });
+        mm->add_return({add});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
+TEST_CASE_REGISTER(split_pointwise_widen<migraphx::shape::half_type, false>);
+TEST_CASE_REGISTER(split_pointwise_widen<migraphx::shape::bf16_type, false>);
+TEST_CASE_REGISTER(split_pointwise_widen<migraphx::shape::half_type, true>);
+TEST_CASE_REGISTER(split_pointwise_widen<migraphx::shape::bf16_type, true>);
+
+TEST_CASE(split_parallel_widen)
+{
+    // Different input types and ordered subtractions make swapped conversions
+    // or completion tuple elements observable.
+    migraphx::shape sx{migraphx::shape::half_type, {8, 65536}};
+    auto sy      = sx.with_type(migraphx::shape::bf16_type);
+    auto convert = migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}});
+    auto widen = [&](auto* pm, const auto& args) { return pm->add_instruction(convert, args[0]); };
+    auto broadcast = migraphx::make_op("multibroadcast", {{"out_lens", sx.lens()}});
+    auto sub       = single_pointwise("sub");
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto x   = mm->add_parameter("x", sx);
+        auto y   = mm->add_parameter("y", sy);
+        auto r   = add_reduce(
+            p1, "reduce", {x, y}, {1}, [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto xf   = add_pointwise(p1, rm, "xf", {inputs[0]}, widen);
+                auto yf   = add_pointwise(p1, rm, "yf", {inputs[1]}, widen);
+                auto sum  = migraphx::make_op("reduce_sum", {{"axes", axes}});
+                auto a    = rm->add_instruction(sum, xf);
+                auto b    = rm->add_instruction(sum, yf);
+                auto diff = add_pointwise(p1, rm, "diff", {xf, yf}, sub);
+                auto sums = add_pointwise(p1, rm, "sums", {a, b}, sub);
+                auto out  = rm->add_instruction(broadcast, sums);
+                return add_pointwise(p1, rm, "out", {diff, out}, sub);
+            });
+        mm->add_return({r});
+    }
+    migraphx::run_passes(p1, {migraphx::split_reduce{}, migraphx::dead_code_elimination{}});
+    migraphx::program p2;
+    {
+        auto* mm     = p2.get_main_module();
+        auto x       = mm->add_parameter("x", sx);
+        auto y       = mm->add_parameter("y", sy);
+        auto reshape = migraphx::make_op("reshape", {{"dims", {8, 8, 8192}}});
+        auto xr      = mm->add_instruction(reshape, x);
+        auto yr      = mm->add_instruction(reshape, y);
+        auto* px     = create_pointwise_module(p2, "xf", {x}, widen);
+        auto* py     = create_pointwise_module(p2, "yf", {y}, widen);
+        auto pw      = migraphx::make_op("pointwise");
+        auto partial = add_reduce(
+            p2, "reduce_split", {xr, yr}, {2}, [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto xf  = rm->add_instruction(pw, {inputs[0]}, {px});
+                auto yf  = rm->add_instruction(pw, {inputs[1]}, {py});
+                auto sum = migraphx::make_op("reduce_sum", {{"axes", axes}});
+                return std::vector<migraphx::instruction_ref>{rm->add_instruction(sum, xf),
+                                                              rm->add_instruction(sum, yf)};
+            });
+        auto first   = migraphx::make_op("get_tuple_elem", {{"index", 0}});
+        auto second  = migraphx::make_op("get_tuple_elem", {{"index", 1}});
+        auto squeeze = migraphx::make_op("squeeze", {{"axes", {2}}});
+        auto a       = mm->add_instruction(squeeze, mm->add_instruction(first, partial));
+        auto b       = mm->add_instruction(squeeze, mm->add_instruction(second, partial));
+        auto final   = add_reduce(
+            p2, "reduce_final", {a, b}, {1}, [](auto* rm, const auto& inputs, const auto& axes) {
+                auto sum = migraphx::make_op("reduce_sum", {{"axes", axes}});
+                return std::vector<migraphx::instruction_ref>{rm->add_instruction(sum, inputs[0]),
+                                                              rm->add_instruction(sum, inputs[1])};
+            });
+        auto ax   = mm->add_instruction(first, final);
+        auto by   = mm->add_instruction(second, final);
+        auto xf   = mm->add_instruction(pw, {x}, {px});
+        auto yf   = mm->add_instruction(pw, {y}, {py});
+        auto diff = add_pointwise(p2, "diff", {xf, yf}, sub);
+        auto sums = add_pointwise(p2, "sums", {ax, by}, sub);
+        auto out  = mm->add_instruction(broadcast, sums);
+        mm->add_return({add_pointwise(p2, "out", {diff, out}, sub)});
+    }
+    EXPECT(p1.sort() == p2.sort());
+}
+
+template <bool Conv>
+static void split_widen_after_gemm()
+{
+    // The shared conversion must remain available for fusion into the FP16
+    // producer, including when the convolution output is reshaped.
+    using shape = migraphx::shape;
+    migraphx::program p1;
+    auto* mm = p1.get_main_module();
+    auto a   = mm->add_parameter("a",
+                                 Conv ? shape{shape::half_type, {1, 128, 128, 128}}
+                                      : shape{shape::half_type, {32, 128}});
+    auto b   = mm->add_parameter("b",
+                                 Conv ? shape{shape::half_type, {32, 128, 1, 1}}
+                                      : shape{shape::half_type, {128, 16384}});
+    auto x   = mm->add_instruction(migraphx::make_op(Conv ? "convolution" : "dot"), a, b);
+    if constexpr(Conv)
+        x = mm->add_instruction(migraphx::make_op("reshape", {{"dims", {32, 16384}}}), x);
+    auto convert   = migraphx::make_op("convert", {{"target_type", shape::float_type}});
+    auto broadcast = migraphx::make_op("multibroadcast", {{"out_lens", x->get_shape().lens()}});
+    migraphx::program p2 = p1;
+    auto xf              = mm->add_instruction(convert, x);
+    auto sum = mm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {1}}}), xf);
+    auto out = mm->add_instruction(broadcast, sum);
+    mm->add_return({mm->add_instruction(migraphx::make_op("add"), xf, out)});
+    // Leave the reshape in front of the reduction so the guard has to see through it.
+    migraphx::run_passes(p1,
+                         {migraphx::fuse_pointwise{.enable_rewrite_reshapes = false},
+                          migraphx::fuse_reduce{.enable_rewrite_reshapes = false},
+                          migraphx::split_reduce{.prefer_partial_reduce = false},
+                          migraphx::dead_code_elimination{}});
+    {
+        auto* expected = p2.get_main_module();
+        auto shared    = add_pointwise(
+            p2, "main:pointwise0", {std::prev(expected->end())}, [&](auto* pm, const auto& inputs) {
+                return pm->add_instruction(convert, inputs[0]);
+            });
+        auto r  = add_reduce(p2,
+                             "main:pointwise0:main:reduce_sum0:main:pointwise1_split",
+                             {shared},
+                             {1},
+                             "assign_add",
+                             single_reduce("reduce_sum"));
+        auto rb = expected->add_instruction(broadcast, r);
+        expected->add_return(
+            {add_pointwise(p2, "main:pointwise1", {shared, rb}, single_pointwise("add"))});
+    }
+    EXPECT(p1 == p2);
+}
+
+TEST_CASE_REGISTER(split_widen_after_gemm<false>);
+TEST_CASE_REGISTER(split_widen_after_gemm<true>);
+
+TEST_CASE(split_pointwise_expensive_widen)
+{
+    migraphx::shape s{migraphx::shape::half_type, {2, 3, 327680}};
+    auto producer = [](auto* pm, const auto& inputs) {
+        auto e = pm->add_instruction(migraphx::make_op("exp"), inputs[0]);
+        return pm->add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::float_type}}), e);
+    };
+    auto broadcast = migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}});
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto x   = mm->add_parameter("x", s);
+        auto result =
+            add_reduce(p1, "reduce", {x}, {2}, [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto shared = add_pointwise(p1, rm, "shared", inputs, producer);
+                auto sum =
+                    rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), shared);
+                auto b = rm->add_instruction(broadcast, sum);
+                return add_pointwise(p1, rm, "add", {shared, b}, single_pointwise("add"));
+            });
+        mm->add_return({result});
+    }
+    run_pass(p1, {.split_size = 8192, .prefer_partial_reduce = false});
+    migraphx::program p2;
+    {
+        auto* mm    = p2.get_main_module();
+        auto x      = mm->add_parameter("x", s);
+        auto shared = add_pointwise(p2, mm, "shared", {x}, producer);
+        auto sum    = add_reduce(
+            p2, "reduce_split", {shared}, {2}, "assign_add", single_reduce("reduce_sum"));
+        auto b      = mm->add_instruction(broadcast, sum);
+        auto result = add_pointwise(p2, mm, "add", {shared, b}, single_pointwise("add"));
+        mm->add_return({result});
+    }
+    EXPECT(p1 == p2);
+}
+
+TEST_CASE(split_pointwise_narrow)
+{
+    migraphx::shape s{migraphx::shape::float_type, {2, 3, 327680}};
+    auto producer = [](auto* pm, const auto& inputs) {
+        return pm->add_instruction(
+            migraphx::make_op("convert", {{"target_type", migraphx::shape::half_type}}), inputs[0]);
+    };
+    auto broadcast = migraphx::make_op("multibroadcast", {{"out_lens", s.lens()}});
+    migraphx::program p1;
+    {
+        auto* mm = p1.get_main_module();
+        auto x   = mm->add_parameter("x", s);
+        auto result =
+            add_reduce(p1, "reduce", {x}, {2}, [&](auto* rm, const auto& inputs, const auto& axes) {
+                auto shared = add_pointwise(p1, rm, "shared", inputs, producer);
+                auto sum =
+                    rm->add_instruction(migraphx::make_op("reduce_sum", {{"axes", axes}}), shared);
+                auto b = rm->add_instruction(broadcast, sum);
+                return add_pointwise(p1, rm, "add", {shared, b}, single_pointwise("add"));
+            });
+        mm->add_return({result});
+    }
+    run_pass(p1, {.split_size = 8192, .prefer_partial_reduce = false});
+    migraphx::program p2;
+    {
+        auto* mm    = p2.get_main_module();
+        auto x      = mm->add_parameter("x", s);
+        auto shared = add_pointwise(p2, mm, "shared", {x}, producer);
+        auto sum    = add_reduce(
+            p2, "reduce_split", {shared}, {2}, "assign_add", single_reduce("reduce_sum"));
+        auto b      = mm->add_instruction(broadcast, sum);
+        auto result = add_pointwise(p2, mm, "add", {shared, b}, single_pointwise("add"));
+        mm->add_return({result});
+    }
+    EXPECT(p1 == p2);
+}
+
 TEST_CASE(sequence_reduces)
 {
     migraphx::shape s{migraphx::shape::float_type, {2, 3, 327680}};

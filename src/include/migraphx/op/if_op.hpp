@@ -1,7 +1,7 @@
 /*
  * The MIT License (MIT)
  *
- * Copyright (c) 2015-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2015-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -30,6 +30,7 @@
 #include <migraphx/config.hpp>
 #include <migraphx/module.hpp>
 #include <cmath>
+#include <iterator>
 #include <utility>
 #include <set>
 
@@ -43,7 +44,8 @@ struct if_op
 
     shape compute_shape(const std::vector<shape>& inputs, std::vector<module_ref> mods) const
     {
-        check_shapes{inputs, *this}.standard();
+        check_shapes{inputs, *this, true}.has_at_least(1).standard();
+        (void)check_shapes{inputs.begin(), std::next(inputs.begin()), *this};
         if(mods.size() != 2)
         {
             MIGRAPHX_THROW("IF: operator should have two submodules.");
@@ -60,6 +62,17 @@ struct if_op
         return shape(out_shapes0);
     }
 
+    static std::set<std::string> get_parameter_names(const std::vector<module_ref>& mods)
+    {
+        std::set<std::string> pnames;
+        for(const_module_ref smod : mods)
+        {
+            auto names = smod->get_parameter_names();
+            pnames.insert(names.begin(), names.end());
+        }
+        return pnames;
+    }
+
     argument compute(const shape&,
                      const std::vector<argument>& args,
                      const std::vector<module_ref>& mods,
@@ -70,13 +83,7 @@ struct if_op
         module_ref mod = cond ? mods[0] : mods[1];
         std::unordered_map<std::string, argument> params;
 
-        std::set<std::string> pnames;
-        for(const_module_ref smod : mods)
-        {
-            auto names = smod->get_parameter_names();
-            pnames.insert(names.begin(), names.end());
-        }
-
+        auto pnames = get_parameter_names(mods);
         assert(pnames.size() < args.size());
         std::transform(pnames.begin(),
                        pnames.end(),

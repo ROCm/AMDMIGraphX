@@ -28,6 +28,7 @@
 #include <migraphx/config.hpp>
 #include <migraphx/instruction_ref.hpp>
 #include <migraphx/module_ref.hpp>
+#include <map>
 #include <unordered_set>
 #include <vector>
 #include <string>
@@ -38,6 +39,20 @@ inline namespace MIGRAPHX_INLINE_NS {
 MIGRAPHX_EXPORT std::string param_name(std::size_t i, const std::string& prefix = "x");
 
 void sort_params(std::vector<instruction_ref>& params);
+
+// Keep the argument associated with each branch parameter while adding parameters.
+// if_op binds the arguments in name order across both branches.
+struct if_call
+{
+    module_ref parent;
+    instruction_ref ins;
+    std::map<std::string, instruction_ref> args;
+
+    void update() const;
+};
+
+struct module_pass_manager;
+std::vector<if_call> get_if_calls(module_pass_manager& mpm);
 
 // Find the inputs for a module by finding instructions that are mapped to the
 // parameters in the module

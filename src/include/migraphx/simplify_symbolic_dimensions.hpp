@@ -31,11 +31,12 @@ namespace migraphx {
 inline namespace MIGRAPHX_INLINE_NS {
 
 struct module;
+struct module_pass_manager;
 
 struct MIGRAPHX_EXPORT simplify_symbolic_dimensions
 {
     std::string name() const { return "simplify_symbolic_dimensions"; }
-    void apply(module& m) const;
+    void apply(module_pass_manager& mpm) const;
 };
 
 } // namespace MIGRAPHX_INLINE_NS

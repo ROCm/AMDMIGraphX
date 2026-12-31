@@ -793,4 +793,84 @@ TEST_CASE(simplify_symbolic_dimensions_maskrcnn_postprocess)
     EXPECT(m1 == m2);
 }
 
+// The same mask has a different length in each branch of a merged decoder.
+TEST_CASE(simplify_symbolic_dimensions_if_shared_input)
+{
+    using dd         = migraphx::shape::dynamic_dimension;
+    const auto seq   = migraphx::sym::var("seq", {1, 8});
+    const auto total = migraphx::sym::var("total", {1, 12});
+    const auto mask  = migraphx::sym::var("mask", {1, 12});
+    const migraphx::shape seq_shape{migraphx::shape::float_type, {dd{seq}}};
+    const migraphx::shape total_shape{migraphx::shape::float_type, {dd{total}}};
+    const migraphx::shape mask_shape{migraphx::shape::float_type, {dd{mask}}};
+
+    migraphx::program p;
+    auto* mm     = p.get_main_module();
+    auto cond    = mm->add_parameter("cond", migraphx::shape{migraphx::shape::bool_type});
+    auto other   = mm->add_parameter("other", migraphx::shape{migraphx::shape::bool_type});
+    auto x       = mm->add_parameter("seq", seq_shape);
+    auto z       = mm->add_parameter("total", total_shape);
+    auto y       = mm->add_parameter("mask", mask_shape);
+    auto* cached = p.create_module("cached");
+    auto sum     = cached->add_instruction(migraphx::make_op("add"), z, y);
+    auto read    = cached->add_instruction(
+        migraphx::make_op(
+            "eval_expr_from_shape",
+            {{"expressions", migraphx::to_value(std::vector<migraphx::sym::expr>{mask})}}),
+        y);
+    cached->add_return(
+        {cached->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), sum), read});
+    auto* plain = p.create_module("plain");
+    auto add    = plain->add_instruction(migraphx::make_op("add"), x, y);
+    auto length = plain->add_instruction(
+        migraphx::make_op(
+            "eval_expr_from_shape",
+            {{"expressions", migraphx::to_value(std::vector<migraphx::sym::expr>{mask})}}),
+        y);
+    plain->add_return(
+        {plain->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), add), length});
+    auto select = mm->add_instruction(migraphx::make_op("if"), {cond}, {cached, plain});
+    auto again  = mm->add_instruction(migraphx::make_op("if"), {other}, {cached, plain});
+    mm->add_return({select, again});
+
+    migraphx::run_passes(
+        p, {migraphx::simplify_symbolic_dimensions{}, migraphx::dead_code_elimination{}});
+
+    migraphx::program expected;
+    auto* main       = expected.get_main_module();
+    auto first       = main->add_parameter("cond", migraphx::shape{migraphx::shape::bool_type});
+    auto second      = main->add_parameter("other", migraphx::shape{migraphx::shape::bool_type});
+    auto tokens      = main->add_parameter("seq", seq_shape);
+    auto all         = main->add_parameter("total", total_shape);
+    auto shared      = main->add_parameter("mask", mask_shape);
+    auto* with_past  = expected.create_module("cached");
+    auto full_mask   = with_past->add_parameter("x0", total_shape);
+    auto full_sum    = with_past->add_instruction(migraphx::make_op("add"), all, full_mask);
+    auto full_length = with_past->add_instruction(
+        migraphx::make_op(
+            "eval_expr_from_shape",
+            {{"expressions", migraphx::to_value(std::vector<migraphx::sym::expr>{total})}}),
+        full_mask);
+    with_past->add_return(
+        {with_past->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), full_sum),
+         full_length});
+    auto* without_past = expected.create_module("plain");
+    auto seq_mask      = without_past->add_parameter("x0", seq_shape);
+    auto seq_sum       = without_past->add_instruction(migraphx::make_op("add"), tokens, seq_mask);
+    auto seq_length    = without_past->add_instruction(
+        migraphx::make_op(
+            "eval_expr_from_shape",
+            {{"expressions", migraphx::to_value(std::vector<migraphx::sym::expr>{seq})}}),
+        seq_mask);
+    without_past->add_return(
+        {without_past->add_instruction(migraphx::make_op("reduce_sum", {{"axes", {0}}}), seq_sum),
+         seq_length});
+    auto a =
+        main->add_instruction(migraphx::make_op("if"), {first, shared}, {with_past, without_past});
+    auto b =
+        main->add_instruction(migraphx::make_op("if"), {second, shared}, {with_past, without_past});
+    main->add_return({a, b});
+    EXPECT(p.sort() == expected.sort());
+}
+
 int main(int argc, const char* argv[]) { test::run(argc, argv); }
